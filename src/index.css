@@ -56,6 +56,9 @@ html, body, #root {
   color: var(--text-2) !important;
   font-size: 10px !important;
 }
+.leaflet-bottom .leaflet-control-attribution {
+  margin-bottom: 22px;
+}
 [data-theme="dark"] .leaflet-control-attribution a {
   color: var(--text-2) !important;
 }

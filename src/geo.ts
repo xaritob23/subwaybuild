@@ -1,4 +1,7 @@
-import type { AppState, LatLng, Line, LineNode, MapEvent, WPEvent, WaypointNode } from './types';
+import type {
+  AppState, ClosureDates, LatLng, Line, LineNode, MapEvent, SectionClosure, Station,
+  StationClosureScope, StationStop, Transfer, WaypointNode, WPEvent,
+} from './types';
 
 export const DAY = 86_400_000;
 
@@ -35,7 +38,12 @@ export function stepIsoDate(iso: string, months: number): string {
   const base = parseDate(iso) ?? Date.now();
   const d = new Date(base);
   d.setMonth(d.getMonth() + months);
-  const y = d.getFullYear();
+  return isoDate(d.getTime());
+}
+
+function isoDate(time: number): string {
+  const d = new Date(time);
+  const y = String(d.getFullYear()).padStart(4, '0');
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
@@ -51,6 +59,22 @@ export function sortWPEvents(events: WPEvent[]): WPEvent[] {
     if (tb === null) return 1;
     return ta - tb;
   });
+}
+
+export function recordWaypointPosition(wp: WaypointNode, latlng: LatLng, date: string | null): WaypointNode {
+  const events = wp.events.length ? [...wp.events] : [{ date: null, latlng: wp.latlng }];
+  const ts = parseDate(date);
+  if (ts === null) {
+    const latest = events.length - 1;
+    events[latest] = { ...events[latest], latlng };
+  } else {
+    let index = events.length - 1;
+    while (index >= 0 && parseDate(events[index].date) !== ts) index--;
+    if (index < 0) events.push({ date, latlng });
+    else events[index] = { date, latlng };
+  }
+  // The editor shows the last drop, not necessarily the last date in the video.
+  return { ...wp, latlng, events: sortWPEvents(events) };
 }
 
 /** Catmull–Rom spline through points (each segment has `steps` subdivisions). */
@@ -161,80 +185,166 @@ export function linePath(line: Line, state: AppState, t?: number): LatLng[] {
   return line.smooth ? catmullRom(pts, closed, 16) : closed ? [...pts, pts[0]] : pts;
 }
 
-export function linesOfStation(state: AppState, sid: string): string[] {
-  return Object.values(state.lines)
-    .filter((l) => l.nodes.some((n) => n.type === 'station' && n.id === sid))
-    .map((l) => l.id);
+type Opening = number | null;
+
+interface ServiceSchedule {
+  lines: Map<string, Opening>;
+  stations: Map<string, Opening>;
+  stops: Map<string, Map<string, Opening>>;
+  interchanges: Map<string, Opening>;
 }
 
-/**
- * Effective opening timestamp for a station:
- * 1) station's own openDate if set,
- * 2) else earliest explicit line.openDate among lines containing the station,
- * 3) else null (undated / pre-existing).
- */
-export function stationEffectiveDate(sid: string, state: AppState): number | null {
-  const st = state.stations[sid];
-  if (!st) return null;
-  const own = parseDate(st.openDate);
-  if (own !== null) return own;
-  const lids = linesOfStation(state, sid);
-  let minLine: number | null = null;
-  for (const lid of lids) {
-    const ld = parseDate(state.lines[lid]?.openDate);
-    if (ld !== null && (minLine === null || ld < minLine)) minLine = ld;
+const latestOpening = (...dates: Opening[]): Opening => {
+  const valid = dates.filter((date): date is number => date !== null);
+  return valid.length ? Math.max(...valid) : null;
+};
+
+const firstService = (memberships?: Map<string, Opening>): Opening => {
+  const dates = Array.from(memberships?.values() ?? []);
+  return dates.length && dates.every((date): date is number => date !== null) ? Math.min(...dates) : null;
+};
+
+const schedules = new WeakMap<AppState, ServiceSchedule>();
+
+function scheduleFor(state: AppState): ServiceSchedule {
+  const cached = schedules.get(state);
+  if (cached) return cached;
+  const lines = new Map<string, Opening>();
+  const stops = new Map<string, Map<string, Opening>>();
+  const stations = new Map(Object.values(state.stations).map((st) => [st.id, parseDate(st.openDate)] as const));
+
+  for (const line of Object.values(state.lines)) {
+    const members = line.nodes.filter((n): n is StationStop => n.type === 'station' && stations.has(n.id));
+    const localDates = members.map((n) => latestOpening(stations.get(n.id) ?? null, parseDate(n.openDate)));
+    const dated = localDates.filter((date): date is number => date !== null);
+    const opening = parseDate(line.openDate) ?? (dated.length ? Math.min(...dated) : null);
+    lines.set(line.id, opening);
+    members.forEach((node, i) => {
+      const service = latestOpening(opening, localDates[i]);
+      const entries = stops.get(node.id) ?? new Map<string, Opening>();
+      const existing = entries.get(line.id);
+      entries.set(line.id, existing === undefined ? service : existing === null || service === null ? null : Math.min(existing, service));
+      stops.set(node.id, entries);
+    });
   }
-  return minLine;
+
+  for (const [id, opening] of stations) {
+    if (opening === null) stations.set(id, firstService(stops.get(id)));
+  }
+  const interchanges = new Map<string, Opening>();
+  for (const [id, memberships] of stops) {
+    if (memberships.size < 2) continue;
+    const dates = [...memberships.values()].sort((a, b) => a === b ? 0 : a === null ? -1 : b === null ? 1 : a - b);
+    interchanges.set(id, latestOpening(dates[1], parseDate(state.stations[id].transferDate)));
+  }
+  const schedule = { lines, stations, stops, interchanges };
+  // The editor replaces project state instead of mutating it between frames.
+  schedules.set(state, schedule);
+  return schedule;
 }
 
-/**
- * Whether a station is closed at simulated time `simT`.
- * Own closeDate (with optional reopenDate for temporary closures);
- * otherwise the station is closed while ALL lines containing it are closed.
- */
+export function stationEffectiveDate(sid: string, state: AppState): number | null {
+  return scheduleFor(state).stations.get(sid) ?? null;
+}
+
+export function stationVisibleAt(sid: string, state: AppState, time: number): boolean {
+  const date = scheduleFor(state).stations.get(sid);
+  return date !== undefined && (date === null || date <= time);
+}
+
+export function stopStartedAt(lineId: string, sid: string, state: AppState, time: number): boolean {
+  const start = scheduleFor(state).stops.get(sid)?.get(lineId);
+  return start !== undefined && (start === null || start <= time);
+}
+
+export function interchangeStartedAt(sid: string, state: AppState, time: number): boolean {
+  const start = scheduleFor(state).interchanges.get(sid);
+  return start !== undefined && (start === null || start <= time);
+}
+
+export function linesOfStation(state: AppState, sid: string, time?: number): string[] {
+  const entries = scheduleFor(state).stops.get(sid);
+  return entries ? Array.from(entries).filter(([, date]) => time === undefined || date === null || date <= time)
+    .map(([id]) => id) : [];
+}
+
+export function lineEffectiveDate(line: Line, state: AppState): Opening {
+  return scheduleFor(state).lines.get(line.id) ?? null;
+}
+
+export function transferEffectiveDate(transfer: Transfer, state: AppState): Opening {
+  const { stations, stops } = scheduleFor(state);
+  return latestOpening(parseDate(transfer.openDate), stations.get(transfer.a) ?? null, stations.get(transfer.b) ?? null,
+    firstService(stops.get(transfer.a)), firstService(stops.get(transfer.b)));
+}
+
+export function transferStartedAt(transfer: Transfer, state: AppState, time: number): boolean {
+  const opening = transferEffectiveDate(transfer, state);
+  return (opening === null || opening <= time) && stationVisibleAt(transfer.a, state, time) &&
+    stationVisibleAt(transfer.b, state, time);
+}
+
+export function readClosurePeriod(dates: ClosureDates): { start: number; end: number | null } | null {
+  const start = parseDate(dates.closeDate);
+  const end = parseDate(dates.reopenDate);
+  if (start === null || (dates.reopenDate && (end === null || end <= start))) return null;
+  return { start, end };
+}
+
+export function closureActiveAt(dates: ClosureDates, time: number): boolean {
+  const period = readClosurePeriod(dates);
+  return period !== null && time >= period.start && (period.end === null || time < period.end);
+}
+
+export function stationClosureScope(station: Station): StationClosureScope {
+  // The historical method is kept as the fallback for projects saved without an explicit scope:
+  // an undated station is "station only"; a dated station closes its adjacent tracks too.
+  return station.closeScope ?? (station.closeDate ? 'adjacent' : 'station');
+}
+
 export function stationClosedAt(sid: string, state: AppState, simT: number): boolean {
   const st = state.stations[sid];
-  if (!st) return false;
-  const own = parseDate(st.closeDate);
-  if (own !== null) {
-    if (simT < own) return false;
-    const reopen = parseDate(st.reopenDate);
-    return reopen === null || simT < reopen;
+  if (!st || !stationVisibleAt(sid, state, simT)) return false;
+  if (closureActiveAt(st, simT)) return true;
+  const lineIds = linesOfStation(state, sid, simT);
+  return lineIds.length > 0 && lineIds.every((id) => closureActiveAt(state.lines[id], simT));
+}
+
+export function nodesInSection(
+  line: Line,
+  section: Pick<SectionClosure, 'fromStationId' | 'toStationId'>,
+): LineNode[] {
+  const from = line.nodes.findIndex((node) => node.type === 'station' && node.id === section.fromStationId);
+  const to = line.nodes.findIndex((node) => node.type === 'station' && node.id === section.toStationId);
+  if (from < 0 || to < 0 || from === to) return [];
+  if (line.circular && from > to && line.nodes.filter((node) => node.type === 'station').length >= 3) {
+    return [...line.nodes.slice(from), ...line.nodes.slice(0, to + 1)];
   }
-  const lids = linesOfStation(state, sid);
-  if (!lids.length) return false;
-  return lids.every((lid) => lineClosedAt(state.lines[lid], simT));
+  return line.nodes.slice(Math.min(from, to), Math.max(from, to) + 1);
 }
 
-/**
- * Whether closing this station also closes the track to its neighbours.
- * Default: true. Stations closed because their lines are closed always
- * close their sections (the line closure handles that).
- */
-export function stationClosesSections(sid: string, state: AppState): boolean {
-  const st = state.stations[sid];
-  if (!st) return true;
-  return st.closeSections !== false;
-}
+export function lineClosureState(line: Line, state: AppState, time: number) {
+  const wholeLine = closureActiveAt(line, time);
+  const adjacent = new Set<string>();
+  for (const node of line.nodes) {
+    const st = node.type === 'station' ? state.stations[node.id] : undefined;
+    if (st && stationClosureScope(st) === 'adjacent' && closureActiveAt(st, time)) adjacent.add(st.id);
+  }
+  const spans = (line.sectionClosures ?? [])
+    .filter((section) => closureActiveAt(section, time))
+    .map((section) => new Map(nodesInSection(line, section)
+      .filter((node) => node.type === 'station')
+      .map((node, index) => [node.id, index])));
 
-export function lineClosedAt(line: Line, simT: number): boolean {
-  const d = parseDate(line.closeDate);
-  if (d === null || simT < d) return false;
-  const reopen = parseDate(line.reopenDate);
-  return reopen === null || simT < reopen;
-}
-
-/** Effective opening timestamp of a line: own date, else earliest station date. */
-export function lineEffectiveDate(line: Line, state: AppState): number | null {
-  const own = parseDate(line.openDate);
-  if (own !== null) return own;
-  let min: number | null = null;
-  line.nodes.forEach((n) => {
-    if (n.type !== 'station') return;
-    const d = parseDate(state.stations[n.id]?.openDate);
-    if (d !== null && (min === null || d < min)) min = d;
-  });
-  return min;
+  return {
+    wholeLine,
+    trackClosed: (from: string, to: string) => wholeLine || adjacent.has(from) || adjacent.has(to) ||
+      spans.some((span) => {
+        const start = span.get(from);
+        const end = span.get(to);
+        return start !== undefined && end !== undefined && start < end;
+      }),
+  };
 }
 
 function centroid(pts: LatLng[]): LatLng {
@@ -243,71 +353,82 @@ function centroid(pts: LatLng[]): LatLng {
   return [la / pts.length, ln / pts.length];
 }
 
-/** All timeline events derived from station dates, line dates & waypoint moves. */
+function appendClosureEvents(
+  events: MapEvent[],
+  dates: ClosureDates,
+  target: Pick<MapEvent, 'id' | 'title' | 'detail' | 'color' | 'lineId' | 'stationId'>,
+  pointsAt: (time: number) => LatLng[],
+  stillClosedAt?: (time: number) => boolean,
+) {
+  const period = readClosurePeriod(dates);
+  if (!period || !dates.closeDate) return;
+  const append = (kind: 'close' | 'reopen', date: string, ts: number) => {
+    const points = pointsAt(ts);
+    if (!points.length) return;
+    const stillClosed = kind === 'reopen' && stillClosedAt?.(ts);
+    events.push({
+      ...target,
+      id: `ev_${kind}_${target.id}`,
+      title: stillClosed ? `${target.title}: closure ended` : `${target.title} ${kind === 'close' ? 'closed' : 'reopened'}`,
+      detail: stillClosed ? `${target.detail} | Another closure remains` : target.detail,
+      kind, date, ts,
+      latlng: centroid(points),
+      focusPoints: points.length > 1 ? points : undefined,
+      color: kind === 'close' || stillClosed ? '#8a8f98' : target.color,
+    });
+  };
+  append('close', dates.closeDate, period.start);
+  if (dates.reopenDate && period.end !== null) append('reopen', dates.reopenDate, period.end);
+}
+
+/** Derive service changes, closures, reopenings and waypoint moves from the project. */
 export function deriveEvents(state: AppState): MapEvent[] {
   const evs: MapEvent[] = [];
 
   Object.values(state.lines).forEach((l) => {
-    const d = parseDate(l.openDate);
+    const d = lineEffectiveDate(l, state);
     if (d !== null) {
-      // Only add a standalone line event if no station on this line already opens on the exact same date
-      const hasSameDateStation = l.nodes.some(
-        (n) => n.type === 'station' && parseDate(state.stations[n.id]?.openDate) === d,
-      );
-      const pts = l.nodes
-        .map((n) => nodePos(n, state, d))
-        .filter((p): p is LatLng => !!p);
-      if (pts.length && !hasSameDateStation) {
+      const starts = l.nodes.flatMap((n, i) => n.type === 'station' && stopStartedAt(l.id, n.id, state, d) ? [i] : []);
+      const stationsTellTheStory = starts.some((i) => parseDate(state.stations[l.nodes[i].id]?.openDate) === d);
+      if (starts.length && !stationsTellTheStory) {
+        const route = l.nodes.slice(starts[0], starts[starts.length - 1] + 1);
+        const pts = route.map((n) => nodePos(n, state, d)).filter((p): p is LatLng => p !== null);
         evs.push({
           id: 'ev_line_' + l.id,
-          date: l.openDate as string,
+          date: isoDate(d),
           ts: d,
           kind: 'line',
           title: `Line ${l.label} opens`,
           detail: l.title || `Line ${l.label}`,
           latlng: centroid(pts),
+          focusPoints: pts,
           lineId: l.id,
           color: l.bg,
         });
       }
     }
-    const closeD = parseDate(l.closeDate);
-    if (closeD !== null) {
-      const pts = l.nodes
-        .map((n) => nodePos(n, state, closeD))
-        .filter((p): p is LatLng => !!p);
-      if (pts.length) {
-        evs.push({
-          id: 'ev_lineclose_' + l.id,
-          date: l.closeDate as string,
-          ts: closeD,
-          kind: 'close',
-          title: `${l.title || 'Line ' + l.label} closed`,
-          detail: 'Line withdrawn from service',
-          latlng: centroid(pts),
-          lineId: l.id,
-          color: '#8a8f98',
-        });
-      }
-    }
-    const lineReopenD = parseDate(l.reopenDate);
-    if (closeD !== null && lineReopenD !== null && lineReopenD > closeD) {
-      const pts = l.nodes
-        .map((n) => nodePos(n, state, lineReopenD))
-        .filter((p): p is LatLng => !!p);
-      if (pts.length) {
-        evs.push({
-          id: 'ev_lineropen_' + l.id,
-          date: l.reopenDate as string,
-          ts: lineReopenD,
-          kind: 'reopen',
-          title: `${l.title || 'Line ' + l.label} reopened`,
-          detail: 'Returned to service',
-          latlng: centroid(pts),
-          lineId: l.id,
-          color: l.bg,
-        });
-      }
+    const lineName = l.title || `Line ${l.label}`;
+    const pointsAt = (nodes: LineNode[], time: number) =>
+      nodes.map((n) => nodePos(n, state, time)).filter((p): p is LatLng => p !== null);
+    appendClosureEvents(evs, l, {
+      id: `line_${l.id}`, title: lineName, detail: 'Entire line', lineId: l.id, color: l.bg,
+    }, (time) => pointsAt(l.nodes, time));
+    for (const section of l.sectionClosures ?? []) {
+      const from = state.stations[section.fromStationId];
+      const to = state.stations[section.toStationId];
+      if (!from || !to) continue;
+      const nodes = nodesInSection(l, section);
+      const stops = nodes.filter((node) => node.type === 'station');
+      appendClosureEvents(evs, section, {
+        id: `section_${l.id}_${section.id}`,
+        title: `${from.name} to ${to.name}`,
+        detail: `${lineName} | Track section`,
+        lineId: l.id,
+        color: l.bg,
+      }, (time) => pointsAt(nodes, time), (time) => {
+        const status = lineClosureState(l, state, time);
+        return stops.some((stop, i) => i > 0 && status.trackClosed(stops[i - 1].id, stop.id));
+      });
     }
     l.nodes.forEach((n) => {
       if (n.type !== 'waypoint' || !Array.isArray(n.events)) return;
@@ -333,59 +454,93 @@ export function deriveEvents(state: AppState): MapEvent[] {
   });
 
   Object.values(state.stations).forEach((st) => {
-    const cd = parseDate(st.closeDate);
-    if (cd !== null) {
-      const closesSections = st.closeSections !== false;
-      evs.push({
-        id: 'ev_close_' + st.id,
-        date: st.closeDate as string,
-        ts: cd,
-        kind: 'close',
-        title: st.name,
-        detail: closesSections ? 'Station closed · section withdrawn' : 'Station closed',
-        latlng: st.latlng,
-        stationId: st.id,
-        color: '#8a8f98',
-      });
-    }
-    const rcd = parseDate(st.reopenDate);
-    if (cd !== null && rcd !== null && rcd > cd) {
-      const lids = linesOfStation(state, st.id);
-      evs.push({
-        id: 'ev_reopen_' + st.id,
-        date: st.reopenDate as string,
-        ts: rcd,
-        kind: 'reopen',
-        title: st.name,
-        detail: 'Returned to service',
-        latlng: st.latlng,
-        stationId: st.id,
-        color: lids.length ? state.lines[lids[0]]?.bg ?? '#8a8f98' : '#8a8f98',
-      });
-    }
-    const d = parseDate(st.openDate);
-    if (d === null) return;
     const lids = linesOfStation(state, st.id);
     const firstLine = lids.length ? state.lines[lids[0]] : undefined;
     const color = firstLine?.bg ?? '#888';
-    const lineDetail = lids
-      .map((id) => state.lines[id])
-      .filter(Boolean)
-      .map((l) => l.title || `Line ${l.label}`)
-      .join(' · ');
-    evs.push({
-      id: 'ev_st_' + st.id,
-      date: st.openDate as string,
-      ts: d,
-      kind: 'station',
+    appendClosureEvents(evs, st, {
+      id: `station_${st.id}`,
       title: st.name,
-      detail: lineDetail ? `${lineDetail} · Station opened` : 'Station opened',
-      latlng: st.latlng,
-      lineId: firstLine?.id,
+      detail: stationClosureScope(st) === 'adjacent' ? 'Station and adjacent tracks' : 'Station only',
       stationId: st.id,
+      lineId: firstLine?.id,
       color,
-    });
+    }, () => [st.latlng], (time) => stationClosedAt(st.id, state, time));
+
+    const d = parseDate(st.openDate);
+    if (d !== null) {
+      const ready = linesOfStation(state, st.id, d).map((id) => state.lines[id]);
+      const lineDetail = ready.map((l) => l.title || `Line ${l.label}`).join(' / ');
+      evs.push({
+        id: 'ev_st_' + st.id,
+        date: isoDate(d),
+        ts: d,
+        kind: 'station',
+        title: st.name,
+        detail: lineDetail ? `${lineDetail} | Station opened` : 'Station opened',
+        latlng: st.latlng,
+        lineId: ready[0]?.id,
+        stationId: st.id,
+        color: ready[0]?.bg ?? '#888',
+      });
+    }
+
+    const entries = Array.from(scheduleFor(state).stops.get(st.id) ?? []);
+    const interchange = scheduleFor(state).interchanges.get(st.id);
+    if (interchange !== undefined && interchange !== null && interchange !== d) {
+      const ready = linesOfStation(state, st.id, interchange).map((id) => state.lines[id]);
+      const newLine = ready.find((line) => !stopStartedAt(line.id, st.id, state, interchange - 1));
+      evs.push({
+        id: `ev_interchange_${st.id}`,
+        date: isoDate(interchange),
+        ts: interchange,
+        kind: 'transfer',
+        title: `${st.name}: transfer opens`,
+        detail: ready.map((line) => line.title || `Line ${line.label}`).join(' / '),
+        latlng: st.latlng,
+        stationId: st.id,
+        lineId: newLine?.id,
+        color: newLine?.bg ?? color,
+      });
+    }
+
+    const dates = new Set(entries.map(([, date]) => date));
+    for (const time of dates) {
+      if (time === null || time === d || time === interchange) continue;
+      const newLines = entries.filter(([, date]) => date === time).map(([id]) => state.lines[id]);
+      const addedStop = newLines.some((line) => lineEffectiveDate(line, state) !== time);
+      if (!addedStop) continue;
+      evs.push({
+        id: `ev_stop_${st.id}_${time}`,
+        date: isoDate(time),
+        ts: time,
+        kind: 'station',
+        title: `${st.name}: service begins`,
+        detail: newLines.map((line) => line.title || `Line ${line.label}`).join(' / '),
+        latlng: st.latlng,
+        stationId: st.id,
+        lineId: newLines[0].id,
+        color: newLines[0].bg,
+      });
+    }
   });
+
+  for (const transfer of Object.values(state.transfers ?? {})) {
+    const a = state.stations[transfer.a];
+    const b = state.stations[transfer.b];
+    const time = transferEffectiveDate(transfer, state);
+    if (!a || !b || time === null) continue;
+    evs.push({
+      id: `ev_transfer_${transfer.id}`,
+      date: isoDate(time),
+      ts: time,
+      kind: 'transfer',
+      title: `${a.name} to ${b.name}`,
+      detail: 'Transfer passage opens',
+      latlng: centroid([a.latlng, b.latlng]),
+      focusPoints: [a.latlng, b.latlng],
+      color: '#465764',
+    });
+  }
 
   evs.sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
   return evs;
@@ -483,10 +638,8 @@ export function allPoints(state: AppState): LatLng[] {
   Object.values(state.lines).forEach((l) =>
     l.nodes.forEach((n) => {
       if (n.type === 'waypoint') {
-        pts.push(n.latlng);
-        if (Array.isArray(n.events)) {
-          n.events.forEach((ev) => pts.push(ev.latlng));
-        }
+        if (n.events?.length) n.events.forEach((ev) => pts.push(ev.latlng));
+        else pts.push(n.latlng);
       }
     }),
   );

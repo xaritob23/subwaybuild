@@ -6,6 +6,7 @@ import type {
   Line,
   LineNode,
   MapEvent,
+  SectionClosure,
   Station,
   Transfer,
   WPEvent,
@@ -13,6 +14,9 @@ import type {
 import {
   deriveEvents,
   genId,
+  nodesInSection,
+  readClosurePeriod,
+  recordWaypointPosition,
   sortWPEvents,
   stepIsoDate,
   wrapLatLng,
@@ -58,7 +62,10 @@ function buildDemoState(): AppState {
     s_univ: { id: 's_univ', name: 'Universitet', latlng: [55.6931, 37.5344], openDate: '1959-01-12' },
 
     s_bel: { id: 's_bel', name: 'Belorusskaya', latlng: [55.7768, 37.5835], openDate: '1938-09-11' },
-    s_may: { id: 's_may', name: 'Mayakovskaya', latlng: [55.7697, 37.5963], openDate: '1938-09-11' },
+    s_may: {
+      id: 's_may', name: 'Mayakovskaya', latlng: [55.7697, 37.5963], openDate: '1938-09-11',
+      closeScope: 'station', closeDate: '1955-04-01', reopenDate: '1955-08-01',
+    },
     s_tver: { id: 's_tver', name: 'Teatralnaya', latlng: [55.7586, 37.6194], openDate: '1938-09-11' },
     s_nov: { id: 's_nov', name: 'Novokuznetskaya', latlng: [55.7422, 37.6292], openDate: '1943-11-20' },
     s_pav: { id: 's_pav', name: 'Paveletskaya', latlng: [55.7313, 37.6378], openDate: '1943-11-20' },
@@ -68,7 +75,7 @@ function buildDemoState(): AppState {
       latlng: [55.7228, 37.6438],
       openDate: '1943-11-20',
       closeDate: '1960-05-01',
-      reopenDate: '1963-04-15',
+      closeScope: 'adjacent',
     },
 
     s_kurs: { id: 's_kurs', name: 'Kurskaya', latlng: [55.7584, 37.6594], openDate: '1950-01-01' },
@@ -85,6 +92,13 @@ function buildDemoState(): AppState {
       bg: '#e53935',
       fg: '#ffffff',
       openDate: '1935-05-15',
+      sectionClosures: [{
+        id: 'demo_red_works',
+        fromStationId: 's_kom',
+        toStationId: 's_lub',
+        closeDate: '1956-02-01',
+        reopenDate: '1956-06-01',
+      }],
       circular: false,
       smooth: true,
       nodes: [
@@ -111,7 +125,7 @@ function buildDemoState(): AppState {
       id: 'L2',
       label: '2',
       title: 'Line 2 · Green',
-      description: 'Wartime extension; temporary terminus closed 1960, reopened 1963',
+      description: 'Wartime extension south; temporary terminus closed 1960',
       bg: '#2e7d32',
       fg: '#ffffff',
       openDate: '1938-09-11',
@@ -141,7 +155,7 @@ function buildDemoState(): AppState {
         { type: 'station', id: 's_pav' },
         { type: 'station', id: 's_tag' },
         { type: 'station', id: 's_kurs' },
-        { type: 'station', id: 's_kom' },
+        { type: 'station', id: 's_kom', openDate: '1952-01-30' },
         {
           type: 'waypoint',
           id: 'wp_ring_north',
@@ -155,7 +169,7 @@ function buildDemoState(): AppState {
   };
 
   const transfers: Record<string, Transfer> = {
-    tr1: { id: 'tr1', a: 's_okh', b: 's_tver' },
+    tr1: { id: 'tr1', a: 's_okh', b: 's_tver', openDate: '1944-01-01' },
   };
 
   return { stations, lines, transfers };
@@ -168,8 +182,8 @@ export default function App() {
   const [selectedWaypointId, setSelectedWaypointId] = useState<string | null>(null);
   const [editMode, setEditMode] = useState<'station' | 'waypoint'>('station');
   const [editorDate, setEditorDate] = useState<string>(today());
+  const [recordWaypointMoves, setRecordWaypointMoves] = useState(true);
   const [autoStepMonths, setAutoStepMonths] = useState<number>(0);
-  const [silentMove, setSilentMove] = useState<boolean>(false);
   const [dark, setDark] = useState(false);
   const [tilesKey, setTilesKey] = useState<TilesKey>('osm');
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -263,6 +277,7 @@ export default function App() {
         name: nextName('Station', p.stations),
         latlng: wrapLatLng(latlng),
         openDate,
+        closeScope: 'station',
       };
       const node: LineNode = { type: 'station', id: sid };
       return {
@@ -310,6 +325,23 @@ export default function App() {
     });
   };
 
+  const updateStopDate = (lineId: string, stationId: string, openDate: string | null) => {
+    setState((p) => {
+      const line = p.lines[lineId];
+      if (!line) return p;
+      const nodes = line.nodes.map((n) => n.type === 'station' && n.id === stationId ? { ...n, openDate } : n);
+      return { ...p, lines: { ...p.lines, [lineId]: { ...line, nodes } } };
+    });
+  };
+
+  const updateTransferDate = (id: string, openDate: string | null) => {
+    setState((p) => {
+      const transfer = p.transfers?.[id];
+      if (!transfer) return p;
+      return { ...p, transfers: { ...p.transfers, [id]: { ...transfer, openDate } } };
+    });
+  };
+
   const deleteStation = (id: string) => {
     setState((p) => {
       const stations = { ...p.stations };
@@ -319,6 +351,7 @@ export default function App() {
         lines[l.id] = {
           ...l,
           nodes: l.nodes.filter((n) => !(n.type === 'station' && n.id === id)),
+          sectionClosures: l.sectionClosures?.filter((s) => s.fromStationId !== id && s.toStationId !== id),
         };
       });
       const transfers: Record<string, Transfer> = {};
@@ -361,19 +394,14 @@ export default function App() {
     });
     setSelectedStationId(null);
     setSelectedWaypointId(wpId);
-    showToast('Waypoint added — change Event date & drag it to record a route shift');
+    showToast(recordWaypointMoves
+      ? 'Waypoint added. Set an event date to record a route shift.'
+      : 'Waypoint added. Drag recording is off.');
   };
 
-  const moveWaypoint = (
-    lineId: string,
-    wpId: string,
-    latlng: LatLng,
-    commit: boolean,
-    from?: LatLng | null,
-  ) => {
+  const moveWaypoint = (lineId: string, wpId: string, latlng: LatLng, commit: boolean) => {
     const clean = wrapLatLng(latlng);
-    let loggedNewEvent = false;
-    let silent = false;
+    const date = editorDate || null;
     setState((p) => {
       const line = p.lines[lineId];
       if (!line) return p;
@@ -382,58 +410,14 @@ export default function App() {
       const wp = line.nodes[idx];
       if (wp.type !== 'waypoint') return p;
       const nodes = [...line.nodes];
-      if (!commit) {
-        nodes[idx] = { ...wp, latlng: clean };
-      } else if (silentMove) {
-        // Silent nudge: shift the whole history by the drag vector, no new event.
-        const origin = from ?? wp.latlng;
-        const dLat = clean[0] - origin[0];
-        const dLng = clean[1] - origin[1];
-        nodes[idx] = {
-          ...wp,
-          latlng: clean,
-          events: (Array.isArray(wp.events) && wp.events.length
-            ? wp.events
-            : [{ date: null, latlng: clean }]
-          ).map((ev) => ({ ...ev, latlng: [ev.latlng[0] + dLat, ev.latlng[1] + dLng] })),
-        };
-        silent = true;
-      } else {
-        const baseEvents = Array.isArray(wp.events) && wp.events.length
-          ? [...wp.events]
-          : [{ date: null, latlng: clean }];
-        const date = editorDate || null;
-        const existingIdx = baseEvents.findIndex((ev) => ev.date === date);
-        if (existingIdx >= 0) {
-          baseEvents[existingIdx] = { date, latlng: clean };
-        } else if (date) {
-          baseEvents.push({ date, latlng: clean });
-          loggedNewEvent = true;
-        } else {
-          baseEvents[baseEvents.length - 1] = { date: null, latlng: clean };
-        }
-        let sorted = sortWPEvents(baseEvents);
-        // Persist the dragged position into the latest keyframe as well:
-        // the track stays where the user put it (on the map and at the end
-        // of the animation) instead of "snapping back" to an older position.
-        const latest = sorted[sorted.length - 1];
-        if (latest && (latest.latlng[0] !== clean[0] || latest.latlng[1] !== clean[1])) {
-          sorted = sorted.map((ev, i) =>
-            i === sorted.length - 1 ? { ...ev, latlng: clean } : ev,
-          );
-        }
-        nodes[idx] = { ...wp, latlng: clean, events: sorted };
-      }
+      nodes[idx] = commit && recordWaypointMoves
+        ? recordWaypointPosition(wp, clean, date)
+        : { ...wp, latlng: clean };
       return { ...p, lines: { ...p.lines, [lineId]: { ...line, nodes } } };
     });
     if (commit) {
-      showToast(
-        silent
-          ? 'Waypoint moved — history untouched'
-          : loggedNewEvent
-            ? `Route realignment logged on ${editorDate}`
-            : `Waypoint position updated (${editorDate || 'initial'})`,
-      );
+      if (!recordWaypointMoves) showToast('Waypoint moved in the editor. History unchanged.');
+      else showToast(date ? `Waypoint position saved for ${date}` : 'Latest waypoint position updated');
     }
   };
 
@@ -451,13 +435,8 @@ export default function App() {
       const wp = line.nodes[idx];
       if (wp.type !== 'waypoint' || !wp.events[evIdx]) return p;
       const nextEvents = wp.events.map((ev, i) => (i === evIdx ? { ...ev, date } : ev));
-      const sorted = sortWPEvents(nextEvents);
       const nodes = [...line.nodes];
-      nodes[idx] = {
-        ...wp,
-        latlng: sorted[sorted.length - 1]?.latlng ?? wp.latlng,
-        events: sorted,
-      };
+      nodes[idx] = { ...wp, events: sortWPEvents(nextEvents) };
       return { ...p, lines: { ...p.lines, [lineId]: { ...line, nodes } } };
     });
   };
@@ -469,12 +448,14 @@ export default function App() {
       const idx = line.nodes.findIndex((n) => n.type === 'waypoint' && n.id === wpId);
       if (idx < 0) return p;
       const wp = line.nodes[idx];
-      if (wp.type !== 'waypoint' || wp.events.length <= 1) return p;
-      const filtered = sortWPEvents(wp.events.filter((_, i) => i !== evIdx));
+      if (wp.type !== 'waypoint' || wp.events.length <= 1 || !wp.events[evIdx]) return p;
+      const filtered = wp.events.filter((_, i) => i !== evIdx);
+      const matchesPosition = (ev: WPEvent) => ev.latlng[0] === wp.latlng[0] && ev.latlng[1] === wp.latlng[1];
+      const removedCurrentPosition = matchesPosition(wp.events[evIdx]) && !filtered.some(matchesPosition);
       const nodes = [...line.nodes];
       nodes[idx] = {
         ...wp,
-        latlng: filtered[filtered.length - 1].latlng,
+        latlng: removedCurrentPosition ? filtered[filtered.length - 1].latlng : wp.latlng,
         events: filtered,
       };
       return { ...p, lines: { ...p.lines, [lineId]: { ...line, nodes } } };
@@ -567,12 +548,12 @@ export default function App() {
 
   const saveToFile = () => {
     const data = {
-      version: 21,
+      version: 23,
       savedAt: new Date().toISOString(),
       stations: state.stations,
       lines: state.lines,
       transfers: state.transfers ?? {},
-      settings: { dark, tilesKey, editorDate },
+      settings: { dark, tilesKey, editorDate, recordWaypointMoves },
     };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -619,9 +600,10 @@ export default function App() {
             name: String(s.name ?? 'Station'),
             latlng: wrapLatLng([lat, lng]),
             openDate: typeof s.openDate === 'string' && s.openDate ? s.openDate : null,
+            transferDate: typeof s.transferDate === 'string' && s.transferDate ? s.transferDate : null,
             closeDate: typeof s.closeDate === 'string' && s.closeDate ? s.closeDate : null,
             reopenDate: typeof s.reopenDate === 'string' && s.reopenDate ? s.reopenDate : null,
-            closeSections: typeof s.closeSections === 'boolean' ? s.closeSections : true,
+            closeScope: s.closeScope === 'station' || s.closeScope === 'adjacent' ? s.closeScope : undefined,
           };
         });
 
@@ -630,7 +612,7 @@ export default function App() {
         const normalizeNode = (raw: Record<string, unknown>): LineNode | null => {
           if (!raw || typeof raw !== 'object') return null;
           if (raw.type === 'station' && typeof raw.id === 'string' && stations[raw.id]) {
-            return { type: 'station', id: raw.id };
+            return { type: 'station', id: raw.id, openDate: typeof raw.openDate === 'string' && raw.openDate ? raw.openDate : undefined };
           }
           if (raw.type === 'waypoint') {
             const ll = raw.latlng;
@@ -653,7 +635,7 @@ export default function App() {
             return {
               type: 'waypoint',
               id: typeof raw.id === 'string' && raw.id ? raw.id : genId(),
-              latlng: sorted[sorted.length - 1].latlng,
+              latlng: clean,
               events: sorted,
             };
           }
@@ -665,7 +647,7 @@ export default function App() {
           Object.values(rawLines).forEach((l) => {
             if (!l || typeof l.id !== 'string') return;
             const rawNodes = Array.isArray(l.nodes) ? (l.nodes as Record<string, unknown>[]) : [];
-            lines[l.id] = {
+            const line: Line = {
               id: l.id,
               label: String(l.label ?? '?').slice(0, 4),
               title: String(l.title ?? ''),
@@ -679,6 +661,22 @@ export default function App() {
               smooth: l.smooth !== false,
               nodes: rawNodes.map(normalizeNode).filter((n): n is LineNode => n !== null),
             };
+            if (Array.isArray(l.sectionClosures)) {
+              const saved = l.sectionClosures as (Record<string, unknown> | null)[];
+              line.sectionClosures = saved.flatMap((sc) => {
+                if (!sc || typeof sc.fromStationId !== 'string' || typeof sc.toStationId !== 'string' ||
+                  typeof sc.closeDate !== 'string') return [];
+                const section: SectionClosure = {
+                  id: typeof sc.id === 'string' && sc.id ? sc.id : genId(),
+                  fromStationId: sc.fromStationId,
+                  toStationId: sc.toStationId,
+                  closeDate: sc.closeDate,
+                  reopenDate: typeof sc.reopenDate === 'string' && sc.reopenDate ? sc.reopenDate : null,
+                };
+                return readClosurePeriod(section) && nodesInSection(line, section).length ? [section] : [];
+              });
+            }
+            lines[l.id] = line;
           });
         } else if (data.lineMeta && typeof data.lineMeta === 'object') {
           const meta = data.lineMeta as Record<string, Record<string, unknown>>;
@@ -692,7 +690,7 @@ export default function App() {
               title: String(m?.title ?? ''),
               bg: String(m?.bg ?? '#888888'),
               fg: String(m?.fg ?? '#ffffff'),
-              openDate: null,
+              openDate: typeof m?.openDate === 'string' ? m.openDate : null,
               circular: Boolean(ls.circular),
               smooth: ls.smooth !== false,
               nodes: rawNodes.map(normalizeNode).filter((n): n is LineNode => n !== null),
@@ -709,7 +707,7 @@ export default function App() {
           if (!t || typeof t.a !== 'string' || typeof t.b !== 'string') return;
           if (t.a === t.b || !stations[t.a] || !stations[t.b]) return;
           const id = typeof t.id === 'string' && t.id ? t.id : genId();
-          transfers[id] = { id, a: t.a, b: t.b };
+          transfers[id] = { id, a: t.a, b: t.b, openDate: typeof t.openDate === 'string' && t.openDate ? t.openDate : undefined };
         });
 
         setState({ stations, lines, transfers });
@@ -720,15 +718,11 @@ export default function App() {
         const s = data.settings ?? {};
         if (typeof s.dark === 'boolean') setDark(s.dark);
         else if (s.theme === 'dark' || s.theme === 'light') setDark(s.theme === 'dark');
-        if (
-          s.tilesKey === 'osm' ||
-          s.tilesKey === 'esri-dark' ||
-          s.tilesKey === 'carto-dark' ||
-          s.tilesKey === 'esri'
-        ) {
-          setTilesKey(s.tilesKey === 'carto-dark' ? 'esri-dark' : s.tilesKey);
+        if (s.tilesKey === 'osm' || s.tilesKey === 'carto-dark' || s.tilesKey === 'esri') {
+          setTilesKey(s.tilesKey);
         }
-        if (typeof s.editorDate === 'string' && s.editorDate) setEditorDate(s.editorDate);
+        if (typeof s.editorDate === 'string') setEditorDate(s.editorDate);
+        setRecordWaypointMoves(s.recordWaypointMoves !== false);
 
         const pts = Object.values(stations).map((st) => st.latlng);
         if (pts.length && mapRef.current) {
@@ -762,17 +756,7 @@ export default function App() {
     showToast('Cleared');
   };
 
-  const toggleDark = () => {
-    setDark((d) => {
-      const nd = !d;
-      setTilesKey((tk) => {
-        if (nd && (tk === 'osm' || tk === 'esri-dark')) return 'esri-dark';
-        if (!nd && tk === 'esri-dark') return 'osm';
-        return tk;
-      });
-      return nd;
-    });
-  };
+  const toggleDark = () => setDark((d) => !d);
 
   const activeLine = activeLineId ? state.lines[activeLineId] : null;
   const modeLabel = !activeLine
@@ -811,7 +795,7 @@ export default function App() {
             className="rounded-md border border-[var(--border)] bg-[var(--panel)] px-2 py-1 text-[11px] font-semibold text-[var(--text)] shadow"
           >
             <option value="osm">OSM</option>
-            <option value="esri-dark">Esri Dark</option>
+            <option value="carto-dark">Carto Dark</option>
             <option value="esri">Esri Satellite</option>
           </select>
         </div>
@@ -852,8 +836,8 @@ export default function App() {
         editMode={editMode}
         dark={dark}
         editorDate={editorDate}
+        recordWaypointMoves={recordWaypointMoves}
         autoStepMonths={autoStepMonths}
-        silentMove={silentMove}
         mobileOpen={mobileOpen}
         setActiveLineId={(id) => {
           setActiveLineId(id);
@@ -863,8 +847,8 @@ export default function App() {
         setSelectedStationId={setSelectedStationId}
         setSelectedWaypointId={setSelectedWaypointId}
         setEditorDate={setEditorDate}
+        setRecordWaypointMoves={setRecordWaypointMoves}
         setAutoStepMonths={setAutoStepMonths}
-        setSilentMove={setSilentMove}
         onToggleDark={toggleDark}
         onToggleMobile={() => setMobileOpen(false)}
         onSearch={searchCity}
@@ -872,6 +856,8 @@ export default function App() {
         onUpdateLine={updateLine}
         onDeleteLine={deleteLine}
         onUpdateStation={updateStation}
+        onUpdateStopDate={updateStopDate}
+        onUpdateTransferDate={updateTransferDate}
         onAddStationToActiveLine={addStationToActiveLine}
         onDeleteStation={deleteStation}
         onFocusStation={focusStation}

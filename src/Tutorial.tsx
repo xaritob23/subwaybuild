@@ -36,8 +36,8 @@ const STEPS: Step[] = [
     points: [
       <>The <b>Event date</b> field is the “current year” of your editing. Every new station receives it as its opening date.</>,
       <>Use the <b>+1m / +6m / +1y / +5y</b> buttons to move forward in time between sections, or enable <b>Auto-advance</b> so each new station is a few months later.</>,
-      <>Each station’s opening date can be changed later in the inspector. A line’s own date (optional) is used when it has no dated stations.</>,
-      <>The route diagram lists stations with their dates — “no date” stations are always visible.</>,
+      <>Set <b>Line opening date</b> in line settings to start a new line between existing stations on a later date. Its tracks grow into view when service starts.</>,
+      <>A shared station becomes an interchange once a second line serves it. In the station inspector, <b>Service and transfers</b> lets you set a stop's own service date or a later transfer opening date.</>,
     ],
   },
   {
@@ -45,8 +45,8 @@ const STEPS: Step[] = [
     title: 'Step 3 — Waypoints & route realignments',
     points: [
       <>Switch to <b>+ Waypoint</b> and click the map to add invisible curve-control points between stations.</>,
-      <>Set a <b>later Event date</b>, then drag the waypoint: the app records a <b>route realignment event</b>. In the video the track morphs to the new alignment on that date, with the old route fading out as a dashed ghost.</>,
-      <>Enable <b>🔇 Move waypoints without history</b> in the line controls to nudge the curve for layout purposes — the whole history shifts together and no event is recorded.</>,
+      <>Set an <b>Event date</b> and drag the waypoint to record its position for that date. Other dates stay unchanged. In the video the track morphs to the new alignment on that date.</>,
+      <>Turn off <b>Record waypoint moves</b> to drag a point in the editor without changing any recorded position or the animation.</>,
       <>Click a waypoint to see its <b>route history</b>: edit the date of each keyframe or delete one.</>,
       <>Waypoints are never shown as points in the animation — only the track changes.</>,
     ],
@@ -55,11 +55,10 @@ const STEPS: Step[] = [
     emoji: '🚧',
     title: 'Step 4 — Closing stations and sections',
     points: [
-      <>Open a station inspector and set a <b>Closing date</b>. From that date the station and the track to its neighbours are drawn <b>grey and semi-transparent</b> in the animation.</>,
-      <>Switch <b>“Also close adjacent track”</b> off to close <b>only the station</b> while the line keeps running.</>,
-      <>Add a <b>🔄 Reopens on</b> date to make the closure <b>temporary</b> — the section turns back to its colour on that date (also available for whole lines in ✎ Edit line settings).</>,
-      <>Closures and reopens appear as 🚧 /  events on the timeline and the camera flies to them.</>,
-      <>The demo includes “Zatsepa (temporary)”: closed in 1960, reopened in 1963 — play it to see both effects.</>,
+      <>In the station inspector, choose <b>Station only</b> to close the stop without changing its tracks. Choose <b>Station and adjacent tracks</b> to close both.</>,
+      <>For track only, select a line and open <b>Section closures</b>. Pick the two stations that bound the section. The whole line can be closed in <b>Edit line settings</b>.</>,
+      <>Set a <b>Closing date</b> and a <b>Reopening date</b> to schedule a temporary closure. The closed part turns grey, then returns to service on the reopening date. Leave reopening blank for a permanent closure.</>,
+      <>In the demo, watch Mayakovskaya in 1955 for a station-only closure, then Komsomolskaya to Lubyanka in 1956 for a track closure and reopening. These events are illustrative.</>,
     ],
   },
   {
@@ -67,9 +66,9 @@ const STEPS: Step[] = [
     title: 'Step 5 — Animation & recording',
     points: [
       <>Press <b>🎬 Animate</b>. The camera starts from a full-network overview, <b>flies to each event, zooms in</b>, shows an event card, and glides to the next location.</>,
-      <>Toggle <b>🗺️ Map / 📐 Grid</b> background, <b>🏷️ Names</b> and the <b>📊 Legend</b> (line name, description and station statistics).</>,
+      <>Use <b>Map on / Grid</b> to switch between OpenStreetMap and a schematic background. Use <b>Names</b> and <b>Legend</b> to control the station labels and line statistics.</>,
       <>Use Space, ←/→ (previous/next stage), the speed selector, or drag/scroll the canvas to inspect manually (press 🎯 Auto camera to resume).</>,
-      <><b>⏺ Record WebM</b> replays the whole timeline and downloads a video file; <b>📸 PNG</b> saves the current frame.</>,
+      <>Select <b>MP4</b> or <b>WebM</b>, then press <b>Record</b>. Playback restarts and the video downloads at the end. <b>Stop and save</b> exports a shorter clip, and <b>PNG</b> saves the current frame.</>,
     ],
     tip: 'Add a short description to each line in “Edit line settings” — it is shown in the legend.',
   },

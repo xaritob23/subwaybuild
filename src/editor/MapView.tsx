@@ -3,17 +3,22 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import type { AppState, LatLng, Line } from '../types';
 import { linePath, wrapLatLng } from '../geo';
+import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
 
-export type TilesKey = 'osm' | 'esri-dark' | 'esri';
+export type TilesKey = 'osm' | 'carto-dark' | 'esri';
 
 const TILE_PROVIDERS: Record<TilesKey, { url: string; opts: L.TileLayerOptions }> = {
   osm: {
-    url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
-    opts: { attribution: '&copy; OSM', maxZoom: 19 },
+    url: `${OSM_TILE_ORIGIN}/{z}/{x}/{y}.png`,
+    opts: {
+      attribution: `<a href="${OSM_COPYRIGHT_URL}">${OSM_ATTRIBUTION}</a>`,
+      crossOrigin: 'anonymous',
+      maxZoom: 19,
+    },
   },
-  'esri-dark': {
-    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',
-    opts: { attribution: '&copy; Esri &copy; OSM', maxZoom: 18 },
+  'carto-dark': {
+    url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
+    opts: { attribution: '&copy; OSM &copy; CARTO', subdomains: 'abcd', maxZoom: 19 },
   },
   esri: {
     url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
@@ -35,13 +40,7 @@ export interface MapViewProps {
   onAddStation: (latlng: LatLng, insertAfter: number) => void;
   onAddWaypoint: (latlng: LatLng, insertAfter: number) => void;
   onDragStation: (id: string, latlng: LatLng) => void;
-  onMoveWaypoint: (
-    lineId: string,
-    wpId: string,
-    latlng: LatLng,
-    commit: boolean,
-    from?: LatLng | null,
-  ) => void;
+  onMoveWaypoint: (lineId: string, wpId: string, latlng: LatLng, commit: boolean) => void;
 }
 
 function segProject(map: L.Map, A: LatLng, B: LatLng, P: LatLng) {
@@ -99,12 +98,6 @@ export function findInsertion(map: L.Map, state: AppState, line: Line, P: LatLng
   return valid[bestSeg].idx;
 }
 
-/** True while the marker's native Leaflet drag is in progress. */
-const isDragging = (m: L.Marker) => {
-  const d = (m as unknown as { _draggable?: { moving?: () => boolean } })._draggable;
-  return Boolean(d && typeof d.moving === 'function' && d.moving());
-};
-
 export default function MapView(props: MapViewProps) {
   const divRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -115,6 +108,7 @@ export default function MapView(props: MapViewProps) {
   const stMarkers = useRef(new Map<string, L.Marker>());
   const wpMarkers = useRef(new Map<string, L.Marker>());
   const previewRef = useRef<L.Polyline | null>(null);
+  const draggedMarker = useRef<L.Marker | null>(null);
   const propsRef = useRef(props);
   propsRef.current = props;
 
@@ -123,6 +117,16 @@ export default function MapView(props: MapViewProps) {
       mapRef.current.removeLayer(previewRef.current);
     }
     previewRef.current = null;
+  };
+
+  const trackDrag = (marker: L.Marker) => {
+    marker.on('dragstart', () => {
+      draggedMarker.current = marker;
+      clearPreview();
+    });
+    marker.on('dragend remove', () => {
+      if (draggedMarker.current === marker) draggedMarker.current = null;
+    });
   };
 
   // ---- init / dispose ----
@@ -152,6 +156,7 @@ export default function MapView(props: MapViewProps) {
     });
 
     map.on('mousemove', (e: L.LeafletMouseEvent) => {
+      if (draggedMarker.current) return;
       const p = propsRef.current;
       const line = p.activeLineId ? p.state.lines[p.activeLineId] : null;
       if (!line) {
@@ -221,6 +226,7 @@ export default function MapView(props: MapViewProps) {
       stMarkers.current.clear();
       wpMarkers.current.clear();
       previewRef.current = null;
+      draggedMarker.current = null;
     };
   }, []);
 
@@ -348,6 +354,7 @@ export default function MapView(props: MapViewProps) {
           iconAnchor: [9, 9],
         });
         m = L.marker(st.latlng, { icon, draggable: true, zIndexOffset: 200 });
+        trackDrag(m);
         m.addTo(map);
         stMarkers.current.set(st.id, m);
         m.on('click', (ev) => {
@@ -355,7 +362,7 @@ export default function MapView(props: MapViewProps) {
           propsRef.current.onSelectWaypoint(null);
           propsRef.current.onSelectStation(st.id);
         });
-        m.on('drag', (ev) => {
+        m.on('drag dragend', (ev) => {
           const ll = (ev.target as L.Marker).getLatLng().wrap();
           propsRef.current.onDragStation(st.id, wrapLatLng([ll.lat, ll.lng]));
         });
@@ -367,8 +374,11 @@ export default function MapView(props: MapViewProps) {
         dot.className = 'sdot' + (hasXfer ? ' xfer' : '') + (sel ? ' sel' : '');
         dot.style.borderColor = hasXfer ? '' : lines[lids[0]]?.bg || '#888';
       }
-      if (!isDragging(m)) m.setLatLng(st.latlng);
-      m.setZIndexOffset(sel ? 600 : 200);
+      if (draggedMarker.current !== m) {
+        if (!m.getLatLng().equals(st.latlng)) m.setLatLng(st.latlng);
+        const offset = sel ? 600 : 200;
+        if (m.options.zIndexOffset !== offset) m.setZIndexOffset(offset);
+      }
       m.setTooltipContent(st.name + (st.openDate ? ' · ' + st.openDate : ' · no date'));
     });
     Array.from(stMarkers.current.entries()).forEach(([id, m]) => {
@@ -407,25 +417,15 @@ export default function MapView(props: MapViewProps) {
             iconSize: [14, 14],
             iconAnchor: [7, 7],
           });
-          let dragFrom: LatLng | null = null;
           m = L.marker(n.latlng, { icon, draggable: true, zIndexOffset: 250 });
-          m.on('dragstart', () => {
-            dragFrom = n.latlng;
-          });
+          trackDrag(m);
           m.on('drag', (ev) => {
             const ll = (ev.target as L.Marker).getLatLng().wrap();
             propsRef.current.onMoveWaypoint(activeId, n.id, wrapLatLng([ll.lat, ll.lng]), false);
           });
           m.on('dragend', (ev) => {
             const ll = (ev.target as L.Marker).getLatLng().wrap();
-            propsRef.current.onMoveWaypoint(
-              activeId,
-              n.id,
-              wrapLatLng([ll.lat, ll.lng]),
-              true,
-              dragFrom,
-            );
-            dragFrom = null;
+            propsRef.current.onMoveWaypoint(activeId, n.id, wrapLatLng([ll.lat, ll.lng]), true);
             propsRef.current.onSelectStation(null);
             propsRef.current.onSelectWaypoint(n.id);
           });
@@ -445,12 +445,12 @@ export default function MapView(props: MapViewProps) {
             'wpt' + (hasMoves ? ' wpt-moved' : '') + (sel ? ' sel' : '');
           dot.style.borderColor = hasMoves ? line.bg : '#777';
         }
-        if (!isDragging(m)) m.setLatLng(n.latlng);
+        if (draggedMarker.current !== m && !m.getLatLng().equals(n.latlng)) m.setLatLng(n.latlng);
         const movesCount = Math.max(0, (n.events?.length ?? 1) - 1);
         m.setTooltipContent(
           movesCount > 0
             ? `Waypoint · ${movesCount} route change${movesCount > 1 ? 's' : ''} (click to edit)`
-            : 'Waypoint (drag on a new Event date to log a route change)',
+            : 'Waypoint (drag to move, click for route history)',
         );
 
         if (sel && hasMoves) {

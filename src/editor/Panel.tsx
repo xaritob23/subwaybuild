@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import type { AppState, Line, MapEvent, Station, WaypointNode } from '../types';
-import { countWaypointMoves, fmtDate, parseDate, stepIsoDate } from '../geo';
+import type { AppState, Line, MapEvent, Station, StationStop, WaypointNode } from '../types';
+import { countWaypointMoves, fmtDate, parseDate, readClosurePeriod, stationClosureScope, stepIsoDate } from '../geo';
+import { ClosureDateFields, SectionClosureEditor } from './ClosureEditor';
 
 export interface PanelProps {
   state: AppState;
@@ -11,16 +12,16 @@ export interface PanelProps {
   editMode: 'station' | 'waypoint';
   dark: boolean;
   editorDate: string;
+  recordWaypointMoves: boolean;
   autoStepMonths: number;
-  silentMove: boolean;
   mobileOpen: boolean;
   setActiveLineId: (id: string | null) => void;
   setEditMode: (m: 'station' | 'waypoint') => void;
   setSelectedStationId: (id: string | null) => void;
   setSelectedWaypointId: (id: string | null) => void;
   setEditorDate: (d: string) => void;
+  setRecordWaypointMoves: (record: boolean) => void;
   setAutoStepMonths: (m: number) => void;
-  setSilentMove: (v: boolean) => void;
   onToggleDark: () => void;
   onToggleMobile: () => void;
   onSearch: (q: string) => void;
@@ -34,6 +35,8 @@ export interface PanelProps {
   onUpdateLine: (id: string, patch: Partial<Line>) => void;
   onDeleteLine: (id: string) => void;
   onUpdateStation: (id: string, patch: Partial<Station>) => void;
+  onUpdateStopDate: (lineId: string, stationId: string, date: string | null) => void;
+  onUpdateTransferDate: (id: string, date: string | null) => void;
   onAddStationToActiveLine: (sid: string) => void;
   onDeleteStation: (id: string) => void;
   onFocusStation: (id: string) => void;
@@ -71,8 +74,8 @@ export default function Panel(props: PanelProps) {
     editMode,
     dark,
     editorDate,
+    recordWaypointMoves,
     autoStepMonths,
-    silentMove,
     mobileOpen,
   } = props;
   const [searchQ, setSearchQ] = useState('');
@@ -88,6 +91,7 @@ export default function Panel(props: PanelProps) {
 
   const activeLine = activeLineId ? state.lines[activeLineId] ?? null : null;
   const selStation = selectedStationId ? state.stations[selectedStationId] ?? null : null;
+  const closureScope = selStation ? stationClosureScope(selStation) : 'station';
 
   let selWaypoint: { line: Line; wp: WaypointNode } | null = null;
   if (selectedWaypointId) {
@@ -119,11 +123,11 @@ export default function Panel(props: PanelProps) {
     setAddOpen(false);
   };
 
-  const stationOnActiveLine = Boolean(
-    selStation &&
-      activeLine &&
-      activeLine.nodes.some((n) => n.type === 'station' && n.id === selStation.id),
-  );
+  const activeStop = activeLine?.nodes.find((n): n is StationStop => n.type === 'station' && n.id === selStation?.id);
+  const stationLines = selStation ? Object.values(state.lines)
+    .filter((line) => line.nodes.some((node) => node.type === 'station' && node.id === selStation.id)) : [];
+  const stationTransfers = selStation ? Object.values(state.transfers ?? {})
+    .filter((transfer) => transfer.a === selStation.id || transfer.b === selStation.id) : [];
 
   return (
     <div
@@ -178,6 +182,7 @@ export default function Panel(props: PanelProps) {
           <SectionTitle>📅 Event date</SectionTitle>
           <input
             type="date"
+            aria-label="Event date"
             className={inputCls}
             value={editorDate}
             onChange={(e) => props.setEditorDate(e.target.value)}
@@ -212,9 +217,19 @@ export default function Panel(props: PanelProps) {
               <option value={12}>+1 year</option>
             </select>
           </label>
+          <label className="mt-2 flex items-center gap-2 text-[11px] font-semibold">
+            <input
+              type="checkbox"
+              className="accent-[var(--accent)]"
+              checked={recordWaypointMoves}
+              onChange={(e) => props.setRecordWaypointMoves(e.target.checked)}
+            />
+            Record waypoint moves
+          </label>
           <p className="mt-1.5 text-[10px] leading-snug text-[var(--text-2)]">
-            New stations open on this date. Changing the date and dragging a waypoint records a
-            route realignment event in the video.
+            {recordWaypointMoves
+              ? 'New stations and waypoint moves use the event date.'
+              : 'Waypoint drags affect only the editor. The animation history stays unchanged.'}
           </p>
         </div>
 
@@ -357,17 +372,6 @@ export default function Panel(props: PanelProps) {
                 </button>
               </div>
 
-              <label
-                className="flex items-center justify-between text-[11px] text-[var(--text)]"
-                title="Drag waypoints to nudge the curve without recording a new realignment event (the whole history shifts together)"
-              >
-                🔇 Move waypoints without history
-                <input
-                  type="checkbox"
-                  checked={silentMove}
-                  onChange={(e) => props.setSilentMove(e.target.checked)}
-                />
-              </label>
               <label className="flex items-center justify-between text-[11px] text-[var(--text)]">
                 ⟳ Circular
                 <input
@@ -434,43 +438,17 @@ export default function Panel(props: PanelProps) {
                       }
                     />
                   </label>
-                  <div className="flex gap-2">
-                    <label className="block flex-1 text-[10px] text-[var(--text-2)]">
-                      Line opening date
-                      <input
-                        type="date"
-                        className={inputCls + ' mt-0.5'}
-                        value={activeLine.openDate ?? ''}
-                        onChange={(e) =>
-                          props.onUpdateLine(activeLine.id, { openDate: e.target.value || null })
-                        }
-                      />
-                    </label>
-                    <label className="block flex-1 text-[10px] text-[var(--text-2)]">
-                      🚧 Line closing date
-                      <input
-                        type="date"
-                        className={inputCls + ' mt-0.5'}
-                        value={activeLine.closeDate ?? ''}
-                        onChange={(e) =>
-                          props.onUpdateLine(activeLine.id, { closeDate: e.target.value || null })
-                        }
-                      />
-                    </label>
-                    <label className="block flex-1 text-[10px] text-[var(--text-2)]">
-                      🔄 Reopens (temporary)
-                      <input
-                        type="date"
-                        className={inputCls + ' mt-0.5'}
-                        value={activeLine.reopenDate ?? ''}
-                        onChange={(e) =>
-                          props.onUpdateLine(activeLine.id, {
-                            reopenDate: e.target.value || null,
-                          })
-                        }
-                      />
-                    </label>
-                  </div>
+                  <label className="block text-[10px] text-[var(--text-2)]">
+                    Line opening date
+                    <input
+                      type="date"
+                      className={inputCls + ' mt-0.5'}
+                      value={activeLine.openDate ?? ''}
+                      onChange={(e) => props.onUpdateLine(activeLine.id, { openDate: e.target.value || null })}
+                    />
+                  </label>
+                  <ClosureDateFields prefix="Line " dates={activeLine}
+                    onChange={(dates) => props.onUpdateLine(activeLine.id, dates)} />
                   <button
                     onClick={() => {
                       if (
@@ -487,6 +465,13 @@ export default function Panel(props: PanelProps) {
                   </button>
                 </div>
               </details>
+              <SectionClosureEditor
+                key={activeLine.id}
+                line={activeLine}
+                stations={state.stations}
+                editorDate={editorDate}
+                onChange={(sectionClosures) => props.onUpdateLine(activeLine.id, { sectionClosures })}
+              />
             </div>
           )}
         </div>
@@ -510,73 +495,29 @@ export default function Panel(props: PanelProps) {
                 placeholder="Station name"
                 onChange={(e) => props.onUpdateStation(selStation.id, { name: e.target.value })}
               />
-              <div className="flex gap-2">
-                <label className="block flex-1 text-[10px] text-[var(--text-2)]">
-                  Opening date
-                  <input
-                    type="date"
-                    className={inputCls + ' mt-0.5'}
-                    value={selStation.openDate ?? ''}
-                    onChange={(e) =>
-                      props.onUpdateStation(selStation.id, { openDate: e.target.value || null })
-                    }
-                  />
-                </label>
-                <label className="block flex-1 text-[10px] text-[var(--text-2)]">
-                  🚧 Closing date
-                  <input
-                    type="date"
-                    className={inputCls + ' mt-0.5'}
-                    value={selStation.closeDate ?? ''}
-                    onChange={(e) =>
-                      props.onUpdateStation(selStation.id, { closeDate: e.target.value || null })
-                    }
-                  />
-                </label>
-              </div>
-              {selStation.closeDate && (
-                <>
-                  <label className="block text-[10px] text-[var(--text-2)]">
-                    🔄 Reopens on (temporary closure — leave empty to stay closed)
-                    <input
-                      type="date"
-                      className={inputCls + ' mt-0.5'}
-                      value={selStation.reopenDate ?? ''}
-                      onChange={(e) =>
-                        props.onUpdateStation(selStation.id, {
-                          reopenDate: e.target.value || null,
-                        })
-                      }
-                    />
-                  </label>
-                  <label className="flex items-center justify-between text-[11px] text-[var(--text)]">
-                    <span>
-                      Also close adjacent track
-                      <span className="block text-[9.5px] text-[var(--text-2)]">
-                        Off = only the station is closed, the line keeps running
-                      </span>
-                    </span>
-                    <input
-                      type="checkbox"
-                      checked={selStation.closeSections !== false}
-                      onChange={(e) =>
-                        props.onUpdateStation(selStation.id, { closeSections: e.target.checked })
-                      }
-                    />
-                  </label>
-                  <p className="text-[10px] leading-snug text-[var(--text-2)]">
-                    From {selStation.closeDate}{' '}
-                    {selStation.reopenDate ? `until ${selStation.reopenDate}` : ''} the station is
-                    drawn grey &amp; semi-transparent in the animation.
-                  </p>
-                </>
-              )}
+              <label className="block text-[10px] text-[var(--text-2)]">
+                Opening date
+                <input
+                  type="date"
+                  className={inputCls + ' mt-0.5'}
+                  value={selStation.openDate ?? ''}
+                  onChange={(e) => props.onUpdateStation(selStation.id, { openDate: e.target.value || null })}
+                />
+              </label>
+              <label className="block text-[10px] text-[var(--text-2)]">
+                Closure scope
+                <select className={inputCls + ' mt-0.5'} value={closureScope}
+                  onChange={(e) => props.onUpdateStation(selStation.id, {
+                    closeScope: e.target.value === 'adjacent' ? 'adjacent' : 'station',
+                  })}>
+                  <option value="station">Station only</option>
+                  <option value="adjacent">Station and adjacent tracks</option>
+                </select>
+              </label>
+              <ClosureDateFields dates={selStation}
+                onChange={(dates) => props.onUpdateStation(selStation.id, { ...dates, closeScope: closureScope })} />
               <div className="flex flex-wrap items-center gap-1">
-                {Object.values(state.lines)
-                  .filter((l) =>
-                    l.nodes.some((n) => n.type === 'station' && n.id === selStation.id),
-                  )
-                  .map((l) => (
+                {stationLines.map((l) => (
                     <span
                       key={l.id}
                       className="flex h-5 w-5 items-center justify-center rounded-full text-[9px] font-bold"
@@ -586,7 +527,41 @@ export default function Panel(props: PanelProps) {
                     </span>
                   ))}
               </div>
-              {activeLine && !stationOnActiveLine && (
+              {(activeStop || stationLines.length > 1 || stationTransfers.length > 0) && (
+                <details className="border-t border-[var(--border)] pt-2 text-[11px]">
+                  <summary className="cursor-pointer font-semibold">Service and transfers</summary>
+                  <div className="mt-2 space-y-2">
+                    {activeLine && activeStop && (
+                      <label className="block text-[10px] text-[var(--text-2)]">
+                        Service start on Line {activeLine.label}
+                        <input type="date" className={inputCls + ' mt-0.5'} value={activeStop.openDate ?? ''}
+                          onChange={(e) => props.onUpdateStopDate(activeLine.id, selStation.id, e.target.value || null)} />
+                      </label>
+                    )}
+                    {stationLines.length > 1 && (
+                      <div>
+                        <label className="block text-[10px] text-[var(--text-2)]">
+                          Transfer opening date
+                          <input type="date" className={inputCls + ' mt-0.5'} value={selStation.transferDate ?? ''}
+                            aria-describedby="transfer-date-help"
+                            onChange={(e) => props.onUpdateStation(selStation.id, { transferDate: e.target.value || null })} />
+                        </label>
+                        <p id="transfer-date-help" className="mt-1 text-[10px] text-[var(--text-2)]">
+                          Blank: the transfer opens when a second line serves this station.
+                        </p>
+                      </div>
+                    )}
+                    {stationTransfers.map((transfer) => (
+                      <label key={transfer.id} className="block text-[10px] text-[var(--text-2)]">
+                        Passage to {state.stations[transfer.a === selStation.id ? transfer.b : transfer.a]?.name}
+                        <input type="date" className={inputCls + ' mt-0.5'} value={transfer.openDate ?? ''}
+                          onChange={(e) => props.onUpdateTransferDate(transfer.id, e.target.value || null)} />
+                      </label>
+                    ))}
+                  </div>
+                </details>
+              )}
+              {activeLine && !activeStop && (
                 <button
                   onClick={() => props.onAddStationToActiveLine(selStation.id)}
                   className="w-full rounded-md border border-[var(--accent)] bg-[var(--accent-soft)] py-1.5 text-[11px] font-semibold text-[var(--accent)]"
@@ -617,10 +592,9 @@ export default function Panel(props: PanelProps) {
               </button>
             </div>
             <p className="mb-2 text-[10px] leading-snug text-[var(--text-2)]">
-              Change <b>Event date</b> above and drag this waypoint on the map to add a new
-              realignment event for Line {selWaypoint.line.label}. Enable{' '}
-              <b>🔇 Move waypoints without history</b> in the line controls to nudge the curve
-              without recording an event.
+              {recordWaypointMoves
+                ? 'Drag to save the position for the event date. A blank date updates the latest keyframe.'
+                : 'Recording is off. Drag to change the editor position without changing any keyframe.'}
             </p>
             <div className="space-y-1.5">
               {selWaypoint.wp.events.map((ev, idx) => (
@@ -728,6 +702,7 @@ export default function Panel(props: PanelProps) {
                         const st = state.stations[n.id];
                         if (!st) return null;
                         const d = parseDate(st.openDate);
+                        const closure = readClosurePeriod(st);
                         return (
                           <div key={n.id + '_' + i}>
                             {i > 0 && (
@@ -746,19 +721,19 @@ export default function Panel(props: PanelProps) {
                               />
                               <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--text)]">
                                 {st.name}
-                                {st.closeDate && (
-                                  <span className="ml-1 text-[9px] text-[var(--text-2)]">
-                                    🚧 closed {st.closeDate}
+                                {closure && (
+                                  <span className="block truncate text-[10px] text-[var(--text-2)]">
+                                    Closes {fmtDate(closure.start)}{closure.end !== null ? ` | Reopens ${fmtDate(closure.end)}` : ''}
                                   </span>
                                 )}
                               </span>
                               <span
                                 className={
                                   'text-[10px] tabular-nums ' +
-                                  (d ? 'text-[var(--text-2)]' : 'italic text-[var(--warning)]')
+                                  (d !== null ? 'text-[var(--text-2)]' : 'italic text-[var(--warning)]')
                                 }
                               >
-                                {d ? fmtDate(d) : 'no date'}
+                                {d !== null ? fmtDate(d) : 'no date'}
                               </span>
                             </button>
                           </div>

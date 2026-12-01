@@ -13,23 +13,39 @@ export interface WaypointNode {
   events: WPEvent[]; // sorted by date; events[0] is creation
 }
 
-export type LineNode = { type: 'station'; id: string } | WaypointNode;
+export interface StationStop {
+  type: 'station';
+  id: string;
+  openDate?: string | null; // start of service on this line, not the station's opening
+}
 
-export interface Station {
+export type LineNode = StationStop | WaypointNode;
+
+export interface ClosureDates {
+  closeDate?: string | null;
+  reopenDate?: string | null;
+}
+
+export type StationClosureScope = 'station' | 'adjacent';
+
+export interface SectionClosure extends ClosureDates {
+  id: string;
+  fromStationId: string;
+  toStationId: string;
+  closeDate: string;
+}
+
+export interface Station extends ClosureDates {
   id: string;
   name: string;
   latlng: LatLng;
   /** 'YYYY-MM-DD' or null */
   openDate: string | null;
-  /** 'YYYY-MM-DD' or null — station is shown closed from this date */
-  closeDate?: string | null;
-  /** 'YYYY-MM-DD' or null — station reopens on this date (temporary closure) */
-  reopenDate?: string | null;
-  /** false = only the station is closed, adjacent track stays open (default: track closes too) */
-  closeSections?: boolean;
+  transferDate?: string | null;
+  closeScope?: StationClosureScope;
 }
 
-export interface Line {
+export interface Line extends ClosureDates {
   id: string;
   label: string; // 1-4 chars badge
   title: string;
@@ -37,10 +53,7 @@ export interface Line {
   fg: string;
   /** 'YYYY-MM-DD' or null (falls back to earliest station date) */
   openDate: string | null;
-  /** 'YYYY-MM-DD' or null — whole line shown closed from this date */
-  closeDate?: string | null;
-  /** 'YYYY-MM-DD' or null — line reopens on this date (temporary closure) */
-  reopenDate?: string | null;
+  sectionClosures?: SectionClosure[];
   /** Short description shown in the animation legend */
   description?: string;
   circular: boolean;
@@ -52,6 +65,7 @@ export interface Transfer {
   id: string;
   a: string;
   b: string;
+  openDate?: string | null;
 }
 
 export interface AppState {
@@ -60,7 +74,7 @@ export interface AppState {
   transfers?: Record<string, Transfer>;
 }
 
-export type EventKind = 'station' | 'line' | 'wpmove' | 'close' | 'reopen';
+export type EventKind = 'station' | 'line' | 'transfer' | 'wpmove' | 'close' | 'reopen';
 
 export interface MapEvent {
   id: string;
@@ -70,6 +84,7 @@ export interface MapEvent {
   title: string;
   detail: string;
   latlng: LatLng;
+  focusPoints?: LatLng[];
   lineId?: string;
   stationId?: string;
   waypointId?: string;

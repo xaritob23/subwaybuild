@@ -1,17 +1,23 @@
 import type { AppState, LatLng, Line } from '../types';
 import {
   catmullRom,
+  closureActiveAt,
   fmtDate,
-  lineClosedAt,
+  interchangeStartedAt,
+  lineClosureState,
+  lineEffectiveDate,
   linesOfStation,
   parseDate,
   projectLL,
   slicePolyline,
-  stationClosesSections,
   stationClosedAt,
   stationEffectiveDate,
+  stationVisibleAt,
+  stopStartedAt,
+  transferStartedAt,
   wpPositionAt,
 } from '../geo';
+import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
 import type { TimelineBeat, View } from './timeline';
 
 export interface DrawOpts {
@@ -28,7 +34,6 @@ export interface DrawOpts {
   actionTs: number | null;
   showNames: boolean;
   nowMs: number;
-  recording: boolean;
 }
 
 const STEPS = 16;
@@ -67,40 +72,46 @@ function truncate(ctx: CanvasRenderingContext2D, text: string, maxW: number): st
   return t + '…';
 }
 
-// ---------- Tile cache for map background (OpenStreetMap, no API key) ----------
-const tileCache = new Map<string, HTMLImageElement | 'loading' | 'error'>();
+// Browser HTTP caching handles expiry; this cache reuses decoded tiles between frames.
+type TileEntry = HTMLImageElement | 'loading' | number;
+const tileCache = new Map<string, TileEntry>();
 const TILE_CACHE_LIMIT = 450;
-const SUBS = ['a', 'b', 'c'];
+const MAX_TILE_LOADS = 8;
+let loadingTiles = 0;
+const tileKey = (z: number, x: number, y: number) => `${z}/${x}/${y}`;
 
 function getTileImage(z: number, x: number, y: number): HTMLImageElement | null {
-  const key = `osm/${z}/${x}/${y}`;
+  const key = tileKey(z, x, y);
   const cached = tileCache.get(key);
-  if (cached instanceof HTMLImageElement) return cached;
-  if (cached === 'loading' || cached === 'error') return null;
+  if (cached instanceof HTMLImageElement) {
+    tileCache.delete(key);
+    tileCache.set(key, cached);
+    return cached;
+  }
+  if (cached === 'loading' || (typeof cached === 'number' && cached > performance.now())) return null;
+  if (loadingTiles >= MAX_TILE_LOADS) return null;
 
-  const sub = SUBS[Math.abs(x + y) % SUBS.length];
-  const url = `https://${sub}.tile.openstreetmap.org/${z}/${x}/${y}.png`;
   tileCache.set(key, 'loading');
+  loadingTiles++;
   const img = new Image();
   img.crossOrigin = 'anonymous';
   img.decoding = 'async';
-  img.onload = () => {
+  const finish = (entry: TileEntry) => {
+    loadingTiles--;
     tileCache.delete(key);
-    tileCache.set(key, img);
-    while (tileCache.size > TILE_CACHE_LIMIT) {
-      const oldest = tileCache.keys().next().value;
-      if (oldest !== undefined) tileCache.delete(oldest);
-      else break;
+    tileCache.set(key, entry);
+    for (const [oldest, tile] of tileCache) {
+      if (tileCache.size <= TILE_CACHE_LIMIT) break;
+      if (tile !== 'loading') tileCache.delete(oldest);
     }
   };
-  img.onerror = () => {
-    tileCache.set(key, 'error');
-  };
-  img.src = url;
+  img.onload = () => finish(img);
+  img.onerror = () => finish(performance.now() + 60_000);
+  img.src = `${OSM_TILE_ORIGIN}/${key}.png`;
   return null;
 }
 
-function drawMapTiles(
+function drawOsmTiles(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
@@ -137,7 +148,7 @@ function drawMapTiles(
         const factor = 1 << up;
         const px = Math.floor(wx / factor);
         const py = Math.floor(ty / factor);
-        const pImg = tileCache.get(`osm/${pz}/${px}/${py}`);
+        const pImg = tileCache.get(tileKey(pz, px, py));
         if (pImg instanceof HTMLImageElement) {
           const subSize = 256 / factor;
           const sx = (wx % factor) * subSize;
@@ -149,13 +160,23 @@ function drawMapTiles(
     }
   }
 
-  ctx.fillStyle = dark ? 'rgba(18, 20, 24, 0.32)' : 'rgba(248, 248, 246, 0.28)';
+  ctx.fillStyle = dark ? 'rgba(18, 20, 24, 0.55)' : 'rgba(248, 248, 246, 0.28)';
   ctx.fillRect(0, 0, w, h);
 }
 
-export function stationVisibleAt(sid: string, state: AppState, simT: number): boolean {
-  const d = stationEffectiveDate(sid, state);
-  return d === null || simT >= d;
+const TILE_CREDIT = `${OSM_ATTRIBUTION} | ${OSM_COPYRIGHT_URL.replace('https://www.', '')}`;
+
+function drawOsmAttribution(ctx: CanvasRenderingContext2D, w: number, h: number, dark: boolean) {
+  ctx.save();
+  ctx.font = '500 11px system-ui, sans-serif';
+  const width = Math.min(ctx.measureText(TILE_CREDIT).width, Math.max(1, w - 14));
+  ctx.fillStyle = dark ? 'rgba(20, 22, 25, 0.9)' : 'rgba(255, 255, 255, 0.92)';
+  ctx.fillRect(w - width - 14, h - 18, width + 14, 18);
+  ctx.fillStyle = dark ? '#f0f2f5' : '#16181c';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(TILE_CREDIT, w - 7, h - 9, width);
+  ctx.restore();
 }
 
 interface LegendRow {
@@ -163,6 +184,7 @@ interface LegendRow {
   openCount: number;
   closedCount: number;
   lineClosed: boolean;
+  closedTracks: number;
 }
 
 export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppState) {
@@ -171,32 +193,27 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   const text = dark ? '#f0f2f5' : '#16181c';
   const textSub = dark ? '#9aa0a6' : '#5f6670';
 
-  // ---- 1. Background ----
+  // The grid remains visible wherever a tile is still loading or unavailable.
+  const c = projectLL([view.lat, view.lng], view.zoom);
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, w, h);
-
-  if (o.showMapBg) {
-    drawMapTiles(ctx, w, h, view, dark);
-  } else {
-    ctx.strokeStyle = dark ? 'rgba(255,255,255,0.045)' : 'rgba(0,0,0,0.05)';
-    ctx.lineWidth = 1;
-    const grid = 90;
-    const cGrid = projectLL([view.lat, view.lng], view.zoom);
-    const offX = ((-cGrid.x % grid) + grid) % grid;
-    const offY = ((-cGrid.y % grid) + grid) % grid;
-    ctx.beginPath();
-    for (let x = offX; x < w; x += grid) {
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, h);
-    }
-    for (let y = offY; y < h; y += grid) {
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
-    }
-    ctx.stroke();
+  ctx.strokeStyle = dark ? 'rgba(255,255,255,0.045)' : 'rgba(0,0,0,0.05)';
+  ctx.lineWidth = 1;
+  const grid = 90;
+  const offX = (((w / 2 - c.x) % grid) + grid) % grid;
+  const offY = (((h / 2 - c.y) % grid) + grid) % grid;
+  ctx.beginPath();
+  for (let x = offX; x < w; x += grid) {
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, h);
   }
+  for (let y = offY; y < h; y += grid) {
+    ctx.moveTo(0, y);
+    ctx.lineTo(w, y);
+  }
+  ctx.stroke();
+  if (o.showMapBg) drawOsmTiles(ctx, w, h, view, dark);
 
-  const c = projectLL([view.lat, view.lng], view.zoom);
   const sx = (p: { x: number; y: number }) => ({
     x: p.x - c.x + w / 2,
     y: p.y - c.y + h / 2,
@@ -238,6 +255,8 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   let activeLineCount = 0;
 
   Object.values(state.lines).forEach((line) => {
+    const opening = lineEffectiveDate(line, state);
+    if (opening !== null && simT < opening) return;
     const validNodes = line.nodes.filter(
       (n) => n.type === 'waypoint' || Boolean(state.stations[n.id]),
     );
@@ -246,12 +265,14 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     validNodes.forEach((n, idx) => {
       if (n.type === 'station') {
         allStIdx.push(idx);
-        if (stationVisibleAt(n.id, state, simT)) visStIdx.push(idx);
+        if (stopStartedAt(line.id, n.id, state, simT)) visStIdx.push(idx);
       }
     });
     if (visStIdx.length < 2) return;
 
-    const lineClosed = lineClosedAt(line, simT);
+    const closures = lineClosureState(line, state, simT);
+    const previousClosures = inAction ? lineClosureState(line, state, actionTs - 1) : null;
+    const lineClosed = closures.wholeLine;
     const sidAt = (idx: number) => (validNodes[idx] as { id: string }).id;
     let openCount = 0;
     let closedCount = 0;
@@ -259,9 +280,6 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       if (lineClosed || stationClosedAt(sidAt(idx), state, simT)) closedCount++;
       else openCount++;
     });
-    legendRows.push({ line, openCount, closedCount, lineClosed });
-    if (!lineClosed && openCount >= 2) activeLineCount++;
-
     const startIdx = visStIdx[0];
     const endIdx = visStIdx[visStIdx.length - 1];
     const allEndsVisible =
@@ -269,11 +287,16 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       startIdx === allStIdx[0] &&
       endIdx === allStIdx[allStIdx.length - 1];
     const closedLoop = Boolean(line.circular && visStIdx.length >= 3 && allEndsVisible);
-    const subNodes = validNodes.slice(startIdx, endIdx + 1);
+    const subNodes = closedLoop
+      ? [...validNodes.slice(startIdx), ...validNodes.slice(0, startIdx)]
+      : validNodes.slice(startIdx, endIdx + 1);
     const stepMul = line.smooth ? STEPS : 1;
+    const prevVisible = inAction
+      ? allStIdx.filter((idx) => stopStartedAt(line.id, sidAt(idx), state, actionTs - 1))
+      : visStIdx;
 
     const hasActiveWpMove =
-      inAction &&
+      inAction && prevVisible.length >= 2 &&
       subNodes.some(
         (n) =>
           n.type === 'waypoint' &&
@@ -318,8 +341,19 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
         ? [...curPts, curPts[0]]
         : curPts;
     const fullPx = fullPath.map((p) => sx(projectLL(p, view.zoom)));
-    if (!fullPx.some((p) => onScreen(p))) return;
     const maxVert = fullPath.length - 1;
+    let drawFrom = 0;
+    let drawTo = maxVert;
+    if (inAction) {
+      // Grow from the portion already in service; a brand-new line grows from one end.
+      const previousStart = prevVisible[0];
+      const previousEnd = prevVisible[prevVisible.length - 1];
+      const previouslyLooped = closedLoop && prevVisible.length >= 3 && previousStart === startIdx && previousEnd === endIdx;
+      const oldStart = prevVisible.length ? (previousStart - startIdx) * stepMul : 0;
+      const oldEnd = previouslyLooped ? maxVert : prevVisible.length ? (previousEnd - startIdx) * stepMul : 0;
+      drawFrom = oldStart * (1 - easedAction);
+      drawTo = oldEnd + (maxVert - oldEnd) * easedAction;
+    }
 
     // Build segments between consecutive visible stations
     const segs: { v0: number; v1: number; a: string; b: string }[] = [];
@@ -340,41 +374,26 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       });
     }
 
+    const tracks = segs.map((seg) => ({ ...seg, closed: closures.trackClosed(seg.a, seg.b) }));
+    const closedTracks = tracks.filter((seg) => seg.closed).length;
+    const hasOpenTrack = closedTracks < tracks.length;
+    legendRows.push({ line, openCount, closedCount, lineClosed, closedTracks });
+    if (hasOpenTrack && openCount >= 2) activeLineCount++;
+    if (!fullPx.some((p) => onScreen(p))) return;
+
     const openPaths: { x: number; y: number }[][] = [];
     const closedPaths: { x: number; y: number }[][] = [];
     const transitions: { px: { x: number; y: number }[]; closeMix: number }[] = [];
 
-    segs.forEach((seg) => {
-      let s0 = seg.v0;
-      let s1 = seg.v1;
-      if (inAction && actionTs !== null) {
-        const aOld = stationVisibleAt(seg.a, state, actionTs - 1);
-        const bOld = stationVisibleAt(seg.b, state, actionTs - 1);
-        if (aOld && !bOld) s1 = s0 + (seg.v1 - seg.v0) * easedAction;
-        else if (!aOld && bOld) s0 = s1 - (seg.v1 - seg.v0) * easedAction;
-        else if (!aOld && !bOld) s1 = s0 + (seg.v1 - seg.v0) * easedAction;
-      }
-      const sliced = slicePolyline(fullPath, s0, s1);
+    tracks.forEach((seg) => {
+      const sliced = slicePolyline(fullPath, Math.max(seg.v0, drawFrom), Math.min(seg.v1, drawTo));
       if (sliced.length < 2) return;
       const px = sliced.map((p) => sx(projectLL(p, view.zoom)));
 
-      const segClosed =
-        lineClosed ||
-        (stationClosedAt(seg.a, state, simT) && stationClosesSections(seg.a, state)) ||
-        (stationClosedAt(seg.b, state, simT) && stationClosesSections(seg.b, state));
-      if (!segClosed) {
-        openPaths.push(px);
-        return;
-      }
-      let closeMix = 1;
-      if (inAction && actionTs !== null) {
-        const wasClosed =
-          lineClosedAt(line, actionTs - 1) ||
-          (stationClosedAt(seg.a, state, actionTs - 1) && stationClosesSections(seg.a, state)) ||
-          (stationClosedAt(seg.b, state, actionTs - 1) && stationClosesSections(seg.b, state));
-        if (!wasClosed) closeMix = easedAction;
-      }
-      if (closeMix >= 1) closedPaths.push(px);
+      const wasClosed = previousClosures?.trackClosed(seg.a, seg.b) ?? seg.closed;
+      const closeMix = wasClosed === seg.closed ? Number(seg.closed) : (seg.closed ? easedAction : 1 - easedAction);
+      if (closeMix <= 0) openPaths.push(px);
+      else if (closeMix >= 1) closedPaths.push(px);
       else transitions.push({ px, closeMix });
     });
 
@@ -386,19 +405,32 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     });
     strokePath(openPaths, line.bg, 1, mainW, true);
 
-    const badgeSrc = openPaths.length ? openPaths[Math.floor(openPaths.length / 2)] : fullPx;
-    const mid = badgeSrc[Math.floor(badgeSrc.length / 2)];
-    if (mid && onScreen(mid, 60)) midBadges.push({ line, pt: mid, closed: lineClosed });
+    if (drawTo - drawFrom >= maxVert * 0.45) {
+      const paths = openPaths.length ? openPaths : closedPaths.length ? closedPaths : transitions.map(({ px }) => px);
+      const path = paths[Math.floor(paths.length / 2)];
+      if (path) {
+        const mid = (path.length - 1) / 2;
+        const a = path[Math.floor(mid)];
+        const b = path[Math.ceil(mid)];
+        const pt = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        if (onScreen(pt, 60)) midBadges.push({ line, pt, closed: !hasOpenTrack });
+      }
+    }
   });
 
   // ---- 3. Transfers ----
+  const linkedStations = new Set<string>();
   if (state.transfers) {
     Object.values(state.transfers).forEach((tr) => {
-      if (!stationVisibleAt(tr.a, state, simT) || !stationVisibleAt(tr.b, state, simT)) return;
+      if (!transferStartedAt(tr, state, simT)) return;
       const s1 = state.stations[tr.a];
       const s2 = state.stations[tr.b];
       if (!s1 || !s2) return;
       const closed = stationClosedAt(tr.a, state, simT) || stationClosedAt(tr.b, state, simT);
+      if (!closed) {
+        linkedStations.add(tr.a);
+        linkedStations.add(tr.b);
+      }
       const p1 = sx(projectLL(s1.latlng, view.zoom));
       const p2 = sx(projectLL(s2.latlng, view.zoom));
       if (!onScreen(p1) && !onScreen(p2)) return;
@@ -450,23 +482,14 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const pt = sx(projectLL(st.latlng, view.zoom));
     if (!onScreen(pt)) return;
     const eff = stationEffectiveDate(st.id, state);
-    const isNew = actionTs !== null && eff !== null && eff === actionTs;
+    const isNew = actionTs !== null && (eff === actionTs || (!closed && stationClosedAt(st.id, state, actionTs - 1)));
     const scale = isNew && actionProgress < 1 ? Math.max(0.05, easeOutBack(actionProgress)) : 1;
     drawnStations.push({ st, pt, scale, isNew, closed });
   });
 
   drawnStations.forEach(({ st, pt, scale, isNew, closed }) => {
-    const lids = linesOfStation(state, st.id);
-    const hasTransfer =
-      lids.length > 1 ||
-      Boolean(
-        state.transfers &&
-          Object.values(state.transfers).some(
-            (t) =>
-              (t.a === st.id && stationVisibleAt(t.b, state, simT)) ||
-              (t.b === st.id && stationVisibleAt(t.a, state, simT)),
-          ),
-      );
+    const lids = linesOfStation(state, st.id, simT).filter((id) => !closureActiveAt(state.lines[id], simT));
+    const hasTransfer = (lids.length > 1 && interchangeStartedAt(st.id, state, simT)) || linkedStations.has(st.id);
     const r = 7.8 * vs * scale;
 
     if (isNew && actionProgress < 1) {
@@ -569,14 +592,13 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     });
     ctx.globalAlpha = 1;
 
-    const emoji =
+    const icon =
       fb.kind === 'station' ? '🚉'
       : fb.kind === 'line' ? '🚇'
       : fb.kind === 'wpmove' ? '🛠️'
       : fb.kind === 'close' ? '🚧'
-      : fb.kind === 'reopen' ? '🔄'
-      : '✨';
-    const title = `${emoji}  ${fb.title}`;
+      : fb.kind === 'reopen' || fb.kind === 'transfer' ? '' : '✨';
+    const title = icon ? `${icon}  ${fb.title}` : fb.title;
     const sub = `${fb.detail} · ${fmtDate(fb.ts)}`;
     ctx.font = '700 16px system-ui, sans-serif';
     const tw = ctx.measureText(title).width;
@@ -629,18 +651,6 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   ctx.fillStyle = textSub;
   ctx.fillText(counterStr, 25, 64);
 
-  let legendTop = 16;
-  if (o.recording) {
-    ctx.beginPath();
-    ctx.arc(w - 28, 32, 6.5, 0, Math.PI * 2);
-    ctx.fillStyle = '#e53935';
-    ctx.fill();
-    ctx.font = '700 12px system-ui, sans-serif';
-    ctx.textAlign = 'right';
-    ctx.fillStyle = text;
-    ctx.fillText('REC', w - 40, 36);
-    legendTop = 52;
-  }
   ctx.restore();
 
   // ---- 9. Line legend (name + description + stats) ----
@@ -651,7 +661,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const width = Math.max(200, Math.min(300, Math.round(w * 0.3)));
     const height = pad * 2 + 20 + rows.length * rowH;
     const x = w - width - 16;
-    const y = legendTop;
+    const y = 16;
 
     ctx.save();
     roundRect(ctx, x, y, width, height, 12);
@@ -693,9 +703,10 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
 
       ctx.font = '500 10.5px system-ui, sans-serif';
       ctx.fillStyle = textSub;
+      const closedTrackText = row.closedTracks ? ` | ${row.closedTracks} track ${row.closedTracks === 1 ? 'link' : 'links'} closed` : '';
       const stats = row.lineClosed
         ? `closed · ${row.openCount + row.closedCount} stations`
-        : `${row.openCount} station${row.openCount === 1 ? '' : 's'}${row.closedCount ? ` · ${row.closedCount} closed` : ''}`;
+        : `${row.openCount} station${row.openCount === 1 ? '' : 's'}${row.closedCount ? ` · ${row.closedCount} closed` : ''}${closedTrackText}`;
       const desc = row.line.description?.trim();
       const second = desc ? `${desc} · ${stats}` : stats;
       ctx.fillText(truncate(ctx, second, maxW), tx, ry + 26);
@@ -708,4 +719,6 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     }
     ctx.restore();
   }
+
+  if (o.showMapBg) drawOsmAttribution(ctx, w, h, dark);
 }

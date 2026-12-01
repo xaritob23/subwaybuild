@@ -7,7 +7,7 @@ import {
   fitZoom,
   parseDate,
   projectLL,
-  stationEffectiveDate,
+  stopStartedAt,
   unprojectLL,
   wpPositionAt,
 } from '../geo';
@@ -131,19 +131,16 @@ function collectBeatFramingPoints(
 ): { focusPts: LatLng[]; highlightPts: LatLng[] } {
   // Waypoints are never shown as points in the video — only station/line events get rings
   const highlightPts: LatLng[] = evs.filter((e) => e.kind !== 'wpmove').map((e) => e.latlng);
-  const focusPts: LatLng[] = evs.map((e) => e.latlng);
+  const focusPts: LatLng[] = evs.flatMap((e) => [e.latlng, ...(e.focusPoints ?? [])]);
 
   for (const ev of evs) {
-    if ((ev.kind === 'station' || ev.kind === 'close' || ev.kind === 'reopen') && ev.stationId) {
+    if (ev.stationId) {
       const sid = ev.stationId;
       // Include adjacent already-open station(s) on each line containing sid
       Object.values(state.lines).forEach((line) => {
         const stIndices: number[] = [];
         line.nodes.forEach((n, idx) => {
-          if (n.type === 'station') {
-            const eff = stationEffectiveDate(n.id, state);
-            if (eff === null || eff <= ts) stIndices.push(idx);
-          }
+          if (n.type === 'station' && stopStartedAt(line.id, n.id, state, ts)) stIndices.push(idx);
         });
         const myNodeIdx = line.nodes.findIndex((n) => n.type === 'station' && n.id === sid);
         if (myNodeIdx < 0) return;
@@ -199,22 +196,27 @@ function summarizeBeat(
   }
   const stEvs = evs.filter((e) => e.kind === 'station');
   const wpEvs = evs.filter((e) => e.kind === 'wpmove');
-  const closeEvs = evs.filter((e) => e.kind === 'close');
-  if (closeEvs.length === evs.length) {
+  const kind = evs[0].kind;
+  const openings = evs.filter((ev) => ev.kind === 'line');
+  const transfers = evs.filter((ev) => ev.kind === 'transfer');
+  if (openings.length === 1 && openings.length + transfers.length === evs.length) {
+    const [opening] = openings;
     return {
-      kind: 'close',
-      title: `${closeEvs.length} closures`,
-      detail: closeEvs.slice(0, 3).map((e) => e.title).join(', ') + (closeEvs.length > 3 ? '…' : ''),
-      color: '#8a8f98',
+      kind: 'line',
+      title: opening.title,
+      detail: `${opening.detail} | ${transfers.length} new ${transfers.length === 1 ? 'transfer' : 'transfers'}`,
+      color: opening.color,
     };
   }
-  const reopenEvs = evs.filter((e) => e.kind === 'reopen');
-  if (reopenEvs.length === evs.length) {
+  if (transfers.length === evs.length) {
+    return { kind: 'transfer', title: `${evs.length} transfers open`, detail: transfers.map((ev) => ev.title).join(' / '), color: evs[0].color };
+  }
+  if ((kind === 'close' || kind === 'reopen') && evs.every((ev) => ev.kind === kind)) {
     return {
-      kind: 'reopen',
-      title: reopenEvs.length === 1 ? `${reopenEvs[0].title} reopened` : `${reopenEvs.length} reopened`,
-      detail: 'Returned to service',
-      color: reopenEvs[0].color,
+      kind,
+      title: `${evs.length} ${kind === 'close' ? 'closures' : 'reopenings'}`,
+      detail: evs.slice(0, 3).map((e) => e.title).join(', '),
+      color: evs[0].color,
     };
   }
   if (stEvs.length === evs.length) {

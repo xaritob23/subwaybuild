@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AppState } from '../types';
 import { fmtDate, projectLL, unprojectLL } from '../geo';
 import { drawScene } from './render';
+import { recordCanvas, supportedVideoFormats, type VideoFormat, type VideoSession } from './video';
 import {
   buildTimeline,
   evaluateTimeline,
@@ -21,9 +22,10 @@ interface Props {
 const KIND_ICON: Record<TimelineBeat['kind'], string> = {
   station: '🚉',
   line: '🚇',
+  transfer: '',
   wpmove: '🛠️',
   close: '🚧',
-  reopen: '🔄',
+  reopen: '+',
   multi: '✨',
 };
 
@@ -46,6 +48,10 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
 
   const [playing, setPlaying] = useState(true);
   const [recording, setRecording] = useState(false);
+  const [formats] = useState(supportedVideoFormats);
+  const [videoFormat, setVideoFormat] = useState<VideoFormat>(() => formats[0] ?? 'mp4');
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [videoFile, setVideoFile] = useState<{ url: string; name: string } | null>(null);
   const [showNames, setShowNames] = useState(true);
   const [showMapBg, setShowMapBg] = useState(true);
   const [showLegend, setShowLegend] = useState(true);
@@ -57,7 +63,8 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
   const playingRef = useRef(true);
   const manualViewRef = useRef<View | null>(null);
   const lastAutoViewRef = useRef<View>(timeline.overview);
-  const recRef = useRef<MediaRecorder | null>(null);
+  const recRef = useRef<VideoSession | null>(null);
+  const videoUrlRef = useRef<string | null>(null);
   const lastUiRef = useRef(0);
   const sizeRef = useRef({ w: 0, h: 0 });
   const dragRef = useRef<{ startX: number; startY: number; baseView: View } | null>(null);
@@ -74,12 +81,7 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
   liveRef.current = { state, timeline, dark, showNames, showMapBg, showLegend, speedMul };
   manualViewRef.current = manualView;
 
-  const stopRecording = () => {
-    const rec = recRef.current;
-    if (rec && rec.state !== 'inactive') {
-      rec.stop();
-    }
-  };
+  const stopRecording = () => recRef.current?.stop();
 
   // Observe wrapper size so overview & beat framing always match real viewport
   useEffect(() => {
@@ -130,13 +132,14 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
       if (!w || !h) return;
 
       // 2. Advance animation cursor uRef
+      let reachedEnd = false;
       if (playingRef.current && tl.totalDurationMs > 0) {
         uRef.current += dtMs * p.speedMul;
         if (uRef.current >= tl.totalDurationMs) {
           uRef.current = tl.totalDurationMs;
           playingRef.current = false;
           setPlaying(false);
-          stopRecording();
+          reachedEnd = true;
         }
       }
 
@@ -165,10 +168,15 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
             actionTs: sample.actionTs,
             showNames: p.showNames,
             nowMs,
-            recording: recRef.current !== null,
           },
           p.state,
         );
+      }
+
+      const session = recRef.current;
+      if (session) {
+        session.frame(nowMs, reachedEnd);
+        if (reachedEnd) requestAnimationFrame(() => { if (recRef.current === session) session.stop(); });
       }
 
       // 5. Throttled React UI update
@@ -181,18 +189,21 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
     raf = requestAnimationFrame(frame);
     return () => {
       cancelAnimationFrame(raf);
-      stopRecording();
+      recRef.current?.cancel();
+      recRef.current = null;
+      if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
     };
   }, []);
 
   const seekMs = (nextU: number) => {
+    if (recRef.current) return;
     const clamped = Math.max(0, Math.min(timeline.totalDurationMs, nextU));
     uRef.current = clamped;
     setUMs(clamped);
   };
 
   const togglePlay = () => {
-    if (!timeline.totalDurationMs) return;
+    if (!timeline.totalDurationMs || recRef.current) return;
     if (!playingRef.current) {
       // Re-attach to automatic camera when resuming playback
       setManualView(null);
@@ -232,7 +243,12 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
   // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        if (recRef.current) stopRecording();
+        else onClose();
+        return;
+      }
+      if (recRef.current || (e.target instanceof HTMLElement && e.target.closest('input, select, button, a'))) return;
       if (e.key === ' ') {
         e.preventDefault();
         togglePlay();
@@ -304,41 +320,37 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
 
   const startRecording = () => {
     const canvas = canvasRef.current;
-    if (!canvas || !timeline.totalDurationMs) return;
-    const stream = (
-      canvas as HTMLCanvasElement & { captureStream(fps: number): MediaStream }
-    ).captureStream(30);
-    const mimes = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
-    const mimeType = mimes.find(
-      (m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m),
-    );
-    let rec: MediaRecorder;
+    if (!canvas?.width || !canvas.height || !timeline.totalDurationMs || recRef.current) return;
+    setVideoError(null);
+    if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
+    videoUrlRef.current = null;
+    setVideoFile(null);
     try {
-      rec = new MediaRecorder(
-        stream,
-        mimeType ? { mimeType, videoBitsPerSecond: 10_000_000 } : undefined,
-      );
-    } catch {
+      recRef.current = recordCanvas(canvas, videoFormat, (result) => {
+        recRef.current = null;
+        setRecording(false);
+        if ('error' in result) {
+          setVideoError(result.error);
+          return;
+        }
+        const url = URL.createObjectURL(result.file);
+        videoUrlRef.current = url;
+        const name = `subway-timeline.${videoFormat}`;
+        setVideoFile({ url, name });
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = name;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      });
+    } catch (error) {
+      setVideoError(error instanceof Error ? error.message : 'Could not start video recording.');
       return;
     }
-    const chunks: Blob[] = [];
-    rec.ondataavailable = (e) => {
-      if (e.data.size) chunks.push(e.data);
-    };
-    rec.onstop = () => {
-      const blob = new Blob(chunks, { type: mimeType || 'video/webm' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'subway-timeline.webm';
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 8000);
-      recRef.current = null;
-      setRecording(false);
-    };
-    recRef.current = rec;
-    rec.start(250);
     setRecording(true);
+    manualViewRef.current = null;
+    dragRef.current = null;
     setManualView(null);
     uRef.current = 0;
     setUMs(0);
@@ -411,14 +423,17 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
 
         <button
           onClick={() => setShowMapBg((v) => !v)}
+          disabled={recording}
           className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]"
-          title="Toggle geographic map tiles vs clean schematic grid"
+          title="Toggle OpenStreetMap background"
+          aria-pressed={showMapBg}
         >
           {showMapBg ? '🗺️ Map on' : '📐 Grid'}
         </button>
 
         <button
           onClick={() => setShowNames((v) => !v)}
+          disabled={recording}
           className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]"
           title="Toggle station names"
         >
@@ -427,6 +442,7 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
 
         <button
           onClick={() => setShowLegend((v) => !v)}
+          disabled={recording}
           className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]"
           title="Toggle line legend (name, description, station stats)"
         >
@@ -448,23 +464,37 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
           📸 PNG
         </button>
 
-        <button
-          onClick={recording ? stopRecording : startRecording}
-          className={
-            'rounded-md px-2.5 py-1.5 text-xs font-semibold text-white ' +
-            (recording ? 'bg-red-600 hover:bg-red-700' : 'bg-[var(--accent)] hover:opacity-90')
-          }
-        >
-          {recording ? '⏹ Stop REC' : '⏺ Record WebM'}
-        </button>
+        <div className="flex items-center gap-1.5">
+          <select aria-label="Video format" value={videoFormat} disabled={recording || !formats.length}
+            className="rounded-md border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-xs text-[var(--text)] disabled:opacity-60"
+            onChange={(e) => { setVideoFormat(e.target.value as VideoFormat); setVideoError(null); }}>
+            <option value="mp4" disabled={!formats.includes('mp4')}>MP4</option>
+            <option value="webm" disabled={!formats.includes('webm')}>WebM</option>
+          </select>
+          <button onClick={recording ? stopRecording : startRecording} disabled={!formats.length}
+            className={'rounded-md px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap text-white disabled:opacity-50 ' +
+              (recording ? 'bg-red-600 hover:bg-red-700' : 'bg-[var(--accent)] hover:opacity-90')}>
+            {recording ? 'Stop and save' : videoFormat === 'mp4' ? 'Record MP4' : 'Record WebM'}
+          </button>
+        </div>
 
         <button
           onClick={onClose}
+          disabled={recording}
           className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]"
         >
           ✕ Close
         </button>
       </div>
+      {(videoError || videoFile || !formats.includes('mp4')) && (
+        <p role="status" className="border-b border-[var(--border)] bg-[var(--panel)] px-4 py-1.5 text-xs text-[var(--text-2)]">
+          {videoError ?? (videoFile ? (
+            <a href={videoFile.url} download={videoFile.name} className="font-semibold text-[var(--accent)] underline">
+              Download {videoFile.name}
+            </a>
+          ) : formats.length ? 'This browser does not support MP4 recording. WebM is available.' : 'Video recording is not available in this browser.')}
+        </p>
+      )}
 
       {/* Main viewport + right-side beat list */}
       <div className="flex min-h-0 flex-1">
@@ -490,6 +520,7 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
               <button
                 key={beat.id}
                 onClick={() => jumpToBeat(beat)}
+                disabled={recording}
                 className={
                   'flex w-full items-start gap-2 border-b border-[var(--border-soft)] px-3 py-2 text-left transition-colors hover:bg-[var(--panel-2)] ' +
                   (isActive ? 'bg-[var(--accent-soft)]' : '')
@@ -526,6 +557,7 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
             }}
             className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]"
             title="Restart"
+            disabled={recording}
           >
             ⏮
           </button>
@@ -533,11 +565,13 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
             onClick={() => stepBeat(-1)}
             className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]"
             title="Previous event (←)"
+            disabled={recording}
           >
             ⏪
           </button>
           <button
             onClick={togglePlay}
+            disabled={recording}
             className="rounded-md bg-[var(--accent)] px-4 py-1.5 text-xs font-bold text-white hover:opacity-90"
           >
             {playing ? '⏸ Pause' : '▶ Play'}
@@ -546,6 +580,7 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
             onClick={() => stepBeat(1)}
             className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]"
             title="Next event (→)"
+            disabled={recording}
           >
             ⏩
           </button>
@@ -554,6 +589,7 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
             onChange={(e) => setSpeedMul(Number(e.target.value))}
             className="rounded-md border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-xs text-[var(--text)]"
             title="Animation speed"
+            disabled={recording}
           >
             <option value={0.5}>0.5× speed</option>
             <option value={0.75}>0.75× speed</option>
@@ -584,6 +620,8 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
           </div>
           <input
             type="range"
+            aria-label="Animation timeline"
+            disabled={recording}
             min={0}
             max={total}
             step={16}
