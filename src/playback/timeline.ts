@@ -129,8 +129,10 @@ function collectBeatFramingPoints(
   ts: number,
   state: AppState,
 ): { focusPts: LatLng[]; highlightPts: LatLng[] } {
-  // Waypoints are never shown as points in the video — only station/line events get rings
-  const highlightPts: LatLng[] = evs.filter((e) => e.kind !== 'wpmove').map((e) => e.latlng);
+  // Waypoints are never shown as points in the video — only station coordinates get pulse rings
+  const highlightPts: LatLng[] = evs.flatMap(
+    (e) => e.highlightPts ?? (e.kind === 'wpmove' ? [] : [e.latlng]),
+  );
   const focusPts: LatLng[] = evs.flatMap((e) => [e.latlng, ...(e.focusPoints ?? [])]);
 
   for (const ev of evs) {
@@ -210,6 +212,14 @@ function summarizeBeat(
   }
   if (transfers.length === evs.length) {
     return { kind: 'transfer', title: `${evs.length} transfers open`, detail: transfers.map((ev) => ev.title).join(' / '), color: evs[0].color };
+  }
+  if (kind === 'rename' && evs.every((ev) => ev.kind === 'rename')) {
+    return {
+      kind: 'rename',
+      title: `${evs.length} stations renamed`,
+      detail: evs.slice(0, 3).map((e) => e.title).join(', ') + (evs.length > 3 ? '…' : ''),
+      color: evs[0].color,
+    };
   }
   if ((kind === 'close' || kind === 'reopen') && evs.every((ev) => ev.kind === kind)) {
     return {

@@ -35,9 +35,32 @@ export interface SectionClosure extends ClosureDates {
   closeDate: string;
 }
 
+export interface StationRename {
+  id: string;
+  /** 'YYYY-MM-DD' */
+  date: string;
+  name: string;
+}
+
+export interface ClosureSegment {
+  lineId: string;
+  fromStationId: string;
+  toStationId: string;
+}
+
+export interface NetworkClosure extends ClosureDates {
+  id: string;
+  title?: string;
+  closeDate: string;
+  reopenDate?: string | null;
+  stationIds: string[];
+  segments: ClosureSegment[];
+}
+
 export interface Station extends ClosureDates {
   id: string;
   name: string;
+  renames?: StationRename[];
   latlng: LatLng;
   /** 'YYYY-MM-DD' or null */
   openDate: string | null;
@@ -72,9 +95,17 @@ export interface AppState {
   stations: Record<string, Station>;
   lines: Record<string, Line>;
   transfers?: Record<string, Transfer>;
+  closures?: Record<string, NetworkClosure>;
 }
 
-export type EventKind = 'station' | 'line' | 'transfer' | 'wpmove' | 'close' | 'reopen';
+export type EventKind =
+  | 'station'
+  | 'line'
+  | 'transfer'
+  | 'rename'
+  | 'wpmove'
+  | 'close'
+  | 'reopen';
 
 export interface MapEvent {
   id: string;
@@ -85,6 +116,7 @@ export interface MapEvent {
   detail: string;
   latlng: LatLng;
   focusPoints?: LatLng[];
+  highlightPts?: LatLng[];
   lineId?: string;
   stationId?: string;
   waypointId?: string;

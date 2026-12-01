@@ -1,8 +1,14 @@
 import { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import type { AppState, LatLng, Line } from '../types';
-import { linePath, wrapLatLng } from '../geo';
+import type { AppState, ClosureSegment, LatLng, Line } from '../types';
+import {
+  lineElementarySegments,
+  linePath,
+  sameClosureSegment,
+  stationNameAt,
+  wrapLatLng,
+} from '../geo';
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
 
 export type TilesKey = 'osm' | 'carto-dark' | 'esri';
@@ -31,12 +37,18 @@ export interface MapViewProps {
   activeLineId: string | null;
   selectedStationId: string | null;
   selectedWaypointId: string | null;
+  closureSelection: {
+    stationIds: string[];
+    segments: ClosureSegment[];
+  } | null;
   editMode: 'station' | 'waypoint';
   tilesKey: TilesKey;
   dark: boolean;
   onMapReady: (map: L.Map) => void;
   onSelectStation: (id: string | null) => void;
   onSelectWaypoint: (id: string | null) => void;
+  onToggleClosureStation: (stationId: string) => void;
+  onToggleClosureSegment: (segment: ClosureSegment) => void;
   onAddStation: (latlng: LatLng, insertAfter: number) => void;
   onAddWaypoint: (latlng: LatLng, insertAfter: number) => void;
   onDragStation: (id: string, latlng: LatLng) => void;
@@ -103,6 +115,7 @@ export default function MapView(props: MapViewProps) {
   const mapRef = useRef<L.Map | null>(null);
   const tileRef = useRef<L.TileLayer | null>(null);
   const lineLayers = useRef(new Map<string, { glow: L.Polyline; main: L.Polyline }>());
+  const closureSegGroup = useRef<L.LayerGroup | null>(null);
   const transferLayers = useRef<L.Polyline[]>([]);
   const wpHistoryLayer = useRef<L.Polyline | null>(null);
   const stMarkers = useRef(new Map<string, L.Marker>());
@@ -143,6 +156,7 @@ export default function MapView(props: MapViewProps) {
 
     map.on('click', (e: L.LeafletMouseEvent) => {
       const p = propsRef.current;
+      if (p.closureSelection) return;
       p.onSelectStation(null);
       p.onSelectWaypoint(null);
       if (!p.activeLineId) return;
@@ -158,6 +172,10 @@ export default function MapView(props: MapViewProps) {
     map.on('mousemove', (e: L.LeafletMouseEvent) => {
       if (draggedMarker.current) return;
       const p = propsRef.current;
+      if (p.closureSelection) {
+        clearPreview();
+        return;
+      }
       const line = p.activeLineId ? p.state.lines[p.activeLineId] : null;
       if (!line) {
         clearPreview();
@@ -221,6 +239,7 @@ export default function MapView(props: MapViewProps) {
       mapRef.current = null;
       tileRef.current = null;
       lineLayers.current.clear();
+      closureSegGroup.current = null;
       transferLayers.current = [];
       wpHistoryLayer.current = null;
       stMarkers.current.clear();
@@ -233,8 +252,14 @@ export default function MapView(props: MapViewProps) {
   // ---- cursor ----
   useEffect(() => {
     const div = divRef.current;
-    if (div) div.style.cursor = props.activeLineId ? 'crosshair' : '';
-  }, [props.activeLineId]);
+    if (!div) return;
+    if (props.closureSelection) {
+      clearPreview();
+      div.style.cursor = '';
+    } else {
+      div.style.cursor = props.activeLineId ? 'crosshair' : '';
+    }
+  }, [props.activeLineId, props.closureSelection]);
 
   // ---- tiles ----
   useEffect(() => {
@@ -324,6 +349,97 @@ export default function MapView(props: MapViewProps) {
     }
   }, [props.state, props.activeLineId, props.dark]);
 
+  // ---- closure segment picker layers (only active during closureSelection) ----
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (!props.closureSelection) {
+      if (closureSegGroup.current) {
+        closureSegGroup.current.clearLayers();
+      }
+      return;
+    }
+    if (!closureSegGroup.current) {
+      closureSegGroup.current = L.layerGroup().addTo(map);
+    }
+    const group = closureSegGroup.current;
+    group.clearLayers();
+
+    const selectedSegs = props.closureSelection.segments;
+    Object.values(props.state.lines).forEach((line) => {
+      const segs = lineElementarySegments(line, props.state);
+      const isCircular = Boolean(
+        line.circular && line.nodes.filter((n) => n.type === 'station').length >= 3,
+      );
+      segs.forEach((seg) => {
+        const isSelected = selectedSegs.some((s) => sameClosureSegment(s, seg, isCircular));
+        if (isSelected) {
+          L.polyline(seg.pts, {
+            color: '#111827',
+            weight: 10,
+            opacity: 0.85,
+            lineCap: 'round',
+            lineJoin: 'round',
+            interactive: false,
+          }).addTo(group);
+          L.polyline(seg.pts, {
+            color: '#f97316',
+            weight: 5.5,
+            opacity: 1,
+            dashArray: '8 6',
+            lineCap: 'round',
+            lineJoin: 'round',
+            interactive: false,
+          }).addTo(group);
+        }
+
+        const hoverLine = L.polyline(seg.pts, {
+          color: '#f97316',
+          weight: 8,
+          opacity: 0,
+          dashArray: '6 5',
+          lineCap: 'round',
+          lineJoin: 'round',
+          interactive: false,
+        }).addTo(group);
+
+        const hit = L.polyline(seg.pts, {
+          color: '#f97316',
+          weight: 20,
+          opacity: 0.01,
+          className: 'closure-seg-hit',
+          interactive: true,
+          bubblingMouseEvents: false,
+        }).addTo(group);
+
+        const fromSt = props.state.stations[seg.fromStationId];
+        const toSt = props.state.stations[seg.toStationId];
+        const fromLabel = fromSt ? stationNameAt(fromSt) : seg.fromStationId;
+        const toLabel = toSt ? stationNameAt(toSt) : seg.toStationId;
+        hit.bindTooltip(
+          `${fromLabel} – ${toLabel} (Line ${line.label}) · ${
+            isSelected ? 'Selected for closure (click to unselect)' : 'Click to select section for closure'
+          }`,
+          { sticky: true, direction: 'top', offset: [0, -8], opacity: 0.94 },
+        );
+        hit.on('mouseover', () => {
+          if (!isSelected) hoverLine.setStyle({ opacity: 0.65 });
+        });
+        hit.on('mouseout', () => {
+          hoverLine.setStyle({ opacity: 0 });
+        });
+        hit.on('click', (ev) => {
+          L.DomEvent.stopPropagation(ev);
+          propsRef.current.onToggleClosureSegment({
+            lineId: seg.lineId,
+            fromStationId: seg.fromStationId,
+            toStationId: seg.toStationId,
+          });
+        });
+      });
+    });
+  }, [props.state, props.closureSelection]);
+
   // ---- station markers ----
   useEffect(() => {
     const map = mapRef.current;
@@ -335,6 +451,7 @@ export default function MapView(props: MapViewProps) {
         if (n.type === 'station') (lineOf[n.id] ||= []).push(l.id);
       }),
     );
+    const pickingClosure = Boolean(props.closureSelection);
     const seen = new Set<string>();
     Object.values(stations).forEach((st) => {
       seen.add(st.id);
@@ -342,7 +459,8 @@ export default function MapView(props: MapViewProps) {
       const hasXfer =
         lids.length > 1 ||
         Boolean(transfers && Object.values(transfers).some((t) => t.a === st.id || t.b === st.id));
-      const sel = st.id === props.selectedStationId;
+      const sel = !pickingClosure && st.id === props.selectedStationId;
+      const inClosure = Boolean(props.closureSelection?.stationIds.includes(st.id));
       let m = stMarkers.current.get(st.id);
       if (!m) {
         const el = document.createElement('div');
@@ -359,27 +477,55 @@ export default function MapView(props: MapViewProps) {
         stMarkers.current.set(st.id, m);
         m.on('click', (ev) => {
           L.DomEvent.stopPropagation(ev);
+          if (propsRef.current.closureSelection) {
+            propsRef.current.onToggleClosureStation(st.id);
+            return;
+          }
           propsRef.current.onSelectWaypoint(null);
           propsRef.current.onSelectStation(st.id);
         });
         m.on('drag dragend', (ev) => {
+          if (propsRef.current.closureSelection) return;
           const ll = (ev.target as L.Marker).getLatLng().wrap();
           propsRef.current.onDragStation(st.id, wrapLatLng([ll.lat, ll.lng]));
         });
         m.bindTooltip('', { direction: 'top', offset: [0, -10], opacity: 0.92 });
       }
+      if (pickingClosure) m.dragging?.disable();
+      else m.dragging?.enable();
+
       const wrap = m.getElement();
       const dot = wrap?.firstElementChild as HTMLElement | undefined;
       if (dot) {
-        dot.className = 'sdot' + (hasXfer ? ' xfer' : '') + (sel ? ' sel' : '');
-        dot.style.borderColor = hasXfer ? '' : lines[lids[0]]?.bg || '#888';
+        dot.className =
+          'sdot' +
+          (hasXfer ? ' xfer' : '') +
+          (sel ? ' sel' : '') +
+          (inClosure ? ' closure-sel' : pickingClosure ? ' closure-pick' : '');
+        dot.style.borderColor = inClosure
+          ? ''
+          : hasXfer
+            ? ''
+            : lines[lids[0]]?.bg || '#888';
       }
       if (draggedMarker.current !== m) {
         if (!m.getLatLng().equals(st.latlng)) m.setLatLng(st.latlng);
-        const offset = sel ? 600 : 200;
+        const offset = inClosure ? 700 : sel ? 600 : 200;
         if (m.options.zIndexOffset !== offset) m.setZIndexOffset(offset);
       }
-      m.setTooltipContent(st.name + (st.openDate ? ' · ' + st.openDate : ' · no date'));
+      const latestName = stationNameAt(st);
+      const nameDisplay = latestName !== st.name ? `${st.name} → ${latestName}` : st.name;
+      if (pickingClosure) {
+        m.setTooltipContent(
+          `${nameDisplay} · ${
+            inClosure
+              ? 'Selected for closure (click to unselect)'
+              : 'Click to select station for closure'
+          }`,
+        );
+      } else {
+        m.setTooltipContent(nameDisplay + (st.openDate ? ' · ' + st.openDate : ' · no date'));
+      }
     });
     Array.from(stMarkers.current.entries()).forEach(([id, m]) => {
       if (!seen.has(id)) {
@@ -387,9 +533,9 @@ export default function MapView(props: MapViewProps) {
         stMarkers.current.delete(id);
       }
     });
-  }, [props.state, props.selectedStationId]);
+  }, [props.state, props.selectedStationId, props.closureSelection]);
 
-  // ---- waypoint markers (active line only) & history trail ----
+  // ---- waypoint markers (active line only, hidden during closure picking) & history trail ----
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -399,7 +545,7 @@ export default function MapView(props: MapViewProps) {
     }
 
     const seen = new Set<string>();
-    const activeId = props.activeLineId;
+    const activeId = props.closureSelection ? null : props.activeLineId;
     const line = activeId ? props.state.lines[activeId] : null;
     if (activeId && line) {
       line.nodes.forEach((n) => {

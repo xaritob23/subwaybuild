@@ -1,7 +1,28 @@
 import { useState } from 'react';
-import type { AppState, Line, MapEvent, Station, StationStop, WaypointNode } from '../types';
-import { countWaypointMoves, fmtDate, parseDate, readClosurePeriod, stationClosureScope, stepIsoDate } from '../geo';
-import { ClosureDateFields, SectionClosureEditor } from './ClosureEditor';
+import type {
+  AppState,
+  ClosureSegment,
+  Line,
+  MapEvent,
+  NetworkClosure,
+  Station,
+  StationStop,
+  WaypointNode,
+} from '../types';
+import {
+  countWaypointMoves,
+  fmtDate,
+  parseDate,
+  readClosurePeriod,
+  stationEffectiveDate,
+  stationNameAt,
+  stepIsoDate,
+} from '../geo';
+import {
+  ClosureDateFields,
+  ClosurePickerSection,
+  type ClosureDraft,
+} from './ClosureEditor';
 
 export interface PanelProps {
   state: AppState;
@@ -9,6 +30,7 @@ export interface PanelProps {
   activeLineId: string | null;
   selectedStationId: string | null;
   selectedWaypointId: string | null;
+  closureDraft: ClosureDraft | null;
   editMode: 'station' | 'waypoint';
   dark: boolean;
   editorDate: string;
@@ -35,11 +57,27 @@ export interface PanelProps {
   onUpdateLine: (id: string, patch: Partial<Line>) => void;
   onDeleteLine: (id: string) => void;
   onUpdateStation: (id: string, patch: Partial<Station>) => void;
+  onAddStationRename: (stationId: string) => void;
+  onUpdateStationRename: (
+    stationId: string,
+    renameId: string,
+    patch: { date?: string; name?: string },
+  ) => void;
+  onDeleteStationRename: (stationId: string, renameId: string) => void;
   onUpdateStopDate: (lineId: string, stationId: string, date: string | null) => void;
   onUpdateTransferDate: (id: string, date: string | null) => void;
   onAddStationToActiveLine: (sid: string) => void;
   onDeleteStation: (id: string) => void;
   onFocusStation: (id: string) => void;
+  onStartClosurePick: () => void;
+  onEditClosure: (closure: NetworkClosure) => void;
+  onUpdateClosureDraft: (next: ClosureDraft) => void;
+  onSelectEntireLineClosure: (lineId: string) => void;
+  onToggleClosureStation: (stationId: string) => void;
+  onToggleClosureSegment: (segment: ClosureSegment) => void;
+  onSaveClosureDraft: () => void;
+  onCancelClosureDraft: () => void;
+  onDeleteClosure: (id: string) => void;
   onUpdateWaypointEventDate: (lineId: string, wpId: string, idx: number, date: string | null) => void;
   onDeleteWaypointEvent: (lineId: string, wpId: string, idx: number) => void;
   onDeleteWaypoint: (lineId: string, wpId: string) => void;
@@ -91,7 +129,6 @@ export default function Panel(props: PanelProps) {
 
   const activeLine = activeLineId ? state.lines[activeLineId] ?? null : null;
   const selStation = selectedStationId ? state.stations[selectedStationId] ?? null : null;
-  const closureScope = selStation ? stationClosureScope(selStation) : 'station';
 
   let selWaypoint: { line: Line; wp: WaypointNode } | null = null;
   if (selectedWaypointId) {
@@ -465,19 +502,29 @@ export default function Panel(props: PanelProps) {
                   </button>
                 </div>
               </details>
-              <SectionClosureEditor
-                key={activeLine.id}
-                line={activeLine}
-                stations={state.stations}
-                editorDate={editorDate}
-                onChange={(sectionClosures) => props.onUpdateLine(activeLine.id, { sectionClosures })}
-              />
             </div>
           )}
         </div>
 
+        {/* Interactive map closures */}
+        <ClosurePickerSection
+          state={state}
+          activeLine={activeLine}
+          editorDate={editorDate}
+          draft={props.closureDraft}
+          onStartPick={props.onStartClosurePick}
+          onEditClosure={props.onEditClosure}
+          onUpdateDraft={props.onUpdateClosureDraft}
+          onSelectEntireLine={props.onSelectEntireLineClosure}
+          onToggleStation={props.onToggleClosureStation}
+          onToggleSegment={props.onToggleClosureSegment}
+          onSaveDraft={props.onSaveClosureDraft}
+          onCancelDraft={props.onCancelClosureDraft}
+          onDeleteClosure={props.onDeleteClosure}
+        />
+
         {/* Selected station inspector */}
-        {selStation && (
+        {selStation && !props.closureDraft && (
           <div className="border-b border-[var(--border)] bg-[var(--panel-2)]/50 px-3.5 py-3">
             <div className="mb-2 flex items-center">
               <SectionTitle>🚉 Station inspector</SectionTitle>
@@ -489,33 +536,108 @@ export default function Panel(props: PanelProps) {
               </button>
             </div>
             <div className="space-y-2">
-              <input
-                className={inputCls}
-                value={selStation.name}
-                placeholder="Station name"
-                onChange={(e) => props.onUpdateStation(selStation.id, { name: e.target.value })}
-              />
+              <label className="block text-[10px] text-[var(--text-2)]">
+                {(selStation.renames?.length ?? 0) > 0
+                  ? 'Initial name (at opening)'
+                  : 'Station name'}
+                <input
+                  className={inputCls + ' mt-0.5'}
+                  value={selStation.name}
+                  placeholder="Station name"
+                  onChange={(e) => props.onUpdateStation(selStation.id, { name: e.target.value })}
+                />
+              </label>
               <label className="block text-[10px] text-[var(--text-2)]">
                 Opening date
                 <input
                   type="date"
                   className={inputCls + ' mt-0.5'}
                   value={selStation.openDate ?? ''}
-                  onChange={(e) => props.onUpdateStation(selStation.id, { openDate: e.target.value || null })}
+                  onChange={(e) =>
+                    props.onUpdateStation(selStation.id, { openDate: e.target.value || null })
+                  }
                 />
               </label>
-              <label className="block text-[10px] text-[var(--text-2)]">
-                Closure scope
-                <select className={inputCls + ' mt-0.5'} value={closureScope}
-                  onChange={(e) => props.onUpdateStation(selStation.id, {
-                    closeScope: e.target.value === 'adjacent' ? 'adjacent' : 'station',
-                  })}>
-                  <option value="station">Station only</option>
-                  <option value="adjacent">Station and adjacent tracks</option>
-                </select>
-              </label>
-              <ClosureDateFields dates={selStation}
-                onChange={(dates) => props.onUpdateStation(selStation.id, { ...dates, closeScope: closureScope })} />
+
+              {/* Station rename history */}
+              <div className="border-t border-[var(--border)] pt-2">
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-[var(--text)]">
+                    🏷️ Name history (renames)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => props.onAddStationRename(selStation.id)}
+                    className={btnCls + ' !px-2 !py-0.5 !text-[10px]'}
+                  >
+                    + Add rename
+                  </button>
+                </div>
+                {!(selStation.renames && selStation.renames.length > 0) ? (
+                  <p className="text-[10px] text-[var(--text-2)]">
+                    No renamings recorded. Add one to change this station’s name on a specific date
+                    in the animation.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {selStation.renames.map((r, idx) => {
+                      const rTs = parseDate(r.date);
+                      const openTs = stationEffectiveDate(selStation.id, state);
+                      const beforeOpen = rTs !== null && openTs !== null && rTs <= openTs;
+                      return (
+                        <div
+                          key={r.id}
+                          className="space-y-1 rounded border border-[var(--border)] bg-[var(--panel)] p-2"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[10px] font-semibold text-[var(--text-2)]">
+                              Rename #{idx + 1}
+                            </span>
+                            <input
+                              type="date"
+                              aria-label={`Rename ${idx + 1} date`}
+                              className="ml-auto rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
+                              value={r.date}
+                              onChange={(e) =>
+                                props.onUpdateStationRename(selStation.id, r.id, {
+                                  date: e.target.value,
+                                })
+                              }
+                            />
+                            <button
+                              type="button"
+                              aria-label={`Remove rename ${idx + 1}`}
+                              onClick={() => props.onDeleteStationRename(selStation.id, r.id)}
+                              className="px-1 text-xs font-bold text-[var(--danger)]"
+                              title="Remove rename"
+                            >
+                              ×
+                            </button>
+                          </div>
+                          <input
+                            type="text"
+                            aria-label={`Rename ${idx + 1} new name`}
+                            placeholder="New station name"
+                            className={inputCls}
+                            value={r.name}
+                            onChange={(e) =>
+                              props.onUpdateStationRename(selStation.id, r.id, {
+                                name: e.target.value,
+                              })
+                            }
+                          />
+                          {beforeOpen && (
+                            <p className="text-[10px] text-[var(--warning)]">
+                              Date is on/before opening — set a later date to animate the rename.
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
               <div className="flex flex-wrap items-center gap-1">
                 {stationLines.map((l) => (
                     <span
@@ -702,7 +824,13 @@ export default function Panel(props: PanelProps) {
                         const st = state.stations[n.id];
                         if (!st) return null;
                         const d = parseDate(st.openDate);
-                        const closure = readClosurePeriod(st);
+                        const latestName = stationNameAt(st);
+                        const matchingClosure = Object.values(state.closures ?? {}).find((cl) =>
+                          cl.stationIds.includes(st.id),
+                        );
+                        const closure =
+                          (matchingClosure ? readClosurePeriod(matchingClosure) : null) ??
+                          readClosurePeriod(st);
                         return (
                           <div key={n.id + '_' + i}>
                             {i > 0 && (
@@ -720,10 +848,11 @@ export default function Panel(props: PanelProps) {
                                 style={{ borderColor: activeLine.bg }}
                               />
                               <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--text)]">
-                                {st.name}
+                                {latestName !== st.name ? `${st.name} → ${latestName}` : st.name}
                                 {closure && (
                                   <span className="block truncate text-[10px] text-[var(--text-2)]">
-                                    Closes {fmtDate(closure.start)}{closure.end !== null ? ` | Reopens ${fmtDate(closure.end)}` : ''}
+                                    Closes {fmtDate(closure.start)}
+                                    {closure.end !== null ? ` | Reopens ${fmtDate(closure.end)}` : ''}
                                   </span>
                                 )}
                               </span>

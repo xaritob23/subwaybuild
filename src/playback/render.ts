@@ -12,6 +12,8 @@ import {
   slicePolyline,
   stationClosedAt,
   stationEffectiveDate,
+  stationNameAt,
+  stationRenamedAt,
   stationVisibleAt,
   stopStartedAt,
   transferStartedAt,
@@ -471,6 +473,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     pt: { x: number; y: number };
     scale: number;
     isNew: boolean;
+    isRenamed: boolean;
     closed: boolean;
   }[] = [];
   let openStationCount = 0;
@@ -483,16 +486,17 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     if (!onScreen(pt)) return;
     const eff = stationEffectiveDate(st.id, state);
     const isNew = actionTs !== null && (eff === actionTs || (!closed && stationClosedAt(st.id, state, actionTs - 1)));
+    const isRenamed = stationRenamedAt(st, state, actionTs);
     const scale = isNew && actionProgress < 1 ? Math.max(0.05, easeOutBack(actionProgress)) : 1;
-    drawnStations.push({ st, pt, scale, isNew, closed });
+    drawnStations.push({ st, pt, scale, isNew, isRenamed, closed });
   });
 
-  drawnStations.forEach(({ st, pt, scale, isNew, closed }) => {
+  drawnStations.forEach(({ st, pt, scale, isNew, isRenamed, closed }) => {
     const lids = linesOfStation(state, st.id, simT).filter((id) => !closureActiveAt(state.lines[id], simT));
     const hasTransfer = (lids.length > 1 && interchangeStartedAt(st.id, state, simT)) || linkedStations.has(st.id);
     const r = 7.8 * vs * scale;
 
-    if (isNew && actionProgress < 1) {
+    if ((isNew || isRenamed) && actionProgress < 1) {
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, r + 28 * actionProgress * vs, 0, Math.PI * 2);
       ctx.strokeStyle = lids.length ? state.lines[lids[0]]?.bg ?? '#0b5fd1' : '#0b5fd1';
@@ -553,13 +557,16 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const fontPx = Math.max(10, Math.round(12.5 * Math.min(1.22, vs)));
     ctx.font = `600 ${fontPx}px system-ui, sans-serif`;
     const sortedForLabels = [...drawnStations].sort(
-      (a, b) => Number(b.isNew) - Number(a.isNew) || Number(a.closed) - Number(b.closed),
+      (a, b) =>
+        Number(b.isNew || b.isRenamed) - Number(a.isNew || a.isRenamed) ||
+        Number(a.closed) - Number(b.closed),
     );
     const placedBoxes: { x0: number; y0: number; x1: number; y1: number }[] = [];
 
     sortedForLabels.forEach(({ st, pt, scale, closed }) => {
       if (scale < 0.55) return;
-      const labelW = ctx.measureText(st.name).width + 10;
+      const labelText = stationNameAt(st, simT);
+      const labelW = ctx.measureText(labelText).width + 10;
       const labelH = fontPx + 4;
       const lx = pt.x;
       const ly = pt.y + 15 * vs + 8;
@@ -569,9 +576,9 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       ctx.globalAlpha = closed ? 0.6 : 1;
       ctx.strokeStyle = dark ? 'rgba(20,22,25,0.9)' : 'rgba(255,255,255,0.92)';
       ctx.lineWidth = 4;
-      ctx.strokeText(st.name, lx, ly);
+      ctx.strokeText(labelText, lx, ly);
       ctx.fillStyle = closed ? CLOSED_GREY : text;
-      ctx.fillText(st.name, lx, ly);
+      ctx.fillText(labelText, lx, ly);
       ctx.globalAlpha = 1;
     });
   }
@@ -595,9 +602,12 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const icon =
       fb.kind === 'station' ? '🚉'
       : fb.kind === 'line' ? '🚇'
+      : fb.kind === 'rename' ? '🏷️'
       : fb.kind === 'wpmove' ? '🛠️'
       : fb.kind === 'close' ? '🚧'
-      : fb.kind === 'reopen' || fb.kind === 'transfer' ? '' : '✨';
+      : fb.kind === 'reopen' ? '🔓'
+      : fb.kind === 'transfer' ? '⇄'
+      : '✨';
     const title = icon ? `${icon}  ${fb.title}` : fb.title;
     const sub = `${fb.detail} · ${fmtDate(fb.ts)}`;
     ctx.font = '700 16px system-ui, sans-serif';

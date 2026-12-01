@@ -38,6 +38,7 @@ const STEPS: Step[] = [
       <>Use the <b>+1m / +6m / +1y / +5y</b> buttons to move forward in time between sections, or enable <b>Auto-advance</b> so each new station is a few months later.</>,
       <>Set <b>Line opening date</b> in line settings to start a new line between existing stations on a later date. Its tracks grow into view when service starts.</>,
       <>A shared station becomes an interchange once a second line serves it. In the station inspector, <b>Service and transfers</b> lets you set a stop's own service date or a later transfer opening date.</>,
+      <>In <b>🏷️ Name history (renames)</b> inside the station inspector, add any number of dated renames — the animation flies to the station and updates its label on each date.</>,
     ],
   },
   {
@@ -55,10 +56,10 @@ const STEPS: Step[] = [
     emoji: '🚧',
     title: 'Step 4 — Closing stations and sections',
     points: [
-      <>In the station inspector, choose <b>Station only</b> to close the stop without changing its tracks. Choose <b>Station and adjacent tracks</b> to close both.</>,
-      <>For track only, select a line and open <b>Section closures</b>. Pick the two stations that bound the section. The whole line can be closed in <b>Edit line settings</b>.</>,
-      <>Set a <b>Closing date</b> and a <b>Reopening date</b> to schedule a temporary closure. The closed part turns grey, then returns to service on the reopening date. Leave reopening blank for a permanent closure.</>,
-      <>In the demo, watch Mayakovskaya in 1955 for a station-only closure, then Komsomolskaya to Lubyanka in 1956 for a track closure and reopening. These events are illustrative.</>,
+      <>Press <b>🚧 Select for closure</b> in the panel, then <b>click directly on the map</b> on any track sections and/or stations you want to close.</>,
+      <>Clicking only a station closes the stop while trains continue passing through; clicking only a track section closes the tunnel between stations; clicking both retires a branch and its stations together.</>,
+      <>Set a <b>Closing date</b> and an optional <b>Reopening date</b> for temporary closures (or leave reopening blank for a permanent closure), then press <b>Save closure</b>. Click <b>Edit on map</b> any time to adjust the selection.</>,
+      <>In <b>Demo Metro</b>, watch Mayakovskaya (1955 station closure), Komsomolskaya – Lubyanka (1956 track closure), Okhotny Ryad → Prospekt Marksa (1957 rename), and Zatsepa (1960 permanent closure).</>,
     ],
   },
   {

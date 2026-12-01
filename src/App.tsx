@@ -2,25 +2,35 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type L from 'leaflet';
 import type {
   AppState,
+  ClosureSegment,
   LatLng,
   Line,
   LineNode,
   MapEvent,
+  NetworkClosure,
   SectionClosure,
   Station,
+  StationRename,
   Transfer,
   WPEvent,
 } from './types';
 import {
   deriveEvents,
+  expandSectionToElementarySegments,
   genId,
+  lineElementarySegments,
   nodesInSection,
   readClosurePeriod,
   recordWaypointPosition,
+  sameClosureSegment,
+  segmentKey,
+  sortStationRenames,
   sortWPEvents,
+  stationClosureScope,
   stepIsoDate,
   wrapLatLng,
 } from './geo';
+import type { ClosureDraft } from './editor/ClosureEditor';
 import MapView, { findInsertion, type TilesKey } from './editor/MapView';
 import Panel, { type PanelProps } from './editor/Panel';
 import Playback from './playback/Playback';
@@ -56,16 +66,19 @@ function buildDemoState(): AppState {
     s_kras: { id: 's_kras', name: 'Krasnoselskaya', latlng: [55.7801, 37.6663], openDate: '1935-05-15' },
     s_kom: { id: 's_kom', name: 'Komsomolskaya', latlng: [55.7755, 37.6553], openDate: '1935-05-15' },
     s_lub: { id: 's_lub', name: 'Lubyanka', latlng: [55.7594, 37.6258], openDate: '1935-05-15' },
-    s_okh: { id: 's_okh', name: 'Okhotny Ryad', latlng: [55.7571, 37.6156], openDate: '1935-05-15' },
+    s_okh: {
+      id: 's_okh',
+      name: 'Okhotny Ryad',
+      renames: [{ id: 'rn_okh_1957', date: '1957-11-30', name: 'Prospekt Marksa' }],
+      latlng: [55.7571, 37.6156],
+      openDate: '1935-05-15',
+    },
     s_pk: { id: 's_pk', name: 'Park Kultury', latlng: [55.7354, 37.5934], openDate: '1935-05-15' },
     s_spor: { id: 's_spor', name: 'Sportivnaya', latlng: [55.7235, 37.5629], openDate: '1957-05-01' },
     s_univ: { id: 's_univ', name: 'Universitet', latlng: [55.6931, 37.5344], openDate: '1959-01-12' },
 
     s_bel: { id: 's_bel', name: 'Belorusskaya', latlng: [55.7768, 37.5835], openDate: '1938-09-11' },
-    s_may: {
-      id: 's_may', name: 'Mayakovskaya', latlng: [55.7697, 37.5963], openDate: '1938-09-11',
-      closeScope: 'station', closeDate: '1955-04-01', reopenDate: '1955-08-01',
-    },
+    s_may: { id: 's_may', name: 'Mayakovskaya', latlng: [55.7697, 37.5963], openDate: '1938-09-11' },
     s_tver: { id: 's_tver', name: 'Teatralnaya', latlng: [55.7586, 37.6194], openDate: '1938-09-11' },
     s_nov: { id: 's_nov', name: 'Novokuznetskaya', latlng: [55.7422, 37.6292], openDate: '1943-11-20' },
     s_pav: { id: 's_pav', name: 'Paveletskaya', latlng: [55.7313, 37.6378], openDate: '1943-11-20' },
@@ -74,8 +87,6 @@ function buildDemoState(): AppState {
       name: 'Zatsepa (temporary)',
       latlng: [55.7228, 37.6438],
       openDate: '1943-11-20',
-      closeDate: '1960-05-01',
-      closeScope: 'adjacent',
     },
 
     s_kurs: { id: 's_kurs', name: 'Kurskaya', latlng: [55.7584, 37.6594], openDate: '1950-01-01' },
@@ -92,13 +103,6 @@ function buildDemoState(): AppState {
       bg: '#e53935',
       fg: '#ffffff',
       openDate: '1935-05-15',
-      sectionClosures: [{
-        id: 'demo_red_works',
-        fromStationId: 's_kom',
-        toStationId: 's_lub',
-        closeDate: '1956-02-01',
-        reopenDate: '1956-06-01',
-      }],
       circular: false,
       smooth: true,
       nodes: [
@@ -172,14 +176,44 @@ function buildDemoState(): AppState {
     tr1: { id: 'tr1', a: 's_okh', b: 's_tver', openDate: '1944-01-01' },
   };
 
-  return { stations, lines, transfers };
+  const closures: Record<string, NetworkClosure> = {
+    cl_may: {
+      id: 'cl_may',
+      closeDate: '1955-04-01',
+      reopenDate: '1955-08-01',
+      stationIds: ['s_may'],
+      segments: [],
+    },
+    cl_red_works: {
+      id: 'cl_red_works',
+      closeDate: '1956-02-01',
+      reopenDate: '1956-06-01',
+      stationIds: [],
+      segments: [{ lineId: 'L1', fromStationId: 's_kom', toStationId: 's_lub' }],
+    },
+    cl_zat: {
+      id: 'cl_zat',
+      closeDate: '1960-05-01',
+      reopenDate: null,
+      stationIds: ['s_zat'],
+      segments: [{ lineId: 'L2', fromStationId: 's_pav', toStationId: 's_zat' }],
+    },
+  };
+
+  return { stations, lines, transfers, closures };
 }
 
 export default function App() {
-  const [state, setState] = useState<AppState>({ stations: {}, lines: {}, transfers: {} });
+  const [state, setState] = useState<AppState>({
+    stations: {},
+    lines: {},
+    transfers: {},
+    closures: {},
+  });
   const [activeLineId, setActiveLineId] = useState<string | null>(null);
   const [selectedStationId, setSelectedStationId] = useState<string | null>(null);
   const [selectedWaypointId, setSelectedWaypointId] = useState<string | null>(null);
+  const [closureDraft, setClosureDraft] = useState<ClosureDraft | null>(null);
   const [editMode, setEditMode] = useState<'station' | 'waypoint'>('station');
   const [editorDate, setEditorDate] = useState<string>(today());
   const [recordWaypointMoves, setRecordWaypointMoves] = useState(true);
@@ -206,6 +240,17 @@ export default function App() {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
   }, [dark]);
+
+  useEffect(() => {
+    if (!closureDraft || showPlayback || tutorialOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setClosureDraft(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [closureDraft, showPlayback, tutorialOpen]);
 
   const showToast = (msg: string) => {
     setToast({ msg, id: Date.now() });
@@ -258,7 +303,17 @@ export default function App() {
       Object.values(p.transfers ?? {}).forEach((t) => {
         if (stations[t.a] && stations[t.b]) transfers[t.id] = t;
       });
-      return { stations, lines, transfers };
+      const closures: Record<string, NetworkClosure> = {};
+      Object.values(p.closures ?? {}).forEach((cl) => {
+        const stationIds = cl.stationIds.filter((sid) => Boolean(stations[sid]));
+        const segments = cl.segments.filter(
+          (s) => s.lineId !== id && stations[s.fromStationId] && stations[s.toStationId],
+        );
+        if (stationIds.length || segments.length) {
+          closures[cl.id] = { ...cl, stationIds, segments };
+        }
+      });
+      return { stations, lines, transfers, closures };
     });
     if (activeLineId === id) setActiveLineId(null);
     setSelectedWaypointId(null);
@@ -277,7 +332,6 @@ export default function App() {
         name: nextName('Station', p.stations),
         latlng: wrapLatLng(latlng),
         openDate,
-        closeScope: 'station',
       };
       const node: LineNode = { type: 'station', id: sid };
       return {
@@ -325,6 +379,42 @@ export default function App() {
     });
   };
 
+  const addStationRename = (stationId: string) => {
+    const date = editorDate || today();
+    setState((p) => {
+      const st = p.stations[stationId];
+      if (!st) return p;
+      const renames = sortStationRenames([
+        ...(st.renames ?? []),
+        { id: genId(), date, name: '' },
+      ]);
+      return { ...p, stations: { ...p.stations, [stationId]: { ...st, renames } } };
+    });
+  };
+
+  const updateStationRename = (
+    stationId: string,
+    renameId: string,
+    patch: { date?: string; name?: string },
+  ) => {
+    setState((p) => {
+      const st = p.stations[stationId];
+      if (!st || !st.renames) return p;
+      const updated = st.renames.map((r) => (r.id === renameId ? { ...r, ...patch } : r));
+      const renames = patch.date !== undefined ? sortStationRenames(updated) : updated;
+      return { ...p, stations: { ...p.stations, [stationId]: { ...st, renames } } };
+    });
+  };
+
+  const deleteStationRename = (stationId: string, renameId: string) => {
+    setState((p) => {
+      const st = p.stations[stationId];
+      if (!st || !st.renames) return p;
+      const renames = st.renames.filter((r) => r.id !== renameId);
+      return { ...p, stations: { ...p.stations, [stationId]: { ...st, renames } } };
+    });
+  };
+
   const updateStopDate = (lineId: string, stationId: string, openDate: string | null) => {
     setState((p) => {
       const line = p.lines[lineId];
@@ -358,10 +448,156 @@ export default function App() {
       Object.values(p.transfers ?? {}).forEach((t) => {
         if (t.a !== id && t.b !== id) transfers[t.id] = t;
       });
-      return { stations, lines, transfers };
+      const closures: Record<string, NetworkClosure> = {};
+      Object.values(p.closures ?? {}).forEach((cl) => {
+        const stationIds = cl.stationIds.filter((sid) => sid !== id);
+        const segments = cl.segments.filter(
+          (s) => s.fromStationId !== id && s.toStationId !== id,
+        );
+        if (stationIds.length || segments.length) {
+          closures[cl.id] = { ...cl, stationIds, segments };
+        }
+      });
+      return { stations, lines, transfers, closures };
     });
     if (selectedStationId === id) setSelectedStationId(null);
     showToast('Station deleted');
+  };
+
+  // ---------- Interactive Closures ----------
+  const expandSegmentsForState = (segments: ClosureSegment[], st: AppState): ClosureSegment[] => {
+    const seen = new Set<string>();
+    const out: ClosureSegment[] = [];
+    segments.forEach((seg) => {
+      const line = st.lines[seg.lineId];
+      if (!line) return;
+      const expanded = expandSectionToElementarySegments(line, seg, st.stations);
+      expanded.forEach((elem) => {
+        const k = segmentKey(elem.lineId, elem.fromStationId, elem.toStationId);
+        if (!seen.has(k)) {
+          seen.add(k);
+          out.push(elem);
+        }
+      });
+    });
+    return out;
+  };
+
+  const startClosurePick = () => {
+    setSelectedStationId(null);
+    setSelectedWaypointId(null);
+    setClosureDraft({
+      closeDate: editorDate || today(),
+      reopenDate: null,
+      stationIds: [],
+      segments: [],
+    });
+    showToast('Click track sections and stations on the map to select them for closure');
+  };
+
+  const editClosure = (cl: NetworkClosure) => {
+    setSelectedStationId(null);
+    setSelectedWaypointId(null);
+    setClosureDraft({
+      id: cl.id,
+      title: cl.title ?? '',
+      closeDate: cl.closeDate,
+      reopenDate: cl.reopenDate ?? null,
+      stationIds: cl.stationIds.filter((id) => Boolean(state.stations[id])),
+      segments: expandSegmentsForState(cl.segments, state),
+    });
+  };
+
+  const toggleClosureStation = (stationId: string) => {
+    setClosureDraft((prev) => {
+      if (!prev) return prev;
+      const exists = prev.stationIds.includes(stationId);
+      const stationIds = exists
+        ? prev.stationIds.filter((id) => id !== stationId)
+        : [...prev.stationIds, stationId];
+      return { ...prev, stationIds };
+    });
+  };
+
+  const toggleClosureSegment = (segment: ClosureSegment) => {
+    setClosureDraft((prev) => {
+      if (!prev) return prev;
+      const line = state.lines[segment.lineId];
+      const isCircular = Boolean(
+        line?.circular && line.nodes.filter((n) => n.type === 'station').length >= 3,
+      );
+      const exists = prev.segments.some((s) => sameClosureSegment(s, segment, isCircular));
+      const segments = exists
+        ? prev.segments.filter((s) => !sameClosureSegment(s, segment, isCircular))
+        : [...prev.segments, segment];
+      return { ...prev, segments };
+    });
+  };
+
+  const selectEntireLineClosure = (lineId: string) => {
+    const line = state.lines[lineId];
+    if (!line) return;
+    const lineStations = line.nodes
+      .filter((n): n is Extract<LineNode, { type: 'station' }> => n.type === 'station' && Boolean(state.stations[n.id]))
+      .map((n) => n.id);
+    const lineSegs = lineElementarySegments(line, state).map((s) => ({
+      lineId: s.lineId,
+      fromStationId: s.fromStationId,
+      toStationId: s.toStationId,
+    }));
+    setClosureDraft((prev) => {
+      if (!prev) return prev;
+      const stationIds = Array.from(new Set([...prev.stationIds, ...lineStations]));
+      const seen = new Set(
+        prev.segments.map((s) => segmentKey(s.lineId, s.fromStationId, s.toStationId)),
+      );
+      const segments = [...prev.segments];
+      lineSegs.forEach((s) => {
+        const k = segmentKey(s.lineId, s.fromStationId, s.toStationId);
+        if (!seen.has(k)) {
+          seen.add(k);
+          segments.push(s);
+        }
+      });
+      return { ...prev, stationIds, segments };
+    });
+  };
+
+  const saveClosureDraft = () => {
+    if (!closureDraft) return;
+    if (!readClosurePeriod(closureDraft)) {
+      showToast('Enter a valid closing/reopening date range');
+      return;
+    }
+    if (!closureDraft.stationIds.length && !closureDraft.segments.length) {
+      showToast('Select at least one station or track section on the map');
+      return;
+    }
+    const id = closureDraft.id ?? genId();
+    const next: NetworkClosure = {
+      id,
+      title: closureDraft.title?.trim() || undefined,
+      closeDate: closureDraft.closeDate,
+      reopenDate: closureDraft.reopenDate || null,
+      stationIds: closureDraft.stationIds,
+      segments: closureDraft.segments,
+    };
+    setState((p) => ({
+      ...p,
+      closures: { ...(p.closures ?? {}), [id]: next },
+    }));
+    setClosureDraft(null);
+    showToast('Closure saved');
+  };
+
+  const deleteClosure = (id: string) => {
+    setState((p) => {
+      const closures = { ...(p.closures ?? {}) };
+      delete closures[id];
+      return { ...p, closures };
+    });
+    if (closureDraft?.id === id) setClosureDraft(null);
+    showToast('Closure removed');
   };
 
   const focusStation = (id: string) => {
@@ -508,6 +744,7 @@ export default function App() {
     setActiveLineId('L1');
     setSelectedStationId(null);
     setSelectedWaypointId(null);
+    setClosureDraft(null);
     setEditorDate('1962-01-01');
     if (mapRef.current) {
       const pts = Object.values(demo.stations).map((s) => s.latlng);
@@ -548,11 +785,12 @@ export default function App() {
 
   const saveToFile = () => {
     const data = {
-      version: 23,
+      version: 24,
       savedAt: new Date().toISOString(),
       stations: state.stations,
       lines: state.lines,
       transfers: state.transfers ?? {},
+      closures: state.closures ?? {},
       settings: { dark, tilesKey, editorDate, recordWaypointMoves },
     };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
@@ -595,9 +833,25 @@ export default function App() {
           const lat = Number(ll[0]);
           const lng = Number(ll[1]);
           if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+          const rawRenames = Array.isArray(s.renames)
+            ? (s.renames as (Record<string, unknown> | null)[])
+            : [];
+          const renames: StationRename[] = sortStationRenames(
+            rawRenames.flatMap((r) => {
+              if (!r || typeof r.date !== 'string' || typeof r.name !== 'string') return [];
+              return [
+                {
+                  id: typeof r.id === 'string' && r.id ? r.id : genId(),
+                  date: r.date,
+                  name: r.name,
+                },
+              ];
+            }),
+          );
           stations[s.id] = {
             id: s.id,
             name: String(s.name ?? 'Station'),
+            renames: renames.length ? renames : undefined,
             latlng: wrapLatLng([lat, lng]),
             openDate: typeof s.openDate === 'string' && s.openDate ? s.openDate : null,
             transferDate: typeof s.transferDate === 'string' && s.transferDate ? s.transferDate : null,
@@ -710,10 +964,108 @@ export default function App() {
           transfers[id] = { id, a: t.a, b: t.b, openDate: typeof t.openDate === 'string' && t.openDate ? t.openDate : undefined };
         });
 
-        setState({ stations, lines, transfers });
+        // 4. Closures (supports v24+ closures and migrates legacy station/section closures)
+        const closures: Record<string, NetworkClosure> = {};
+        const tempState: AppState = { stations, lines, transfers };
+        const rawClosures: Record<string, unknown>[] = Array.isArray(data.closures)
+          ? data.closures
+          : Object.values((data.closures ?? {}) as Record<string, Record<string, unknown>>);
+        rawClosures.forEach((cl) => {
+          if (!cl || typeof cl.closeDate !== 'string') return;
+          const period = readClosurePeriod({
+            closeDate: cl.closeDate,
+            reopenDate: typeof cl.reopenDate === 'string' && cl.reopenDate ? cl.reopenDate : null,
+          });
+          if (!period) return;
+          const id = typeof cl.id === 'string' && cl.id ? cl.id : genId();
+          const stationIds = Array.isArray(cl.stationIds)
+            ? cl.stationIds.filter((sid): sid is string => typeof sid === 'string' && Boolean(stations[sid]))
+            : [];
+          const rawSegs = Array.isArray(cl.segments)
+            ? (cl.segments as Record<string, unknown>[])
+            : [];
+          const validSegs: ClosureSegment[] = rawSegs.flatMap((sg) => {
+            if (
+              !sg ||
+              typeof sg.lineId !== 'string' ||
+              typeof sg.fromStationId !== 'string' ||
+              typeof sg.toStationId !== 'string' ||
+              !lines[sg.lineId]
+            ) {
+              return [];
+            }
+            return expandSectionToElementarySegments(
+              lines[sg.lineId],
+              { fromStationId: sg.fromStationId, toStationId: sg.toStationId },
+              stations,
+            );
+          });
+          if (stationIds.length || validSegs.length) {
+            closures[id] = {
+              id,
+              title: typeof cl.title === 'string' && cl.title.trim() ? cl.title.trim() : undefined,
+              closeDate: cl.closeDate,
+              reopenDate: typeof cl.reopenDate === 'string' && cl.reopenDate ? cl.reopenDate : null,
+              stationIds,
+              segments: validSegs,
+            };
+          }
+        });
+
+        // Migrate legacy line.sectionClosures -> closures
+        Object.values(lines).forEach((line) => {
+          if (!line.sectionClosures?.length) return;
+          line.sectionClosures.forEach((sc) => {
+            const segments = expandSectionToElementarySegments(line, sc, stations);
+            if (!segments.length || !readClosurePeriod(sc)) return;
+            const id = 'cl_sec_' + sc.id;
+            closures[id] = {
+              id,
+              closeDate: sc.closeDate,
+              reopenDate: sc.reopenDate ?? null,
+              stationIds: [],
+              segments,
+            };
+          });
+          line.sectionClosures = undefined;
+        });
+
+        // Migrate legacy station closeDate/reopenDate/closeScope -> closures
+        Object.values(stations).forEach((st) => {
+          if (!st.closeDate || !readClosurePeriod(st)) return;
+          const scope = stationClosureScope(st);
+          const segments: ClosureSegment[] = [];
+          if (scope === 'adjacent') {
+            Object.values(lines).forEach((line) => {
+              lineElementarySegments(line, tempState).forEach((seg) => {
+                if (seg.fromStationId === st.id || seg.toStationId === st.id) {
+                  segments.push({
+                    lineId: seg.lineId,
+                    fromStationId: seg.fromStationId,
+                    toStationId: seg.toStationId,
+                  });
+                }
+              });
+            });
+          }
+          const id = 'cl_st_' + st.id;
+          closures[id] = {
+            id,
+            closeDate: st.closeDate,
+            reopenDate: st.reopenDate ?? null,
+            stationIds: [st.id],
+            segments,
+          };
+          st.closeDate = undefined;
+          st.reopenDate = undefined;
+          st.closeScope = undefined;
+        });
+
+        setState({ stations, lines, transfers, closures });
         setActiveLineId(null);
         setSelectedStationId(null);
         setSelectedWaypointId(null);
+        setClosureDraft(null);
 
         const s = data.settings ?? {};
         if (typeof s.dark === 'boolean') setDark(s.dark);
@@ -749,21 +1101,24 @@ export default function App() {
 
   const clearAll = () => {
     if (!window.confirm('Clear the whole map?')) return;
-    setState({ stations: {}, lines: {}, transfers: {} });
+    setState({ stations: {}, lines: {}, transfers: {}, closures: {} });
     setActiveLineId(null);
     setSelectedStationId(null);
     setSelectedWaypointId(null);
+    setClosureDraft(null);
     showToast('Cleared');
   };
 
   const toggleDark = () => setDark((d) => !d);
 
   const activeLine = activeLineId ? state.lines[activeLineId] : null;
-  const modeLabel = !activeLine
-    ? 'Select or create a line, then click the map'
-    : `Line ${activeLine.label} — click to add ${
-        editMode === 'waypoint' ? 'waypoints' : 'stations'
-      } · drag markers to move`;
+  const modeLabel = closureDraft
+    ? '🚧 Closure selection — click track sections and stations on the map to toggle them (Esc = cancel)'
+    : !activeLine
+      ? 'Select or create a line, then click the map'
+      : `Line ${activeLine.label} — click to add ${
+          editMode === 'waypoint' ? 'waypoints' : 'stations'
+        } · drag markers to move`;
 
   return (
     <div className="flex h-dvh w-screen overflow-hidden bg-[var(--bg)] text-[var(--text)]">
@@ -773,6 +1128,7 @@ export default function App() {
           activeLineId={activeLineId}
           selectedStationId={selectedStationId}
           selectedWaypointId={selectedWaypointId}
+          closureSelection={closureDraft}
           editMode={editMode}
           tilesKey={tilesKey}
           dark={dark}
@@ -781,6 +1137,8 @@ export default function App() {
           }}
           onSelectStation={setSelectedStationId}
           onSelectWaypoint={setSelectedWaypointId}
+          onToggleClosureStation={toggleClosureStation}
+          onToggleClosureSegment={toggleClosureSegment}
           onAddStation={addStation}
           onAddWaypoint={addWaypoint}
           onDragStation={(id, latlng) => updateStation(id, { latlng })}
@@ -833,6 +1191,7 @@ export default function App() {
         activeLineId={activeLineId}
         selectedStationId={selectedStationId}
         selectedWaypointId={selectedWaypointId}
+        closureDraft={closureDraft}
         editMode={editMode}
         dark={dark}
         editorDate={editorDate}
@@ -856,11 +1215,23 @@ export default function App() {
         onUpdateLine={updateLine}
         onDeleteLine={deleteLine}
         onUpdateStation={updateStation}
+        onAddStationRename={addStationRename}
+        onUpdateStationRename={updateStationRename}
+        onDeleteStationRename={deleteStationRename}
         onUpdateStopDate={updateStopDate}
         onUpdateTransferDate={updateTransferDate}
         onAddStationToActiveLine={addStationToActiveLine}
         onDeleteStation={deleteStation}
         onFocusStation={focusStation}
+        onStartClosurePick={startClosurePick}
+        onEditClosure={editClosure}
+        onUpdateClosureDraft={setClosureDraft}
+        onSelectEntireLineClosure={selectEntireLineClosure}
+        onToggleClosureStation={toggleClosureStation}
+        onToggleClosureSegment={toggleClosureSegment}
+        onSaveClosureDraft={saveClosureDraft}
+        onCancelClosureDraft={() => setClosureDraft(null)}
+        onDeleteClosure={deleteClosure}
         onUpdateWaypointEventDate={updateWaypointEventDate}
         onDeleteWaypointEvent={deleteWaypointEvent}
         onDeleteWaypoint={deleteWaypoint}

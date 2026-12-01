@@ -22,10 +22,11 @@ interface Props {
 const KIND_ICON: Record<TimelineBeat['kind'], string> = {
   station: '🚉',
   line: '🚇',
-  transfer: '',
+  transfer: '⇄',
+  rename: '🏷️',
   wpmove: '🛠️',
   close: '🚧',
-  reopen: '+',
+  reopen: '🔓',
   multi: '✨',
 };
 
