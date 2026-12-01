@@ -1,13 +1,23 @@
 import { useId } from 'react';
 import {
   fmtDate,
+  formatDisappearDelay,
+  lineIdentityAt,
+  normalizeDisappearDelay,
   parseDate,
   readClosurePeriod,
   segmentKey,
   stationNameAt,
   summarizeNetworkClosure,
 } from '../geo';
-import type { AppState, ClosureDates, ClosureSegment, Line, NetworkClosure } from '../types';
+import type {
+  AppState,
+  ClosureDates,
+  ClosureSegment,
+  DisappearDelayMonths,
+  Line,
+  NetworkClosure,
+} from '../types';
 
 const fieldClass =
   'mt-1 w-full min-w-0 rounded-md border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-xs text-[var(--text)] disabled:opacity-50';
@@ -19,6 +29,7 @@ export interface ClosureDraft {
   title?: string;
   closeDate: string;
   reopenDate?: string | null;
+  disappearAfterMonths?: DisappearDelayMonths | null;
   stationIds: string[];
   segments: ClosureSegment[];
 }
@@ -33,6 +44,7 @@ interface DateFieldsProps {
 export function ClosureDateFields({ dates, onChange, prefix = '', required }: DateFieldsProps) {
   const warningId = useId();
   const invalidRange = Boolean(dates.closeDate && dates.reopenDate && !readClosurePeriod(dates));
+  const isPermanent = !dates.reopenDate;
 
   return (
     <div>
@@ -46,7 +58,11 @@ export function ClosureDateFields({ dates, onChange, prefix = '', required }: Da
             value={dates.closeDate ?? ''}
             onChange={(e) => {
               const closeDate = e.target.value || null;
-              onChange({ closeDate, reopenDate: closeDate ? dates.reopenDate : null });
+              onChange({
+                closeDate,
+                reopenDate: closeDate ? dates.reopenDate : null,
+                disappearAfterMonths: closeDate ? dates.disappearAfterMonths ?? null : null,
+              });
             }}
           />
         </label>
@@ -59,9 +75,14 @@ export function ClosureDateFields({ dates, onChange, prefix = '', required }: Da
             aria-invalid={invalidRange || undefined}
             aria-describedby={warningId}
             value={dates.reopenDate ?? ''}
-            onChange={(e) =>
-              onChange({ closeDate: dates.closeDate, reopenDate: e.target.value || null })
-            }
+            onChange={(e) => {
+              const reopenDate = e.target.value || null;
+              onChange({
+                closeDate: dates.closeDate,
+                reopenDate,
+                disappearAfterMonths: reopenDate ? null : dates.disappearAfterMonths ?? null,
+              });
+            }}
           />
         </label>
       </div>
@@ -76,6 +97,30 @@ export function ClosureDateFields({ dates, onChange, prefix = '', required }: Da
           ? 'Reopening must be after closing.'
           : 'Leave reopening blank for a permanent closure.'}
       </p>
+
+      {isPermanent && (
+        <label className="mt-2 block text-[10px] text-[var(--text-2)]">
+          {prefix ? `${prefix}disappears from map after` : 'Disappear from map after'}
+          <select
+            className={fieldClass}
+            disabled={!dates.closeDate}
+            value={dates.disappearAfterMonths ?? ''}
+            onChange={(e) =>
+              onChange({
+                closeDate: dates.closeDate,
+                reopenDate: dates.reopenDate,
+                disappearAfterMonths: normalizeDisappearDelay(e.target.value),
+              })
+            }
+          >
+            <option value="">Never (keep grey trace)</option>
+            <option value="6">6 months</option>
+            <option value="12">1 year</option>
+            <option value="60">5 years</option>
+            <option value="120">10 years</option>
+          </select>
+        </label>
+      )}
     </div>
   );
 }
@@ -228,7 +273,7 @@ export function ClosurePickerSection({
                           className="inline-flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-full text-[9px] font-bold"
                           style={{ background: line.bg, color: line.fg }}
                         >
-                          {line.label}
+                          {lineIdentityAt(line).label}
                         </span>
                         <span className="truncate">{segTitle}</span>
                       </span>
@@ -263,6 +308,7 @@ export function ClosurePickerSection({
                 ...draft,
                 closeDate: dates.closeDate ?? '',
                 reopenDate: dates.reopenDate,
+                disappearAfterMonths: dates.disappearAfterMonths ?? null,
               })
             }
           />
@@ -314,7 +360,13 @@ export function ClosurePickerSection({
                 {period && (
                   <div className="mt-0.5 text-[10px] font-medium text-[var(--text-2)]">
                     {fmtDate(period.start)}
-                    {period.end === null ? ' · Permanent' : ` → ${fmtDate(period.end)}`}
+                    {period.end === null
+                      ? ` · Permanent${
+                          cl.disappearAfterMonths
+                            ? ` · vanishes after ${formatDisappearDelay(cl.disappearAfterMonths)}`
+                            : ''
+                        }`
+                      : ` → ${fmtDate(period.end)}`}
                   </div>
                 )}
                 <div className="mt-1.5 flex gap-3 text-[10px]">

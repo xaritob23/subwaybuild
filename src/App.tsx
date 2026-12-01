@@ -6,6 +6,7 @@ import type {
   LatLng,
   Line,
   LineNode,
+  LineRename,
   MapEvent,
   NetworkClosure,
   SectionClosure,
@@ -20,10 +21,12 @@ import {
   genId,
   lineElementarySegments,
   nodesInSection,
+  normalizeDisappearDelay,
   readClosurePeriod,
   recordWaypointPosition,
   sameClosureSegment,
   segmentKey,
+  sortLineRenames,
   sortStationRenames,
   sortWPEvents,
   stationClosureScope,
@@ -98,7 +101,8 @@ function buildDemoState(): AppState {
     L1: {
       id: 'L1',
       label: '1',
-      title: 'Line 1 · Red',
+      title: 'Line 1 · Kirovskaya',
+      renames: [{ id: 'lr_l1_1958', date: '1958-06-01', title: 'Line 1 · Sokolnicheskaya' }],
       description: 'First line, NE–SW trunk',
       bg: '#e53935',
       fg: '#ffffff',
@@ -195,6 +199,7 @@ function buildDemoState(): AppState {
       id: 'cl_zat',
       closeDate: '1960-05-01',
       reopenDate: null,
+      disappearAfterMonths: 12,
       stationIds: ['s_zat'],
       segments: [{ lineId: 'L2', fromStationId: 's_pav', toStationId: 's_zat' }],
     },
@@ -282,6 +287,39 @@ export default function App() {
       const l = p.lines[id];
       if (!l) return p;
       return { ...p, lines: { ...p.lines, [id]: { ...l, ...patch } } };
+    });
+  };
+
+  const addLineRename = (lineId: string) => {
+    const date = editorDate || today();
+    setState((p) => {
+      const l = p.lines[lineId];
+      if (!l) return p;
+      const renames = sortLineRenames([...(l.renames ?? []), { id: genId(), date, title: '' }]);
+      return { ...p, lines: { ...p.lines, [lineId]: { ...l, renames } } };
+    });
+  };
+
+  const updateLineRename = (
+    lineId: string,
+    renameId: string,
+    patch: { date?: string; title?: string; label?: string },
+  ) => {
+    setState((p) => {
+      const l = p.lines[lineId];
+      if (!l || !l.renames) return p;
+      const updated = l.renames.map((r) => (r.id === renameId ? { ...r, ...patch } : r));
+      const renames = patch.date !== undefined ? sortLineRenames(updated) : updated;
+      return { ...p, lines: { ...p.lines, [lineId]: { ...l, renames } } };
+    });
+  };
+
+  const deleteLineRename = (lineId: string, renameId: string) => {
+    setState((p) => {
+      const l = p.lines[lineId];
+      if (!l || !l.renames) return p;
+      const renames = l.renames.filter((r) => r.id !== renameId);
+      return { ...p, lines: { ...p.lines, [lineId]: { ...l, renames } } };
     });
   };
 
@@ -489,6 +527,7 @@ export default function App() {
     setClosureDraft({
       closeDate: editorDate || today(),
       reopenDate: null,
+      disappearAfterMonths: null,
       stationIds: [],
       segments: [],
     });
@@ -503,6 +542,7 @@ export default function App() {
       title: cl.title ?? '',
       closeDate: cl.closeDate,
       reopenDate: cl.reopenDate ?? null,
+      disappearAfterMonths: cl.reopenDate ? null : normalizeDisappearDelay(cl.disappearAfterMonths),
       stationIds: cl.stationIds.filter((id) => Boolean(state.stations[id])),
       segments: expandSegmentsForState(cl.segments, state),
     });
@@ -574,11 +614,13 @@ export default function App() {
       return;
     }
     const id = closureDraft.id ?? genId();
+    const reopen = closureDraft.reopenDate || null;
     const next: NetworkClosure = {
       id,
       title: closureDraft.title?.trim() || undefined,
       closeDate: closureDraft.closeDate,
-      reopenDate: closureDraft.reopenDate || null,
+      reopenDate: reopen,
+      disappearAfterMonths: reopen ? null : normalizeDisappearDelay(closureDraft.disappearAfterMonths),
       stationIds: closureDraft.stationIds,
       segments: closureDraft.segments,
     };
@@ -785,7 +827,7 @@ export default function App() {
 
   const saveToFile = () => {
     const data = {
-      version: 24,
+      version: 25,
       savedAt: new Date().toISOString(),
       stations: state.stations,
       lines: state.lines,
@@ -901,15 +943,42 @@ export default function App() {
           Object.values(rawLines).forEach((l) => {
             if (!l || typeof l.id !== 'string') return;
             const rawNodes = Array.isArray(l.nodes) ? (l.nodes as Record<string, unknown>[]) : [];
+            const rawLineRenames = Array.isArray(l.renames)
+              ? (l.renames as (Record<string, unknown> | null)[])
+              : [];
+            const renames: LineRename[] = sortLineRenames(
+              rawLineRenames.flatMap((r) => {
+                if (!r || typeof r.date !== 'string') return [];
+                const title = typeof r.title === 'string' ? r.title : '';
+                const label =
+                  typeof r.label === 'string' && r.label.trim()
+                    ? r.label.trim().slice(0, 4)
+                    : undefined;
+                return [
+                  {
+                    id: typeof r.id === 'string' && r.id ? r.id : genId(),
+                    date: r.date,
+                    title,
+                    label,
+                  },
+                ];
+              }),
+            );
+            const reopenDate =
+              typeof l.reopenDate === 'string' && l.reopenDate ? l.reopenDate : null;
             const line: Line = {
               id: l.id,
               label: String(l.label ?? '?').slice(0, 4),
               title: String(l.title ?? ''),
+              renames: renames.length ? renames : undefined,
               bg: String(l.bg ?? '#888888'),
               fg: String(l.fg ?? '#ffffff'),
               openDate: typeof l.openDate === 'string' && l.openDate ? l.openDate : null,
               closeDate: typeof l.closeDate === 'string' && l.closeDate ? l.closeDate : null,
-              reopenDate: typeof l.reopenDate === 'string' && l.reopenDate ? l.reopenDate : null,
+              reopenDate,
+              disappearAfterMonths: reopenDate
+                ? null
+                : normalizeDisappearDelay(l.disappearAfterMonths),
               description: typeof l.description === 'string' ? l.description : '',
               circular: Boolean(l.circular),
               smooth: l.smooth !== false,
@@ -1001,11 +1070,16 @@ export default function App() {
             );
           });
           if (stationIds.length || validSegs.length) {
+            const reopenDate =
+              typeof cl.reopenDate === 'string' && cl.reopenDate ? cl.reopenDate : null;
             closures[id] = {
               id,
               title: typeof cl.title === 'string' && cl.title.trim() ? cl.title.trim() : undefined,
               closeDate: cl.closeDate,
-              reopenDate: typeof cl.reopenDate === 'string' && cl.reopenDate ? cl.reopenDate : null,
+              reopenDate,
+              disappearAfterMonths: reopenDate
+                ? null
+                : normalizeDisappearDelay(cl.disappearAfterMonths),
               stationIds,
               segments: validSegs,
             };
@@ -1213,6 +1287,9 @@ export default function App() {
         onSearch={searchCity}
         onAddLine={addLine}
         onUpdateLine={updateLine}
+        onAddLineRename={addLineRename}
+        onUpdateLineRename={updateLineRename}
+        onDeleteLineRename={deleteLineRename}
         onDeleteLine={deleteLine}
         onUpdateStation={updateStation}
         onAddStationRename={addStationRename}

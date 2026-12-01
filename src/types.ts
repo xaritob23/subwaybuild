@@ -21,9 +21,13 @@ export interface StationStop {
 
 export type LineNode = StationStop | WaypointNode;
 
+export type DisappearDelayMonths = 6 | 12 | 60 | 120;
+
 export interface ClosureDates {
   closeDate?: string | null;
   reopenDate?: string | null;
+  /** For permanent closures (no reopenDate): months after closeDate when even the grey trace disappears */
+  disappearAfterMonths?: DisappearDelayMonths | null;
 }
 
 export type StationClosureScope = 'station' | 'adjacent';
@@ -40,6 +44,15 @@ export interface StationRename {
   /** 'YYYY-MM-DD' */
   date: string;
   name: string;
+}
+
+export interface LineRename {
+  id: string;
+  /** 'YYYY-MM-DD' */
+  date: string;
+  title: string;
+  /** Optional updated 1-4 char badge */
+  label?: string;
 }
 
 export interface ClosureSegment {
@@ -72,6 +85,7 @@ export interface Line extends ClosureDates {
   id: string;
   label: string; // 1-4 chars badge
   title: string;
+  renames?: LineRename[];
   bg: string;
   fg: string;
   /** 'YYYY-MM-DD' or null (falls back to earliest station date) */

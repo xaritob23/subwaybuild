@@ -12,6 +12,8 @@ import type {
 import {
   countWaypointMoves,
   fmtDate,
+  lineEffectiveDate,
+  lineIdentityAt,
   parseDate,
   readClosurePeriod,
   stationEffectiveDate,
@@ -55,6 +57,13 @@ export interface PanelProps {
     openDate: string | null;
   }) => void;
   onUpdateLine: (id: string, patch: Partial<Line>) => void;
+  onAddLineRename: (lineId: string) => void;
+  onUpdateLineRename: (
+    lineId: string,
+    renameId: string,
+    patch: { date?: string; title?: string; label?: string },
+  ) => void;
+  onDeleteLineRename: (lineId: string, renameId: string) => void;
   onDeleteLine: (id: string) => void;
   onUpdateStation: (id: string, patch: Partial<Station>) => void;
   onAddStationRename: (stationId: string) => void;
@@ -125,6 +134,7 @@ export default function Panel(props: PanelProps) {
     fg: '#ffffff',
     openDate: '',
   });
+  const [nfDateTouched, setNfDateTouched] = useState(false);
   const [routeOpen, setRouteOpen] = useState(true);
 
   const activeLine = activeLineId ? state.lines[activeLineId] ?? null : null;
@@ -147,6 +157,8 @@ export default function Panel(props: PanelProps) {
   const stationCount = Object.keys(state.stations).length;
   const lineCount = Object.keys(state.lines).length;
 
+  const effectiveNewLineDate = nfDateTouched ? nf.openDate : editorDate;
+
   const addLine = () => {
     if (!nf.label.trim()) return;
     props.onAddLine({
@@ -154,9 +166,10 @@ export default function Panel(props: PanelProps) {
       title: nf.title.trim() || nf.label.trim(),
       bg: nf.bg,
       fg: nf.fg,
-      openDate: nf.openDate || null,
+      openDate: effectiveNewLineDate || null,
     });
     setNf({ label: '', title: '', bg: '#0b5fd1', fg: '#ffffff', openDate: '' });
+    setNfDateTouched(false);
     setAddOpen(false);
   };
 
@@ -274,22 +287,30 @@ export default function Panel(props: PanelProps) {
         <div className="border-b border-[var(--border)] px-3.5 py-3">
           <SectionTitle>Lines</SectionTitle>
           <div className="mb-2 flex flex-wrap gap-1.5">
-            {Object.values(state.lines).map((l) => (
-              <button
-                key={l.id}
-                onClick={() => props.setActiveLineId(activeLineId === l.id ? null : l.id)}
-                title={l.title || l.label}
-                className={
-                  'flex h-9 w-9 items-center justify-center rounded-full border-2 text-[13px] font-bold transition-transform hover:scale-110 ' +
-                  (activeLineId === l.id
-                    ? 'scale-110 border-[var(--text)] shadow-[0_0_0_3px_var(--accent-soft)]'
-                    : 'border-transparent')
-                }
-                style={{ background: l.bg, color: l.fg }}
-              >
-                {l.label}
-              </button>
-            ))}
+            {Object.values(state.lines).map((l) => {
+              const latest = lineIdentityAt(l);
+              const initDisplay = l.title || l.label;
+              const tooltip =
+                latest.displayName !== initDisplay
+                  ? `${initDisplay} → ${latest.displayName}`
+                  : latest.displayName;
+              return (
+                <button
+                  key={l.id}
+                  onClick={() => props.setActiveLineId(activeLineId === l.id ? null : l.id)}
+                  title={tooltip}
+                  className={
+                    'flex h-9 w-9 items-center justify-center rounded-full border-2 text-[13px] font-bold transition-transform hover:scale-110 ' +
+                    (activeLineId === l.id
+                      ? 'scale-110 border-[var(--text)] shadow-[0_0_0_3px_var(--accent-soft)]'
+                      : 'border-transparent')
+                  }
+                  style={{ background: l.bg, color: l.fg }}
+                >
+                  {latest.label}
+                </button>
+              );
+            })}
             {!lineCount && (
               <span className="text-[11px] italic text-[var(--text-2)]">
                 No lines yet — add one or load the demo below.
@@ -299,7 +320,13 @@ export default function Panel(props: PanelProps) {
 
           <div className="flex gap-1.5">
             <button
-              onClick={() => setAddOpen((v) => !v)}
+              onClick={() => {
+                setAddOpen((v) => {
+                  const next = !v;
+                  if (next) setNfDateTouched(false);
+                  return next;
+                });
+              }}
               className={btnCls + ' flex-1 text-left'}
             >
               {addOpen ? '− Cancel' : '+ Add Line'}
@@ -351,12 +378,16 @@ export default function Panel(props: PanelProps) {
                 </label>
               </div>
               <label className="block text-[10px] text-[var(--text-2)]">
-                Line opening date (optional)
+                Line opening date
                 <input
                   type="date"
+                  aria-label="New line opening date"
                   className={inputCls + ' mt-0.5'}
-                  value={nf.openDate}
-                  onChange={(e) => setNf({ ...nf, openDate: e.target.value })}
+                  value={effectiveNewLineDate}
+                  onChange={(e) => {
+                    setNfDateTouched(true);
+                    setNf({ ...nf, openDate: e.target.value });
+                  }}
                 />
               </label>
               <button
@@ -377,7 +408,13 @@ export default function Panel(props: PanelProps) {
                   style={{ background: activeLine.bg }}
                 />
                 <span className="min-w-0 flex-1 truncate text-xs font-bold text-[var(--text)]">
-                  {activeLine.title || activeLine.label}
+                  {(() => {
+                    const latest = lineIdentityAt(activeLine);
+                    const init = activeLine.title || activeLine.label;
+                    return latest.displayName !== init
+                      ? `${init} → ${latest.displayName}`
+                      : latest.displayName;
+                  })()}
                 </span>
                 <button onClick={() => props.setActiveLineId(null)} className={btnCls}>
                   ✕
@@ -435,21 +472,130 @@ export default function Panel(props: PanelProps) {
                   ✎ Edit line settings
                 </summary>
                 <div className="mt-2 space-y-2">
-                  <input
-                    className={inputCls}
-                    placeholder="Label"
-                    maxLength={4}
-                    value={activeLine.label}
-                    onChange={(e) =>
-                      props.onUpdateLine(activeLine.id, { label: e.target.value.slice(0, 4) })
-                    }
-                  />
-                  <input
-                    className={inputCls}
-                    placeholder="Title"
-                    value={activeLine.title}
-                    onChange={(e) => props.onUpdateLine(activeLine.id, { title: e.target.value })}
-                  />
+                  <div className="flex gap-2">
+                    <label className="w-20 flex-shrink-0 text-[10px] text-[var(--text-2)]">
+                      {(activeLine.renames?.length ?? 0) > 0 ? 'Initial badge' : 'Badge'}
+                      <input
+                        className={inputCls + ' mt-0.5'}
+                        placeholder="Label"
+                        maxLength={4}
+                        value={activeLine.label}
+                        onChange={(e) =>
+                          props.onUpdateLine(activeLine.id, { label: e.target.value.slice(0, 4) })
+                        }
+                      />
+                    </label>
+                    <label className="min-w-0 flex-1 text-[10px] text-[var(--text-2)]">
+                      {(activeLine.renames?.length ?? 0) > 0
+                        ? 'Initial title (at opening)'
+                        : 'Title'}
+                      <input
+                        className={inputCls + ' mt-0.5'}
+                        placeholder="Title"
+                        value={activeLine.title}
+                        onChange={(e) =>
+                          props.onUpdateLine(activeLine.id, { title: e.target.value })
+                        }
+                      />
+                    </label>
+                  </div>
+
+                  {/* Line rename history */}
+                  <div className="border-t border-[var(--border)] pt-2">
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="text-[11px] font-semibold text-[var(--text)]">
+                        🏷️ Line name history (renames)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => props.onAddLineRename(activeLine.id)}
+                        className={btnCls + ' !px-2 !py-0.5 !text-[10px]'}
+                      >
+                        + Add rename
+                      </button>
+                    </div>
+                    {!(activeLine.renames && activeLine.renames.length > 0) ? (
+                      <p className="text-[10px] text-[var(--text-2)]">
+                        No line renamings recorded. Add one to change this line’s name/badge on a
+                        specific date in the animation.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {activeLine.renames.map((r, idx) => {
+                          const rTs = parseDate(r.date);
+                          const openTs = lineEffectiveDate(activeLine, state);
+                          const beforeOpen = rTs !== null && openTs !== null && rTs <= openTs;
+                          return (
+                            <div
+                              key={r.id}
+                              className="space-y-1 rounded border border-[var(--border)] bg-[var(--panel)] p-2"
+                            >
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[10px] font-semibold text-[var(--text-2)]">
+                                  Line rename #{idx + 1}
+                                </span>
+                                <input
+                                  type="date"
+                                  aria-label={`Line rename ${idx + 1} date`}
+                                  className="ml-auto rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
+                                  value={r.date}
+                                  onChange={(e) =>
+                                    props.onUpdateLineRename(activeLine.id, r.id, {
+                                      date: e.target.value,
+                                    })
+                                  }
+                                />
+                                <button
+                                  type="button"
+                                  aria-label={`Remove line rename ${idx + 1}`}
+                                  onClick={() => props.onDeleteLineRename(activeLine.id, r.id)}
+                                  className="px-1 text-xs font-bold text-[var(--danger)]"
+                                  title="Remove line rename"
+                                >
+                                  ×
+                                </button>
+                              </div>
+                              <div className="flex gap-1.5">
+                                <input
+                                  type="text"
+                                  aria-label={`Line rename ${idx + 1} badge`}
+                                  placeholder={activeLine.label}
+                                  maxLength={4}
+                                  className={inputCls + ' !w-16 flex-shrink-0 text-center'}
+                                  value={r.label ?? ''}
+                                  onChange={(e) =>
+                                    props.onUpdateLineRename(activeLine.id, r.id, {
+                                      label: e.target.value.slice(0, 4),
+                                    })
+                                  }
+                                  title="Optional new short badge (leave blank to keep previous)"
+                                />
+                                <input
+                                  type="text"
+                                  aria-label={`Line rename ${idx + 1} new title`}
+                                  placeholder="New line title"
+                                  className={inputCls + ' min-w-0 flex-1'}
+                                  value={r.title}
+                                  onChange={(e) =>
+                                    props.onUpdateLineRename(activeLine.id, r.id, {
+                                      title: e.target.value,
+                                    })
+                                  }
+                                />
+                              </div>
+                              {beforeOpen && (
+                                <p className="text-[10px] text-[var(--warning)]">
+                                  Date is on/before line opening — set a later date to animate the
+                                  rename.
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
                   <div className="flex gap-2">
                     <input
                       type="color"

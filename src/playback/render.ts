@@ -6,14 +6,17 @@ import {
   interchangeStartedAt,
   lineClosureState,
   lineEffectiveDate,
+  lineIdentityAt,
   linesOfStation,
   parseDate,
   projectLL,
   slicePolyline,
   stationClosedAt,
+  stationClosureOpacity,
   stationEffectiveDate,
   stationNameAt,
   stationRenamedAt,
+  stationVanishedAt,
   stationVisibleAt,
   stopStartedAt,
   transferStartedAt,
@@ -251,8 +254,13 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     ctx.globalAlpha = 1;
   };
 
-  // ---- 2. Lines (segment-based: open colored / closed grey / growing / morphing) ----
-  const midBadges: { line: Line; pt: { x: number; y: number }; closed: boolean }[] = [];
+  // ---- 2. Lines (segment-based: open colored / closed grey / vanished / growing / morphing) ----
+  const midBadges: {
+    line: Line;
+    pt: { x: number; y: number };
+    closed: boolean;
+    traceOpacity: number;
+  }[] = [];
   const legendRows: LegendRow[] = [];
   let activeLineCount = 0;
 
@@ -273,13 +281,16 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     if (visStIdx.length < 2) return;
 
     const closures = lineClosureState(line, state, simT);
+    if (closures.wholeLineVanished) return;
     const previousClosures = inAction ? lineClosureState(line, state, actionTs - 1) : null;
     const lineClosed = closures.wholeLine;
     const sidAt = (idx: number) => (validNodes[idx] as { id: string }).id;
     let openCount = 0;
     let closedCount = 0;
     visStIdx.forEach((idx) => {
-      if (lineClosed || stationClosedAt(sidAt(idx), state, simT)) closedCount++;
+      const sid = sidAt(idx);
+      if (stationVanishedAt(sid, state, simT)) return;
+      if (lineClosed || stationClosedAt(sid, state, simT)) closedCount++;
       else openCount++;
     });
     const startIdx = visStIdx[0];
@@ -376,46 +387,74 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       });
     }
 
-    const tracks = segs.map((seg) => ({ ...seg, closed: closures.trackClosed(seg.a, seg.b) }));
-    const closedTracks = tracks.filter((seg) => seg.closed).length;
-    const hasOpenTrack = closedTracks < tracks.length;
-    legendRows.push({ line, openCount, closedCount, lineClosed, closedTracks });
+    const tracks = segs.map((seg) => {
+      const closed = closures.trackClosed(seg.a, seg.b);
+      const traceOpacity = closed ? closures.trackClosureOpacity(seg.a, seg.b) : 1;
+      return { ...seg, closed, traceOpacity };
+    });
+    const closedTracks = tracks.filter((seg) => seg.closed && seg.traceOpacity > 0).length;
+    const visibleTracks = tracks.filter((seg) => !seg.closed || seg.traceOpacity > 0).length;
+    if (visibleTracks === 0 && openCount === 0 && closedCount === 0) return;
+
+    const hasOpenTrack = tracks.some((seg) => !seg.closed);
+    legendRows.push({
+      line,
+      openCount,
+      closedCount,
+      lineClosed: !hasOpenTrack,
+      closedTracks,
+    });
     if (hasOpenTrack && openCount >= 2) activeLineCount++;
     if (!fullPx.some((p) => onScreen(p))) return;
 
     const openPaths: { x: number; y: number }[][] = [];
     const closedPaths: { x: number; y: number }[][] = [];
-    const transitions: { px: { x: number; y: number }[]; closeMix: number }[] = [];
+    const transitions: {
+      px: { x: number; y: number }[];
+      closeMix: number;
+      traceOpacity: number;
+    }[] = [];
 
     tracks.forEach((seg) => {
+      if (seg.closed && seg.traceOpacity <= 0) return;
       const sliced = slicePolyline(fullPath, Math.max(seg.v0, drawFrom), Math.min(seg.v1, drawTo));
       if (sliced.length < 2) return;
       const px = sliced.map((p) => sx(projectLL(p, view.zoom)));
 
       const wasClosed = previousClosures?.trackClosed(seg.a, seg.b) ?? seg.closed;
-      const closeMix = wasClosed === seg.closed ? Number(seg.closed) : (seg.closed ? easedAction : 1 - easedAction);
+      const closeMix =
+        wasClosed === seg.closed ? Number(seg.closed) : seg.closed ? easedAction : 1 - easedAction;
       if (closeMix <= 0) openPaths.push(px);
-      else if (closeMix >= 1) closedPaths.push(px);
-      else transitions.push({ px, closeMix });
+      else if (closeMix >= 1 && seg.traceOpacity >= 0.999) closedPaths.push(px);
+      else transitions.push({ px, closeMix, traceOpacity: seg.traceOpacity });
     });
 
     const mainW = 5.5 * vs;
     strokePath(closedPaths, CLOSED_GREY, 0.42, mainW, false);
-    transitions.forEach(({ px, closeMix }) => {
-      strokePath([px], line.bg, 1 - closeMix, mainW, true);
-      strokePath([px], CLOSED_GREY, 0.42 * closeMix, mainW, false);
+    transitions.forEach(({ px, closeMix, traceOpacity }) => {
+      if (closeMix < 1) strokePath([px], line.bg, 1 - closeMix, mainW, true);
+      strokePath([px], CLOSED_GREY, 0.42 * closeMix * traceOpacity, mainW, false);
     });
     strokePath(openPaths, line.bg, 1, mainW, true);
 
     if (drawTo - drawFrom >= maxVert * 0.45) {
-      const paths = openPaths.length ? openPaths : closedPaths.length ? closedPaths : transitions.map(({ px }) => px);
+      const paths = openPaths.length
+        ? openPaths
+        : closedPaths.length
+          ? closedPaths
+          : transitions.map(({ px }) => px);
       const path = paths[Math.floor(paths.length / 2)];
       if (path) {
         const mid = (path.length - 1) / 2;
         const a = path[Math.floor(mid)];
         const b = path[Math.ceil(mid)];
         const pt = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-        if (onScreen(pt, 60)) midBadges.push({ line, pt, closed: !hasOpenTrack });
+        const badgeTrace = hasOpenTrack
+          ? 1
+          : Math.max(0, ...tracks.filter((t) => t.closed).map((t) => t.traceOpacity));
+        if (badgeTrace > 0.01 && onScreen(pt, 60)) {
+          midBadges.push({ line, pt, closed: !hasOpenTrack, traceOpacity: badgeTrace });
+        }
       }
     }
   });
@@ -425,6 +464,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   if (state.transfers) {
     Object.values(state.transfers).forEach((tr) => {
       if (!transferStartedAt(tr, state, simT)) return;
+      if (stationVanishedAt(tr.a, state, simT) || stationVanishedAt(tr.b, state, simT)) return;
       const s1 = state.stations[tr.a];
       const s2 = state.stations[tr.b];
       if (!s1 || !s2) return;
@@ -449,9 +489,10 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   }
 
   // ---- 4. Line badges ----
-  midBadges.forEach(({ line, pt, closed }) => {
+  midBadges.forEach(({ line, pt, closed, traceOpacity }) => {
+    const idAtT = lineIdentityAt(line, simT);
     const r = 13.5 * vs;
-    ctx.globalAlpha = closed ? 0.55 : 1;
+    ctx.globalAlpha = closed ? 0.55 * traceOpacity : 1;
     ctx.beginPath();
     ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
     ctx.fillStyle = closed ? CLOSED_GREY : line.bg;
@@ -463,7 +504,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = closed ? '#fff' : line.fg;
-    ctx.fillText(line.label, pt.x, pt.y + 0.5);
+    ctx.fillText(idAtT.label, pt.x, pt.y + 0.5);
     ctx.globalAlpha = 1;
   });
 
@@ -475,12 +516,15 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     isNew: boolean;
     isRenamed: boolean;
     closed: boolean;
+    traceOpacity: number;
   }[] = [];
   let openStationCount = 0;
 
   Object.values(state.stations).forEach((st) => {
     if (!stationVisibleAt(st.id, state, simT)) return;
     const closed = stationClosedAt(st.id, state, simT);
+    const traceOpacity = closed ? stationClosureOpacity(st.id, state, simT) : 1;
+    if (closed && traceOpacity <= 0) return;
     if (!closed) openStationCount++;
     const pt = sx(projectLL(st.latlng, view.zoom));
     if (!onScreen(pt)) return;
@@ -488,10 +532,10 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const isNew = actionTs !== null && (eff === actionTs || (!closed && stationClosedAt(st.id, state, actionTs - 1)));
     const isRenamed = stationRenamedAt(st, state, actionTs);
     const scale = isNew && actionProgress < 1 ? Math.max(0.05, easeOutBack(actionProgress)) : 1;
-    drawnStations.push({ st, pt, scale, isNew, isRenamed, closed });
+    drawnStations.push({ st, pt, scale, isNew, isRenamed, closed, traceOpacity });
   });
 
-  drawnStations.forEach(({ st, pt, scale, isNew, isRenamed, closed }) => {
+  drawnStations.forEach(({ st, pt, scale, isNew, isRenamed, closed, traceOpacity }) => {
     const lids = linesOfStation(state, st.id, simT).filter((id) => !closureActiveAt(state.lines[id], simT));
     const hasTransfer = (lids.length > 1 && interchangeStartedAt(st.id, state, simT)) || linkedStations.has(st.id);
     const r = 7.8 * vs * scale;
@@ -507,7 +551,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     }
 
     if (closed) {
-      ctx.globalAlpha = 0.55;
+      ctx.globalAlpha = 0.55 * traceOpacity;
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
       ctx.fillStyle = dark ? '#2a2e34' : '#e6e7ea';
@@ -563,7 +607,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     );
     const placedBoxes: { x0: number; y0: number; x1: number; y1: number }[] = [];
 
-    sortedForLabels.forEach(({ st, pt, scale, closed }) => {
+    sortedForLabels.forEach(({ st, pt, scale, closed, traceOpacity }) => {
       if (scale < 0.55) return;
       const labelText = stationNameAt(st, simT);
       const labelW = ctx.measureText(labelText).width + 10;
@@ -573,7 +617,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       const box = { x0: lx - labelW / 2, y0: ly - labelH / 2, x1: lx + labelW / 2, y1: ly + labelH / 2 };
       if (placedBoxes.some((b) => box.x0 < b.x1 && box.x1 > b.x0 && box.y0 < b.y1 && box.y1 > b.y0)) return;
       placedBoxes.push(box);
-      ctx.globalAlpha = closed ? 0.6 : 1;
+      ctx.globalAlpha = closed ? 0.6 * traceOpacity : 1;
       ctx.strokeStyle = dark ? 'rgba(20,22,25,0.9)' : 'rgba(255,255,255,0.92)';
       ctx.lineWidth = 4;
       ctx.strokeText(labelText, lx, ly);
@@ -688,6 +732,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     ctx.fillText('LINES IN THE NETWORK', x + pad, y + pad + 8);
 
     rows.forEach((row, i) => {
+      const idAtT = lineIdentityAt(row.line, simT);
       const ry = y + pad + 20 + i * rowH;
       const cxB = x + pad + 12;
       const cyB = ry + 16;
@@ -700,7 +745,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = row.lineClosed ? '#fff' : row.line.fg;
-      ctx.fillText(row.line.label, cxB, cyB + 0.5);
+      ctx.fillText(idAtT.label, cxB, cyB + 0.5);
 
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
@@ -708,7 +753,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       const maxW = width - pad * 2 - 34;
       ctx.font = '700 12.5px system-ui, sans-serif';
       ctx.fillStyle = row.lineClosed ? CLOSED_GREY : text;
-      const name = truncate(ctx, row.line.title || `Line ${row.line.label}`, maxW);
+      const name = truncate(ctx, idAtT.displayName, maxW);
       ctx.fillText(name, tx, ry + 12);
 
       ctx.font = '500 10.5px system-ui, sans-serif';

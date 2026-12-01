@@ -1,7 +1,7 @@
 import type {
-  AppState, ClosureDates, ClosureSegment, LatLng, Line, LineNode, MapEvent,
-  NetworkClosure, SectionClosure, Station, StationClosureScope, StationRename,
-  StationStop, Transfer, WaypointNode, WPEvent,
+  AppState, ClosureDates, ClosureSegment, DisappearDelayMonths, LatLng, Line,
+  LineNode, LineRename, MapEvent, NetworkClosure, SectionClosure, Station,
+  StationClosureScope, StationRename, StationStop, Transfer, WaypointNode, WPEvent,
 } from './types';
 
 export const DAY = 86_400_000;
@@ -36,6 +36,18 @@ export function fmtDateShort(ts: number): string {
 }
 
 export function stepIsoDate(iso: string, months: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (m) {
+    const y0 = Number(m[1]);
+    const mo0 = Number(m[2]) - 1;
+    const day0 = Number(m[3]);
+    const totalMonths = y0 * 12 + mo0 + months;
+    const y1 = Math.floor(totalMonths / 12);
+    const mo1 = ((totalMonths % 12) + 12) % 12;
+    const maxDay = new Date(y1, mo1 + 1, 0).getDate();
+    const d1 = Math.min(day0, maxDay);
+    return `${String(y1).padStart(4, '0')}-${String(mo1 + 1).padStart(2, '0')}-${String(d1).padStart(2, '0')}`;
+  }
   const base = parseDate(iso) ?? Date.now();
   const d = new Date(base);
   d.setMonth(d.getMonth() + months);
@@ -48,6 +60,72 @@ function isoDate(time: number): string {
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
+}
+
+export const DISAPPEAR_DELAY_OPTIONS: readonly DisappearDelayMonths[] = [6, 12, 60, 120];
+
+export function normalizeDisappearDelay(val: unknown): DisappearDelayMonths | null {
+  const n = typeof val === 'string' && val.trim() ? Number(val) : val;
+  return n === 6 || n === 12 || n === 60 || n === 120 ? n : null;
+}
+
+export function formatDisappearDelay(months?: DisappearDelayMonths | null): string {
+  if (months === 6) return '6 months';
+  if (months === 12) return '1 year';
+  if (months === 60) return '5 years';
+  if (months === 120) return '10 years';
+  return '';
+}
+
+/** Sort line renames chronologically (invalid/incomplete dates last). */
+export function sortLineRenames(renames: LineRename[]): LineRename[] {
+  return [...renames].sort((a, b) => {
+    const ta = parseDate(a.date);
+    const tb = parseDate(b.date);
+    if (ta === null && tb === null) return 0;
+    if (ta === null) return 1;
+    if (tb === null) return -1;
+    return ta - tb;
+  });
+}
+
+export function validLineRenames(
+  line: Line,
+): { id: string; date: string; ts: number; title: string; label?: string }[] {
+  if (!Array.isArray(line.renames) || !line.renames.length) return [];
+  const out: { id: string; date: string; ts: number; title: string; label?: string }[] = [];
+  for (const r of line.renames) {
+    if (!r) continue;
+    const title = typeof r.title === 'string' ? r.title.trim() : '';
+    const label = typeof r.label === 'string' && r.label.trim() ? r.label.trim().slice(0, 4) : undefined;
+    const ts = parseDate(r.date);
+    if (ts === null || (!title && !label)) continue;
+    out.push({ id: r.id, date: isoDate(ts), ts, title, label });
+  }
+  out.sort((a, b) => a.ts - b.ts);
+  return out;
+}
+
+/**
+ * Line badge & title at simulated timestamp `time`.
+ * When `time` is omitted, returns the latest chronological identity (for editor UI).
+ */
+export function lineIdentityAt(
+  line: Line,
+  time?: number,
+): { label: string; title: string; displayName: string } {
+  let label = line.label;
+  let title = line.title;
+  const renames = validLineRenames(line);
+  for (const r of renames) {
+    if (time === undefined || r.ts <= time) {
+      if (r.label) label = r.label;
+      if (r.title) title = r.title;
+    } else {
+      break;
+    }
+  }
+  return { label, title, displayName: title || `Line ${label}` };
 }
 
 /** Sort station renames chronologically (invalid/incomplete dates last). */
@@ -345,16 +423,58 @@ export function transferStartedAt(transfer: Transfer, state: AppState, time: num
     stationVisibleAt(transfer.b, state, time);
 }
 
-export function readClosurePeriod(dates: ClosureDates): { start: number; end: number | null } | null {
+export function readClosurePeriod(
+  dates: ClosureDates,
+): { start: number; end: number | null; vanish: number | null } | null {
   const start = parseDate(dates.closeDate);
   const end = parseDate(dates.reopenDate);
   if (start === null || (dates.reopenDate && (end === null || end <= start))) return null;
-  return { start, end };
+  const delay = normalizeDisappearDelay(dates.disappearAfterMonths);
+  const vanish =
+    end === null && dates.closeDate && delay !== null
+      ? parseDate(stepIsoDate(dates.closeDate, delay))
+      : null;
+  return { start, end, vanish };
 }
 
 export function closureActiveAt(dates: ClosureDates, time: number): boolean {
   const period = readClosurePeriod(dates);
   return period !== null && time >= period.start && (period.end === null || time < period.end);
+}
+
+/**
+ * Remaining opacity (0..1) of the grey closed trace for an active closure at `time`.
+ * Returns 1 when permanent trace is kept forever or before the fade window,
+ * smoothly fades 1 -> 0 right before `vanish`, and returns 0 at `time >= vanish`.
+ */
+export function closureTraceOpacity(dates: ClosureDates, time: number): number {
+  const period = readClosurePeriod(dates);
+  if (!period || time < period.start) return 1;
+  if (period.end !== null || period.vanish === null) return 1;
+  if (time >= period.vanish) return 0;
+  const fadeSpan = Math.max(DAY, Math.min(20 * DAY, (period.vanish - period.start) * 0.16));
+  if (time <= period.vanish - fadeSpan) return 1;
+  return Math.max(0, Math.min(1, (period.vanish - time) / fadeSpan));
+}
+
+export function closureVanishedAt(dates: ClosureDates, time: number): boolean {
+  const period = readClosurePeriod(dates);
+  return period !== null && period.end === null && period.vanish !== null && time >= period.vanish;
+}
+
+export function maxClosureVanishDate(state: AppState): number | null {
+  let max: number | null = null;
+  const check = (dates: ClosureDates) => {
+    const p = readClosurePeriod(dates);
+    if (p?.vanish != null && (max === null || p.vanish > max)) max = p.vanish;
+  };
+  Object.values(state.lines).forEach((l) => {
+    check(l);
+    (l.sectionClosures ?? []).forEach(check);
+  });
+  Object.values(state.stations).forEach(check);
+  Object.values(state.closures ?? {}).forEach(check);
+  return max;
 }
 
 export function stationClosureScope(station: Station): StationClosureScope {
@@ -488,6 +608,33 @@ export function stationClosedAt(sid: string, state: AppState, simT: number): boo
   return lineIds.length > 0 && lineIds.every((id) => closureActiveAt(state.lines[id], simT));
 }
 
+/**
+ * For a closed station at `simT`, returns its grey trace opacity (0..1).
+ * 0 means the permanently closed station has completely vanished from the map.
+ */
+export function stationClosureOpacity(sid: string, state: AppState, simT: number): number {
+  const st = state.stations[sid];
+  if (!st) return 0;
+  const opacities: number[] = [];
+  if (closureActiveAt(st, simT)) {
+    opacities.push(closureTraceOpacity(st, simT));
+  }
+  for (const cl of Object.values(state.closures ?? {})) {
+    if (closureActiveAt(cl, simT) && cl.stationIds.includes(sid)) {
+      opacities.push(closureTraceOpacity(cl, simT));
+    }
+  }
+  const lineIds = linesOfStation(state, sid, simT);
+  if (lineIds.length > 0 && lineIds.every((id) => closureActiveAt(state.lines[id], simT))) {
+    opacities.push(Math.max(...lineIds.map((id) => closureTraceOpacity(state.lines[id], simT))));
+  }
+  return opacities.length ? Math.max(...opacities) : 1;
+}
+
+export function stationVanishedAt(sid: string, state: AppState, simT: number): boolean {
+  return stationClosedAt(sid, state, simT) && stationClosureOpacity(sid, state, simT) <= 0;
+}
+
 export function nodesInSection(
   line: Line,
   section: Pick<SectionClosure, 'fromStationId' | 'toStationId'>,
@@ -524,50 +671,79 @@ function linkIndicesBetween(
 
 export function lineClosureState(line: Line, state: AppState, time: number) {
   const wholeLine = closureActiveAt(line, time);
+  const wholeLineOpacity = wholeLine ? closureTraceOpacity(line, time) : 1;
   const stIds = line.nodes
     .filter((n): n is StationStop => n.type === 'station' && Boolean(state.stations[n.id]))
     .map((n) => n.id);
   const closedLoop = Boolean(line.circular && stIds.length >= 3);
-  const closedLinks = new Set<number>();
+  const linkOpacity = new Map<number, number>();
+
+  const markLink = (idx: number, opacity: number) => {
+    const prev = linkOpacity.get(idx);
+    if (prev === undefined || opacity > prev) linkOpacity.set(idx, opacity);
+  };
 
   // Legacy adjacent-scope station closures
   for (let i = 0; i < stIds.length; i++) {
     const st = state.stations[stIds[i]];
     if (st && stationClosureScope(st) === 'adjacent' && closureActiveAt(st, time)) {
-      if (i > 0) closedLinks.add(i - 1);
-      else if (closedLoop) closedLinks.add(stIds.length - 1);
-      if (i < stIds.length - 1) closedLinks.add(i);
-      else if (closedLoop) closedLinks.add(stIds.length - 1);
+      const op = closureTraceOpacity(st, time);
+      if (i > 0) markLink(i - 1, op);
+      else if (closedLoop) markLink(stIds.length - 1, op);
+      if (i < stIds.length - 1) markLink(i, op);
+      else if (closedLoop) markLink(stIds.length - 1, op);
     }
   }
 
   // Legacy per-line sectionClosures
   for (const section of line.sectionClosures ?? []) {
     if (!closureActiveAt(section, time)) continue;
+    const op = closureTraceOpacity(section, time);
     for (const idx of linkIndicesBetween(stIds, closedLoop, section.fromStationId, section.toStationId)) {
-      closedLinks.add(idx);
+      markLink(idx, op);
     }
   }
 
   // Interactive network closures
   for (const cl of Object.values(state.closures ?? {})) {
     if (!closureActiveAt(cl, time)) continue;
+    const op = closureTraceOpacity(cl, time);
     for (const seg of cl.segments) {
       if (seg.lineId !== line.id) continue;
       for (const idx of linkIndicesBetween(stIds, closedLoop, seg.fromStationId, seg.toStationId)) {
-        closedLinks.add(idx);
+        markLink(idx, op);
       }
     }
   }
 
+  const trackClosed = (from: string, to: string): boolean => {
+    if (wholeLine) return true;
+    if (!linkOpacity.size) return false;
+    const links = linkIndicesBetween(stIds, closedLoop, from, to);
+    return links.some((idx) => linkOpacity.has(idx));
+  };
+
+  /** Grey trace opacity (0..1) for a closed track; 0 means vanished completely. */
+  const trackClosureOpacity = (from: string, to: string): number => {
+    const ops: number[] = [];
+    if (wholeLine) ops.push(wholeLineOpacity);
+    if (linkOpacity.size) {
+      const links = linkIndicesBetween(stIds, closedLoop, from, to);
+      for (const idx of links) {
+        const op = linkOpacity.get(idx);
+        if (op !== undefined) ops.push(op);
+      }
+    }
+    return ops.length ? Math.max(...ops) : 1;
+  };
+
   return {
     wholeLine,
-    trackClosed: (from: string, to: string) => {
-      if (wholeLine) return true;
-      if (!closedLinks.size) return false;
-      const links = linkIndicesBetween(stIds, closedLoop, from, to);
-      return links.some((idx) => closedLinks.has(idx));
-    },
+    wholeLineVanished: wholeLine && wholeLineOpacity <= 0,
+    trackClosed,
+    trackClosureOpacity,
+    trackVanished: (from: string, to: string) =>
+      trackClosed(from, to) && trackClosureOpacity(from, to) <= 0,
   };
 }
 
@@ -609,7 +785,7 @@ export function summarizeNetworkClosure(
   const color = involvedLines[0]?.bg ?? '#8a8f98';
   const lineNames = involvedLines
     .slice(0, 2)
-    .map((l) => l.title || `Line ${l.label}`)
+    .map((l) => lineIdentityAt(l, time).displayName)
     .join(' / ');
 
   let title = cl.title?.trim() || '';
@@ -723,16 +899,25 @@ function appendClosureEvents(
 ) {
   const period = readClosurePeriod(dates);
   if (!period || !dates.closeDate) return;
+  const vanishSuffix =
+    period.end === null && dates.disappearAfterMonths
+      ? ` · vanishes after ${formatDisappearDelay(dates.disappearAfterMonths)}`
+      : '';
   const append = (kind: 'close' | 'reopen', date: string, ts: number) => {
     const target = targetAt(ts);
     if (!target.points.length) return;
     const stillClosed = kind === 'reopen' && stillClosedAt?.(ts);
+    const detail = stillClosed
+      ? `${target.detail} | Another closure remains`
+      : kind === 'close'
+        ? `${target.detail}${vanishSuffix}`
+        : target.detail;
     events.push({
       id: `ev_${kind}_${target.id}`,
       title: stillClosed
         ? `${target.title}: closure ended`
         : `${target.title} ${kind === 'close' ? 'closed' : 'reopened'}`,
-      detail: stillClosed ? `${target.detail} | Another closure remains` : target.detail,
+      detail,
       kind,
       date,
       ts,
@@ -764,13 +949,14 @@ export function deriveEvents(state: AppState): MapEvent[] {
           .filter((n): n is StationStop => n.type === 'station')
           .map((n) => state.stations[n.id]?.latlng)
           .filter((p): p is LatLng => Boolean(p));
+        const openId = lineIdentityAt(l, d);
         evs.push({
           id: 'ev_line_' + l.id,
           date: isoDate(d),
           ts: d,
           kind: 'line',
-          title: `Line ${l.label} opens`,
-          detail: l.title || `Line ${l.label}`,
+          title: `Line ${openId.label} opens`,
+          detail: openId.displayName,
           latlng: centroid(pts),
           focusPoints: pts,
           highlightPts: stPts,
@@ -779,7 +965,6 @@ export function deriveEvents(state: AppState): MapEvent[] {
         });
       }
     }
-    const lineName = l.title || `Line ${l.label}`;
     const pointsAt = (nodes: LineNode[], time: number) =>
       nodes.map((n) => nodePos(n, state, time)).filter((p): p is LatLng => p !== null);
     const stationPtsOf = (nodes: LineNode[]) =>
@@ -788,9 +973,58 @@ export function deriveEvents(state: AppState): MapEvent[] {
         .map((n) => state.stations[n.id]?.latlng)
         .filter((p): p is LatLng => Boolean(p));
 
+    // Line renamings
+    const lineRenames = validLineRenames(l);
+    let prevLabel = l.label;
+    let prevTitle = l.title;
+    for (const r of lineRenames) {
+      const nextLabel = r.label ?? prevLabel;
+      const nextTitle = r.title || prevTitle;
+      const prevDisplay = prevTitle || `Line ${prevLabel}`;
+      const nextDisplay = nextTitle || `Line ${nextLabel}`;
+      if (nextTitle !== prevTitle || nextLabel !== prevLabel) {
+        if (d === null || r.ts > d) {
+          const startedIdx = l.nodes.flatMap((n, i) =>
+            n.type === 'station' && stopStartedAt(l.id, n.id, state, r.ts) ? [i] : [],
+          );
+          const activeNodes =
+            startedIdx.length >= 2
+              ? l.nodes.slice(startedIdx[0], startedIdx[startedIdx.length - 1] + 1)
+              : l.nodes;
+          const pts = pointsAt(activeNodes, r.ts);
+          const stPts = stationPtsOf(activeNodes);
+          if (pts.length) {
+            const eventTitle =
+              nextDisplay !== prevDisplay
+                ? `${prevDisplay} → ${nextDisplay}`
+                : `${nextDisplay} (${prevLabel} → ${nextLabel})`;
+            const badgeNote =
+              nextLabel !== prevLabel && nextDisplay !== prevDisplay
+                ? `Badge ${prevLabel} → ${nextLabel} | Line renamed`
+                : 'Line renamed';
+            evs.push({
+              id: `ev_linerename_${l.id}_${r.id}`,
+              date: r.date,
+              ts: r.ts,
+              kind: 'rename',
+              title: eventTitle,
+              detail: badgeNote,
+              latlng: centroid(pts),
+              focusPoints: pts.length > 1 ? pts : undefined,
+              highlightPts: stPts,
+              lineId: l.id,
+              color: l.bg,
+            });
+          }
+        }
+        prevLabel = nextLabel;
+        prevTitle = nextTitle;
+      }
+    }
+
     appendClosureEvents(evs, l, (time) => ({
       id: `line_${l.id}`,
-      title: lineName,
+      title: lineIdentityAt(l, time).displayName,
       detail: 'Entire line',
       lineId: l.id,
       color: l.bg,
@@ -810,7 +1044,7 @@ export function deriveEvents(state: AppState): MapEvent[] {
         (time) => ({
           id: `section_${l.id}_${section.id}`,
           title: `${stationNameAt(from, time)} to ${stationNameAt(to, time)}`,
-          detail: `${lineName} | Track section`,
+          detail: `${lineIdentityAt(l, time).displayName} | Track section`,
           lineId: l.id,
           color: l.bg,
           points: pointsAt(nodes, time),
@@ -826,15 +1060,15 @@ export function deriveEvents(state: AppState): MapEvent[] {
     l.nodes.forEach((n) => {
       if (n.type !== 'waypoint' || !Array.isArray(n.events)) return;
       n.events.forEach((e, i) => {
-        const d = parseDate(e.date);
-        if (d !== null && i > 0) {
+        const dWp = parseDate(e.date);
+        if (dWp !== null && i > 0) {
           evs.push({
             id: `ev_${n.id}_${i}`,
             date: e.date as string,
-            ts: d,
+            ts: dWp,
             kind: 'wpmove',
             title: 'Alignment update',
-            detail: `${l.title || 'Line ' + l.label} route adjusted`,
+            detail: `${lineIdentityAt(l, dWp).displayName} route adjusted`,
             latlng: e.latlng,
             highlightPts: [],
             lineId: l.id,
@@ -898,7 +1132,7 @@ export function deriveEvents(state: AppState): MapEvent[] {
     const d = parseDate(st.openDate);
     if (d !== null) {
       const ready = linesOfStation(state, st.id, d).map((id) => state.lines[id]);
-      const lineDetail = ready.map((l) => l.title || `Line ${l.label}`).join(' / ');
+      const lineDetail = ready.map((l) => lineIdentityAt(l, d).displayName).join(' / ');
       evs.push({
         id: 'ev_st_' + st.id,
         date: isoDate(d),
@@ -924,7 +1158,7 @@ export function deriveEvents(state: AppState): MapEvent[] {
           const ready = linesOfStation(state, st.id, r.ts)
             .map((id) => state.lines[id])
             .filter(Boolean);
-          const lineDetail = ready.map((l) => l.title || `Line ${l.label}`).join(' / ');
+          const lineDetail = ready.map((l) => lineIdentityAt(l, r.ts).displayName).join(' / ');
           evs.push({
             id: `ev_rename_${st.id}_${r.id}`,
             date: r.date,
@@ -954,7 +1188,7 @@ export function deriveEvents(state: AppState): MapEvent[] {
         ts: interchange,
         kind: 'transfer',
         title: `${stationNameAt(st, interchange)}: transfer opens`,
-        detail: ready.map((line) => line.title || `Line ${line.label}`).join(' / '),
+        detail: ready.map((line) => lineIdentityAt(line, interchange).displayName).join(' / '),
         latlng: st.latlng,
         highlightPts: [st.latlng],
         stationId: st.id,
@@ -975,7 +1209,7 @@ export function deriveEvents(state: AppState): MapEvent[] {
         ts: time,
         kind: 'station',
         title: `${stationNameAt(st, time)}: service begins`,
-        detail: newLines.map((line) => line.title || `Line ${line.label}`).join(' / '),
+        detail: newLines.map((line) => lineIdentityAt(line, time).displayName).join(' / '),
         latlng: st.latlng,
         highlightPts: [st.latlng],
         stationId: st.id,

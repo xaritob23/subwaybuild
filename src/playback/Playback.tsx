@@ -641,7 +641,7 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
         <div className="mt-1 flex justify-between text-[10px] text-[var(--text-2)]">
           <span>{fmtDate(timeline.beats[0].ts)}</span>
           <span>Space = play/pause · ←/→ = prev/next stage · drag/wheel = inspect</span>
-          <span>{fmtDate(timeline.beats[timeline.beats.length - 1].ts)}</span>
+          <span>{fmtDate(timeline.endSimT)}</span>
         </div>
       </div>
     </div>

@@ -3,8 +3,11 @@ import {
   allPoints,
   boundsCenter,
   boundsOfPoints,
+  DAY,
   deriveEvents,
   fitZoom,
+  lineIdentityAt,
+  maxClosureVanishDate,
   parseDate,
   projectLL,
   stopStartedAt,
@@ -40,6 +43,7 @@ export interface TimelineBeat {
 export interface BuiltTimeline {
   beats: TimelineBeat[];
   overview: View;
+  endSimT: number;
   totalDurationMs: number;
   introHoldMs: number;
   introFlyMs: number;
@@ -214,9 +218,12 @@ function summarizeBeat(
     return { kind: 'transfer', title: `${evs.length} transfers open`, detail: transfers.map((ev) => ev.title).join(' / '), color: evs[0].color };
   }
   if (kind === 'rename' && evs.every((ev) => ev.kind === 'rename')) {
+    const allStations = evs.every((ev) => Boolean(ev.stationId));
+    const allLines = evs.every((ev) => !ev.stationId && Boolean(ev.lineId));
+    const noun = allStations ? 'stations renamed' : allLines ? 'lines renamed' : 'renames';
     return {
       kind: 'rename',
-      title: `${evs.length} stations renamed`,
+      title: `${evs.length} ${noun}`,
       detail: evs.slice(0, 3).map((e) => e.title).join(', ') + (evs.length > 3 ? '…' : ''),
       color: evs[0].color,
     };
@@ -237,7 +244,7 @@ function summarizeBeat(
       const last = stEvs[stEvs.length - 1].title;
       return {
         kind: 'line',
-        title: `${l.title || 'Line ' + l.label}: ${stEvs.length} stations opened`,
+        title: `${lineIdentityAt(l, evs[0].ts).displayName}: ${stEvs.length} stations opened`,
         detail: `${first} — ${last}`,
         color: l.bg,
       };
@@ -275,6 +282,7 @@ export function buildTimeline(state: AppState, w: number, h: number): BuiltTimel
     return {
       beats: [],
       overview,
+      endSimT: Date.now(),
       totalDurationMs: 0,
       introHoldMs: INTRO_HOLD_MS,
       introFlyMs: INTRO_FLY_MS,
@@ -359,15 +367,21 @@ export function buildTimeline(state: AppState, w: number, h: number): BuiltTimel
     });
   });
 
-  const totalDurationMs = cursorMs + OUTRO_FLY_MS + OUTRO_HOLD_MS;
+  const lastTs = beats[beats.length - 1].ts;
+  const maxVanish = maxClosureVanishDate(state);
+  const endSimT =
+    maxVanish !== null && maxVanish > lastTs ? maxVanish + DAY : lastTs;
+  const outroFlyMs = endSimT > lastTs ? Math.max(OUTRO_FLY_MS, 1800) : OUTRO_FLY_MS;
+  const totalDurationMs = cursorMs + outroFlyMs + OUTRO_HOLD_MS;
 
   return {
     beats,
     overview,
+    endSimT,
     totalDurationMs,
     introHoldMs: INTRO_HOLD_MS,
     introFlyMs: INTRO_FLY_MS,
-    outroFlyMs: OUTRO_FLY_MS,
+    outroFlyMs,
     outroHoldMs: OUTRO_HOLD_MS,
   };
 }
@@ -479,7 +493,7 @@ export function evaluateTimeline(
     }
   }
 
-  // 4) Outro: fly back from last beat -> overview, then hold on completed map
+  // 4) Outro: fly back from last beat -> overview, rolling past any pending vanish dates
   const outroElapsed = u - last.holdEndMs;
   const fromView: View = {
     lat: last.view.lat,
@@ -488,9 +502,10 @@ export function evaluateTimeline(
   };
   if (outroElapsed < tl.outroFlyMs) {
     const p = outroElapsed / Math.max(1, tl.outroFlyMs);
+    const e = easeInOutCubic(p);
     return {
       uMs: u,
-      simT: last.ts,
+      simT: last.ts + (tl.endSimT - last.ts) * e,
       view: flyBetween(fromView, overview, p, overview.zoom, w, h),
       activeBeatIdx: beats.length - 1,
       focusBeat: null,
@@ -502,7 +517,7 @@ export function evaluateTimeline(
 
   return {
     uMs: u,
-    simT: last.ts,
+    simT: tl.endSimT,
     view: { ...overview },
     activeBeatIdx: beats.length - 1,
     focusBeat: null,

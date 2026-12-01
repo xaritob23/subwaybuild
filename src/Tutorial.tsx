@@ -23,7 +23,7 @@ const STEPS: Step[] = [
     emoji: '🛤️',
     title: 'Step 1 — Lines & stations',
     points: [
-      <><b>+ Add Line</b> → choose a label (e.g. “1”), a title, colours and optionally a line opening date.</>,
+      <><b>+ Add Line</b> → choose a label (e.g. “1”), a title, and colours. The <b>Line opening date</b> automatically defaults to the current <b>Event date</b>, and you can edit or clear it freely.</>,
       <>Select a line (click its round badge) and <b>click the map</b> to add stations. New stations are inserted into the nearest part of the line — a dashed preview shows where.</>,
       <>Drag a station to move it. Click a station to open the <b>Station inspector</b> (name, dates, add it to another line as an interchange).</>,
       <>Use <b>Search location</b> to fly to any city.</>,
@@ -38,7 +38,7 @@ const STEPS: Step[] = [
       <>Use the <b>+1m / +6m / +1y / +5y</b> buttons to move forward in time between sections, or enable <b>Auto-advance</b> so each new station is a few months later.</>,
       <>Set <b>Line opening date</b> in line settings to start a new line between existing stations on a later date. Its tracks grow into view when service starts.</>,
       <>A shared station becomes an interchange once a second line serves it. In the station inspector, <b>Service and transfers</b> lets you set a stop's own service date or a later transfer opening date.</>,
-      <>In <b>🏷️ Name history (renames)</b> inside the station inspector, add any number of dated renames — the animation flies to the station and updates its label on each date.</>,
+      <>In <b>🏷️ Name history (renames)</b> inside the station inspector (or <b>Edit line settings</b> for lines), add dated renames — the animation updates station labels, line badges, and the legend right on schedule.</>,
     ],
   },
   {
@@ -58,8 +58,8 @@ const STEPS: Step[] = [
     points: [
       <>Press <b>🚧 Select for closure</b> in the panel, then <b>click directly on the map</b> on any track sections and/or stations you want to close.</>,
       <>Clicking only a station closes the stop while trains continue passing through; clicking only a track section closes the tunnel between stations; clicking both retires a branch and its stations together.</>,
-      <>Set a <b>Closing date</b> and an optional <b>Reopening date</b> for temporary closures (or leave reopening blank for a permanent closure), then press <b>Save closure</b>. Click <b>Edit on map</b> any time to adjust the selection.</>,
-      <>In <b>Demo Metro</b>, watch Mayakovskaya (1955 station closure), Komsomolskaya – Lubyanka (1956 track closure), Okhotny Ryad → Prospekt Marksa (1957 rename), and Zatsepa (1960 permanent closure).</>,
+      <>Set a <b>Closing date</b> and an optional <b>Reopening date</b> for temporary closures. For permanent closures (reopening left blank), choose <b>Disappear from map after</b> (never, 6 months, 1, 5, or 10 years) to completely remove even the grey trace.</>,
+      <>In <b>Demo Metro</b>, watch Mayakovskaya (1955 station closure), Komsomolskaya – Lubyanka (1956 track closure), Okhotny Ryad → Prospekt Marksa (1957), Line 1 · Kirovskaya → Sokolnicheskaya (1958), and Zatsepa (1960 permanent closure that vanishes after 1 year).</>,
     ],
   },
   {
