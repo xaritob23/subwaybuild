@@ -1,0 +1,711 @@
+import type { AppState, LatLng, Line } from '../types';
+import {
+  catmullRom,
+  fmtDate,
+  lineClosedAt,
+  linesOfStation,
+  parseDate,
+  projectLL,
+  slicePolyline,
+  stationClosesSections,
+  stationClosedAt,
+  stationEffectiveDate,
+  wpPositionAt,
+} from '../geo';
+import type { TimelineBeat, View } from './timeline';
+
+export interface DrawOpts {
+  w: number;
+  h: number;
+  dark: boolean;
+  showMapBg: boolean;
+  showLegend: boolean;
+  simT: number;
+  view: View;
+  focusBeat: TimelineBeat | null;
+  focusAlpha: number; // 0..1
+  actionProgress: number; // 0..1
+  actionTs: number | null;
+  showNames: boolean;
+  nowMs: number;
+  recording: boolean;
+}
+
+const STEPS = 16;
+const CLOSED_GREY = '#8a8f98';
+
+const easeOutCubic = (t: number) => 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
+
+const easeOutBack = (t: number) => {
+  const c = Math.max(0, Math.min(1, t));
+  const c1 = 1.70158;
+  const c3 = c1 + 1;
+  return 1 + c3 * Math.pow(c - 1, 3) + c1 * Math.pow(c - 1, 2);
+};
+
+function roundRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function truncate(ctx: CanvasRenderingContext2D, text: string, maxW: number): string {
+  if (ctx.measureText(text).width <= maxW) return text;
+  let t = text;
+  while (t.length > 1 && ctx.measureText(t + '…').width > maxW) t = t.slice(0, -1);
+  return t + '…';
+}
+
+// ---------- Tile cache for map background (OpenStreetMap, no API key) ----------
+const tileCache = new Map<string, HTMLImageElement | 'loading' | 'error'>();
+const TILE_CACHE_LIMIT = 450;
+const SUBS = ['a', 'b', 'c'];
+
+function getTileImage(z: number, x: number, y: number): HTMLImageElement | null {
+  const key = `osm/${z}/${x}/${y}`;
+  const cached = tileCache.get(key);
+  if (cached instanceof HTMLImageElement) return cached;
+  if (cached === 'loading' || cached === 'error') return null;
+
+  const sub = SUBS[Math.abs(x + y) % SUBS.length];
+  const url = `https://${sub}.tile.openstreetmap.org/${z}/${x}/${y}.png`;
+  tileCache.set(key, 'loading');
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.decoding = 'async';
+  img.onload = () => {
+    tileCache.delete(key);
+    tileCache.set(key, img);
+    while (tileCache.size > TILE_CACHE_LIMIT) {
+      const oldest = tileCache.keys().next().value;
+      if (oldest !== undefined) tileCache.delete(oldest);
+      else break;
+    }
+  };
+  img.onerror = () => {
+    tileCache.set(key, 'error');
+  };
+  img.src = url;
+  return null;
+}
+
+function drawMapTiles(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  view: View,
+  dark: boolean,
+) {
+  const tz = Math.max(1, Math.min(18, Math.round(view.zoom)));
+  const scale = Math.pow(2, view.zoom - tz);
+  const tilePx = 256 * scale;
+  const n = Math.pow(2, tz);
+  const centerAtTz = projectLL([view.lat, view.lng], tz);
+  const originX = centerAtTz.x * scale - w / 2;
+  const originY = centerAtTz.y * scale - h / 2;
+
+  const x0 = Math.floor(originX / tilePx);
+  const x1 = Math.floor((originX + w) / tilePx);
+  const y0 = Math.max(0, Math.floor(originY / tilePx));
+  const y1 = Math.min(n - 1, Math.floor((originY + h) / tilePx));
+
+  if ((x1 - x0 + 1) * (y1 - y0 + 1) > 120) return;
+
+  for (let tx = x0; tx <= x1; tx++) {
+    const wx = ((tx % n) + n) % n;
+    for (let ty = y0; ty <= y1; ty++) {
+      const dx = tx * tilePx - originX;
+      const dy = ty * tilePx - originY;
+      const img = getTileImage(tz, wx, ty);
+      if (img) {
+        ctx.drawImage(img, dx, dy, tilePx + 0.5, tilePx + 0.5);
+        continue;
+      }
+      for (let up = 1; up <= 3 && tz - up >= 1; up++) {
+        const pz = tz - up;
+        const factor = 1 << up;
+        const px = Math.floor(wx / factor);
+        const py = Math.floor(ty / factor);
+        const pImg = tileCache.get(`osm/${pz}/${px}/${py}`);
+        if (pImg instanceof HTMLImageElement) {
+          const subSize = 256 / factor;
+          const sx = (wx % factor) * subSize;
+          const sy = (ty % factor) * subSize;
+          ctx.drawImage(pImg, sx, sy, subSize, subSize, dx, dy, tilePx + 0.5, tilePx + 0.5);
+          break;
+        }
+      }
+    }
+  }
+
+  ctx.fillStyle = dark ? 'rgba(18, 20, 24, 0.32)' : 'rgba(248, 248, 246, 0.28)';
+  ctx.fillRect(0, 0, w, h);
+}
+
+export function stationVisibleAt(sid: string, state: AppState, simT: number): boolean {
+  const d = stationEffectiveDate(sid, state);
+  return d === null || simT >= d;
+}
+
+interface LegendRow {
+  line: Line;
+  openCount: number;
+  closedCount: number;
+  lineClosed: boolean;
+}
+
+export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppState) {
+  const { w, h, dark, simT, view, actionProgress, actionTs } = o;
+  const bg = dark ? '#141619' : '#f4f4f1';
+  const text = dark ? '#f0f2f5' : '#16181c';
+  const textSub = dark ? '#9aa0a6' : '#5f6670';
+
+  // ---- 1. Background ----
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, w, h);
+
+  if (o.showMapBg) {
+    drawMapTiles(ctx, w, h, view, dark);
+  } else {
+    ctx.strokeStyle = dark ? 'rgba(255,255,255,0.045)' : 'rgba(0,0,0,0.05)';
+    ctx.lineWidth = 1;
+    const grid = 90;
+    const cGrid = projectLL([view.lat, view.lng], view.zoom);
+    const offX = ((-cGrid.x % grid) + grid) % grid;
+    const offY = ((-cGrid.y % grid) + grid) % grid;
+    ctx.beginPath();
+    for (let x = offX; x < w; x += grid) {
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, h);
+    }
+    for (let y = offY; y < h; y += grid) {
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+    }
+    ctx.stroke();
+  }
+
+  const c = projectLL([view.lat, view.lng], view.zoom);
+  const sx = (p: { x: number; y: number }) => ({
+    x: p.x - c.x + w / 2,
+    y: p.y - c.y + h / 2,
+  });
+  const onScreen = (p: { x: number; y: number }, m = 180) =>
+    p.x > -m && p.x < w + m && p.y > -m && p.y < h + m;
+
+  const vs = Math.max(0.65, Math.min(1.55, Math.pow(2, view.zoom - 12.2) * 0.75 + 0.45));
+  const easedAction = easeOutCubic(actionProgress);
+  const inAction = actionTs !== null && actionProgress < 1;
+
+  const strokePath = (
+    paths: { x: number; y: number }[][],
+    color: string,
+    alpha: number,
+    width: number,
+    glow: boolean,
+  ) => {
+    if (!paths.length || alpha <= 0.005) return;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    paths.forEach((px) => px.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y))));
+    ctx.strokeStyle = color;
+    if (glow) {
+      ctx.globalAlpha = 0.22 * alpha;
+      ctx.lineWidth = width * 2.35;
+      ctx.stroke();
+    }
+    ctx.globalAlpha = alpha;
+    ctx.lineWidth = width;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  };
+
+  // ---- 2. Lines (segment-based: open colored / closed grey / growing / morphing) ----
+  const midBadges: { line: Line; pt: { x: number; y: number }; closed: boolean }[] = [];
+  const legendRows: LegendRow[] = [];
+  let activeLineCount = 0;
+
+  Object.values(state.lines).forEach((line) => {
+    const validNodes = line.nodes.filter(
+      (n) => n.type === 'waypoint' || Boolean(state.stations[n.id]),
+    );
+    const allStIdx: number[] = [];
+    const visStIdx: number[] = []; // stations already opened (incl. closed later)
+    validNodes.forEach((n, idx) => {
+      if (n.type === 'station') {
+        allStIdx.push(idx);
+        if (stationVisibleAt(n.id, state, simT)) visStIdx.push(idx);
+      }
+    });
+    if (visStIdx.length < 2) return;
+
+    const lineClosed = lineClosedAt(line, simT);
+    const sidAt = (idx: number) => (validNodes[idx] as { id: string }).id;
+    let openCount = 0;
+    let closedCount = 0;
+    visStIdx.forEach((idx) => {
+      if (lineClosed || stationClosedAt(sidAt(idx), state, simT)) closedCount++;
+      else openCount++;
+    });
+    legendRows.push({ line, openCount, closedCount, lineClosed });
+    if (!lineClosed && openCount >= 2) activeLineCount++;
+
+    const startIdx = visStIdx[0];
+    const endIdx = visStIdx[visStIdx.length - 1];
+    const allEndsVisible =
+      allStIdx.length >= 3 &&
+      startIdx === allStIdx[0] &&
+      endIdx === allStIdx[allStIdx.length - 1];
+    const closedLoop = Boolean(line.circular && visStIdx.length >= 3 && allEndsVisible);
+    const subNodes = validNodes.slice(startIdx, endIdx + 1);
+    const stepMul = line.smooth ? STEPS : 1;
+
+    const hasActiveWpMove =
+      inAction &&
+      subNodes.some(
+        (n) =>
+          n.type === 'waypoint' &&
+          Array.isArray(n.events) &&
+          n.events.some((ev, idx) => idx > 0 && parseDate(ev.date) === actionTs),
+      );
+
+    // Ghost of the previous alignment during a route realignment
+    if (hasActiveWpMove && actionTs !== null) {
+      const oldPts: LatLng[] = subNodes.map((n) =>
+        n.type === 'station' ? state.stations[n.id].latlng : wpPositionAt(n, actionTs - 1),
+      );
+      const oldPath = line.smooth
+        ? catmullRom(oldPts, closedLoop, STEPS)
+        : closedLoop
+          ? [...oldPts, oldPts[0]]
+          : oldPts;
+      const oldPx = oldPath.map((p) => sx(projectLL(p, view.zoom)));
+      if (oldPx.some((p) => onScreen(p))) {
+        ctx.save();
+        ctx.beginPath();
+        oldPx.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
+        ctx.setLineDash([8 * vs, 6 * vs]);
+        ctx.strokeStyle = line.bg;
+        ctx.globalAlpha = 0.5 * (1 - actionProgress * 0.75);
+        ctx.lineWidth = 4 * vs;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    const curPts: LatLng[] = subNodes.map((n) =>
+      n.type === 'station'
+        ? state.stations[n.id].latlng
+        : wpPositionAt(n, simT, actionTs, actionProgress),
+    );
+    const fullPath = line.smooth
+      ? catmullRom(curPts, closedLoop, STEPS)
+      : closedLoop
+        ? [...curPts, curPts[0]]
+        : curPts;
+    const fullPx = fullPath.map((p) => sx(projectLL(p, view.zoom)));
+    if (!fullPx.some((p) => onScreen(p))) return;
+    const maxVert = fullPath.length - 1;
+
+    // Build segments between consecutive visible stations
+    const segs: { v0: number; v1: number; a: string; b: string }[] = [];
+    for (let i = 0; i < visStIdx.length - 1; i++) {
+      segs.push({
+        v0: (visStIdx[i] - startIdx) * stepMul,
+        v1: (visStIdx[i + 1] - startIdx) * stepMul,
+        a: sidAt(visStIdx[i]),
+        b: sidAt(visStIdx[i + 1]),
+      });
+    }
+    if (closedLoop) {
+      segs.push({
+        v0: (endIdx - startIdx) * stepMul,
+        v1: maxVert,
+        a: sidAt(endIdx),
+        b: sidAt(startIdx),
+      });
+    }
+
+    const openPaths: { x: number; y: number }[][] = [];
+    const closedPaths: { x: number; y: number }[][] = [];
+    const transitions: { px: { x: number; y: number }[]; closeMix: number }[] = [];
+
+    segs.forEach((seg) => {
+      let s0 = seg.v0;
+      let s1 = seg.v1;
+      if (inAction && actionTs !== null) {
+        const aOld = stationVisibleAt(seg.a, state, actionTs - 1);
+        const bOld = stationVisibleAt(seg.b, state, actionTs - 1);
+        if (aOld && !bOld) s1 = s0 + (seg.v1 - seg.v0) * easedAction;
+        else if (!aOld && bOld) s0 = s1 - (seg.v1 - seg.v0) * easedAction;
+        else if (!aOld && !bOld) s1 = s0 + (seg.v1 - seg.v0) * easedAction;
+      }
+      const sliced = slicePolyline(fullPath, s0, s1);
+      if (sliced.length < 2) return;
+      const px = sliced.map((p) => sx(projectLL(p, view.zoom)));
+
+      const segClosed =
+        lineClosed ||
+        (stationClosedAt(seg.a, state, simT) && stationClosesSections(seg.a, state)) ||
+        (stationClosedAt(seg.b, state, simT) && stationClosesSections(seg.b, state));
+      if (!segClosed) {
+        openPaths.push(px);
+        return;
+      }
+      let closeMix = 1;
+      if (inAction && actionTs !== null) {
+        const wasClosed =
+          lineClosedAt(line, actionTs - 1) ||
+          (stationClosedAt(seg.a, state, actionTs - 1) && stationClosesSections(seg.a, state)) ||
+          (stationClosedAt(seg.b, state, actionTs - 1) && stationClosesSections(seg.b, state));
+        if (!wasClosed) closeMix = easedAction;
+      }
+      if (closeMix >= 1) closedPaths.push(px);
+      else transitions.push({ px, closeMix });
+    });
+
+    const mainW = 5.5 * vs;
+    strokePath(closedPaths, CLOSED_GREY, 0.42, mainW, false);
+    transitions.forEach(({ px, closeMix }) => {
+      strokePath([px], line.bg, 1 - closeMix, mainW, true);
+      strokePath([px], CLOSED_GREY, 0.42 * closeMix, mainW, false);
+    });
+    strokePath(openPaths, line.bg, 1, mainW, true);
+
+    const badgeSrc = openPaths.length ? openPaths[Math.floor(openPaths.length / 2)] : fullPx;
+    const mid = badgeSrc[Math.floor(badgeSrc.length / 2)];
+    if (mid && onScreen(mid, 60)) midBadges.push({ line, pt: mid, closed: lineClosed });
+  });
+
+  // ---- 3. Transfers ----
+  if (state.transfers) {
+    Object.values(state.transfers).forEach((tr) => {
+      if (!stationVisibleAt(tr.a, state, simT) || !stationVisibleAt(tr.b, state, simT)) return;
+      const s1 = state.stations[tr.a];
+      const s2 = state.stations[tr.b];
+      if (!s1 || !s2) return;
+      const closed = stationClosedAt(tr.a, state, simT) || stationClosedAt(tr.b, state, simT);
+      const p1 = sx(projectLL(s1.latlng, view.zoom));
+      const p2 = sx(projectLL(s2.latlng, view.zoom));
+      if (!onScreen(p1) && !onScreen(p2)) return;
+      ctx.beginPath();
+      ctx.moveTo(p1.x, p1.y);
+      ctx.lineTo(p2.x, p2.y);
+      ctx.strokeStyle = closed ? CLOSED_GREY : dark ? '#ffffff' : '#111111';
+      ctx.globalAlpha = closed ? 0.45 : 1;
+      ctx.lineWidth = 4.2 * vs;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    });
+  }
+
+  // ---- 4. Line badges ----
+  midBadges.forEach(({ line, pt, closed }) => {
+    const r = 13.5 * vs;
+    ctx.globalAlpha = closed ? 0.55 : 1;
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
+    ctx.fillStyle = closed ? CLOSED_GREY : line.bg;
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = dark ? 'rgba(255,255,255,0.88)' : 'rgba(255,255,255,0.95)';
+    ctx.stroke();
+    ctx.font = `700 ${Math.max(9, Math.round(11.5 * vs))}px system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = closed ? '#fff' : line.fg;
+    ctx.fillText(line.label, pt.x, pt.y + 0.5);
+    ctx.globalAlpha = 1;
+  });
+
+  // ---- 5. Stations ----
+  const drawnStations: {
+    st: AppState['stations'][string];
+    pt: { x: number; y: number };
+    scale: number;
+    isNew: boolean;
+    closed: boolean;
+  }[] = [];
+  let openStationCount = 0;
+
+  Object.values(state.stations).forEach((st) => {
+    if (!stationVisibleAt(st.id, state, simT)) return;
+    const closed = stationClosedAt(st.id, state, simT);
+    if (!closed) openStationCount++;
+    const pt = sx(projectLL(st.latlng, view.zoom));
+    if (!onScreen(pt)) return;
+    const eff = stationEffectiveDate(st.id, state);
+    const isNew = actionTs !== null && eff !== null && eff === actionTs;
+    const scale = isNew && actionProgress < 1 ? Math.max(0.05, easeOutBack(actionProgress)) : 1;
+    drawnStations.push({ st, pt, scale, isNew, closed });
+  });
+
+  drawnStations.forEach(({ st, pt, scale, isNew, closed }) => {
+    const lids = linesOfStation(state, st.id);
+    const hasTransfer =
+      lids.length > 1 ||
+      Boolean(
+        state.transfers &&
+          Object.values(state.transfers).some(
+            (t) =>
+              (t.a === st.id && stationVisibleAt(t.b, state, simT)) ||
+              (t.b === st.id && stationVisibleAt(t.a, state, simT)),
+          ),
+      );
+    const r = 7.8 * vs * scale;
+
+    if (isNew && actionProgress < 1) {
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, r + 28 * actionProgress * vs, 0, Math.PI * 2);
+      ctx.strokeStyle = lids.length ? state.lines[lids[0]]?.bg ?? '#0b5fd1' : '#0b5fd1';
+      ctx.globalAlpha = (1 - actionProgress) * 0.75;
+      ctx.lineWidth = 2.8;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+
+    if (closed) {
+      ctx.globalAlpha = 0.55;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
+      ctx.fillStyle = dark ? '#2a2e34' : '#e6e7ea';
+      ctx.fill();
+      ctx.lineWidth = 3 * vs * scale;
+      ctx.strokeStyle = CLOSED_GREY;
+      ctx.stroke();
+      // small cross
+      const k = r * 0.5;
+      ctx.beginPath();
+      ctx.moveTo(pt.x - k, pt.y - k);
+      ctx.lineTo(pt.x + k, pt.y + k);
+      ctx.moveTo(pt.x + k, pt.y - k);
+      ctx.lineTo(pt.x - k, pt.y + k);
+      ctx.lineWidth = 1.8 * vs;
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      return;
+    }
+
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
+    ctx.fillStyle = dark ? '#20242a' : '#ffffff';
+    ctx.fill();
+    if (hasTransfer) {
+      ctx.lineWidth = 2.8 * vs * scale;
+      ctx.strokeStyle = dark ? '#eee' : '#fff';
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, r + 2.8 * vs * scale, 0, Math.PI * 2);
+      ctx.lineWidth = 2.2 * vs * scale;
+      ctx.strokeStyle = dark ? '#eee' : '#111';
+      ctx.stroke();
+    } else {
+      const col = lids.length ? state.lines[lids[0]]?.bg ?? '#888' : '#888';
+      ctx.lineWidth = 3.4 * vs * scale;
+      ctx.strokeStyle = col;
+      ctx.stroke();
+    }
+  });
+
+  // ---- 6. Station names ----
+  if (o.showNames) {
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    const fontPx = Math.max(10, Math.round(12.5 * Math.min(1.22, vs)));
+    ctx.font = `600 ${fontPx}px system-ui, sans-serif`;
+    const sortedForLabels = [...drawnStations].sort(
+      (a, b) => Number(b.isNew) - Number(a.isNew) || Number(a.closed) - Number(b.closed),
+    );
+    const placedBoxes: { x0: number; y0: number; x1: number; y1: number }[] = [];
+
+    sortedForLabels.forEach(({ st, pt, scale, closed }) => {
+      if (scale < 0.55) return;
+      const labelW = ctx.measureText(st.name).width + 10;
+      const labelH = fontPx + 4;
+      const lx = pt.x;
+      const ly = pt.y + 15 * vs + 8;
+      const box = { x0: lx - labelW / 2, y0: ly - labelH / 2, x1: lx + labelW / 2, y1: ly + labelH / 2 };
+      if (placedBoxes.some((b) => box.x0 < b.x1 && box.x1 > b.x0 && box.y0 < b.y1 && box.y1 > b.y0)) return;
+      placedBoxes.push(box);
+      ctx.globalAlpha = closed ? 0.6 : 1;
+      ctx.strokeStyle = dark ? 'rgba(20,22,25,0.9)' : 'rgba(255,255,255,0.92)';
+      ctx.lineWidth = 4;
+      ctx.strokeText(st.name, lx, ly);
+      ctx.fillStyle = closed ? CLOSED_GREY : text;
+      ctx.fillText(st.name, lx, ly);
+      ctx.globalAlpha = 1;
+    });
+  }
+
+  // ---- 7. Focus pulse rings & event banner ----
+  const fb = o.focusBeat;
+  if (fb && o.focusAlpha > 0.01) {
+    const pulsePhase = (o.nowMs % 1300) / 1300;
+    fb.highlightPts.slice(0, 8).forEach((ll) => {
+      const fp = sx(projectLL(ll, view.zoom));
+      if (!onScreen(fp)) return;
+      ctx.beginPath();
+      ctx.arc(fp.x, fp.y, (13 + 28 * pulsePhase) * vs, 0, Math.PI * 2);
+      ctx.strokeStyle = fb.color;
+      ctx.globalAlpha = (1 - pulsePhase) * 0.85 * o.focusAlpha;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    });
+    ctx.globalAlpha = 1;
+
+    const emoji =
+      fb.kind === 'station' ? '🚉'
+      : fb.kind === 'line' ? '🚇'
+      : fb.kind === 'wpmove' ? '🛠️'
+      : fb.kind === 'close' ? '🚧'
+      : fb.kind === 'reopen' ? '🔄'
+      : '✨';
+    const title = `${emoji}  ${fb.title}`;
+    const sub = `${fb.detail} · ${fmtDate(fb.ts)}`;
+    ctx.font = '700 16px system-ui, sans-serif';
+    const tw = ctx.measureText(title).width;
+    ctx.font = '500 12.5px system-ui, sans-serif';
+    const sw = ctx.measureText(sub).width;
+    const cw = Math.min(w - 32, Math.max(tw, sw) + 56);
+    const ch = 62;
+    const cx = w / 2 - cw / 2;
+    const cy = h - ch - 22;
+
+    ctx.save();
+    ctx.globalAlpha = o.focusAlpha;
+    roundRect(ctx, cx, cy, cw, ch, 12);
+    ctx.fillStyle = dark ? 'rgba(22, 25, 30, 0.93)' : 'rgba(255, 255, 255, 0.95)';
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = fb.color;
+    ctx.stroke();
+    ctx.fillStyle = fb.color;
+    ctx.beginPath();
+    ctx.arc(cx + 22, cy + ch / 2, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = '700 16px system-ui, sans-serif';
+    ctx.fillStyle = text;
+    ctx.fillText(title, cx + 38, cy + 25, cw - 52);
+    ctx.font = '500 12.5px system-ui, sans-serif';
+    ctx.fillStyle = textSub;
+    ctx.fillText(sub, cx + 38, cy + 45, cw - 52);
+    ctx.restore();
+  }
+
+  // ---- 8. HUD: date & counters ----
+  ctx.save();
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.font = '800 28px system-ui, sans-serif';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = dark ? 'rgba(0,0,0,0.72)' : 'rgba(255,255,255,0.88)';
+  ctx.lineWidth = 6;
+  const dateStr = fmtDate(simT);
+  ctx.strokeText(dateStr, 24, 44);
+  ctx.fillStyle = text;
+  ctx.fillText(dateStr, 24, 44);
+  const counterStr = `${openStationCount} station${openStationCount === 1 ? '' : 's'} · ${activeLineCount} line${activeLineCount === 1 ? '' : 's'} in service`;
+  ctx.font = '600 12px system-ui, sans-serif';
+  ctx.lineWidth = 4;
+  ctx.strokeText(counterStr, 25, 64);
+  ctx.fillStyle = textSub;
+  ctx.fillText(counterStr, 25, 64);
+
+  let legendTop = 16;
+  if (o.recording) {
+    ctx.beginPath();
+    ctx.arc(w - 28, 32, 6.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#e53935';
+    ctx.fill();
+    ctx.font = '700 12px system-ui, sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillStyle = text;
+    ctx.fillText('REC', w - 40, 36);
+    legendTop = 52;
+  }
+  ctx.restore();
+
+  // ---- 9. Line legend (name + description + stats) ----
+  if (o.showLegend && legendRows.length) {
+    const rows = legendRows.slice(0, 9);
+    const pad = 12;
+    const rowH = 40;
+    const width = Math.max(200, Math.min(300, Math.round(w * 0.3)));
+    const height = pad * 2 + 20 + rows.length * rowH;
+    const x = w - width - 16;
+    const y = legendTop;
+
+    ctx.save();
+    roundRect(ctx, x, y, width, height, 12);
+    ctx.fillStyle = dark ? 'rgba(22, 25, 30, 0.9)' : 'rgba(255, 255, 255, 0.93)';
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = dark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.1)';
+    ctx.stroke();
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = '700 10px system-ui, sans-serif';
+    ctx.fillStyle = textSub;
+    ctx.fillText('LINES IN THE NETWORK', x + pad, y + pad + 8);
+
+    rows.forEach((row, i) => {
+      const ry = y + pad + 20 + i * rowH;
+      const cxB = x + pad + 12;
+      const cyB = ry + 16;
+      ctx.globalAlpha = row.lineClosed ? 0.55 : 1;
+      ctx.beginPath();
+      ctx.arc(cxB, cyB, 11, 0, Math.PI * 2);
+      ctx.fillStyle = row.lineClosed ? CLOSED_GREY : row.line.bg;
+      ctx.fill();
+      ctx.font = '700 10px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = row.lineClosed ? '#fff' : row.line.fg;
+      ctx.fillText(row.line.label, cxB, cyB + 0.5);
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      const tx = x + pad + 32;
+      const maxW = width - pad * 2 - 34;
+      ctx.font = '700 12.5px system-ui, sans-serif';
+      ctx.fillStyle = row.lineClosed ? CLOSED_GREY : text;
+      const name = truncate(ctx, row.line.title || `Line ${row.line.label}`, maxW);
+      ctx.fillText(name, tx, ry + 12);
+
+      ctx.font = '500 10.5px system-ui, sans-serif';
+      ctx.fillStyle = textSub;
+      const stats = row.lineClosed
+        ? `closed · ${row.openCount + row.closedCount} stations`
+        : `${row.openCount} station${row.openCount === 1 ? '' : 's'}${row.closedCount ? ` · ${row.closedCount} closed` : ''}`;
+      const desc = row.line.description?.trim();
+      const second = desc ? `${desc} · ${stats}` : stats;
+      ctx.fillText(truncate(ctx, second, maxW), tx, ry + 26);
+      ctx.globalAlpha = 1;
+    });
+    if (legendRows.length > rows.length) {
+      ctx.font = '500 10px system-ui, sans-serif';
+      ctx.fillStyle = textSub;
+      ctx.fillText(`+${legendRows.length - rows.length} more`, x + pad, y + height - 4);
+    }
+    ctx.restore();
+  }
+}

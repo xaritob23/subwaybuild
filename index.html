@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b5fd1'/%3E%3Cpath d='M12 32H52' stroke='%23fff' stroke-width='6' stroke-linecap='round'/%3E%3Cpath d='M16 16L48 48' stroke='%23ffc107' stroke-width='6' stroke-linecap='round'/%3E%3Cg fill='%23fff' stroke='%230b5fd1' stroke-width='2.5'%3E%3Ccircle cx='12' cy='32' r='4.5'/%3E%3Ccircle cx='52' cy='32' r='4.5'/%3E%3Ccircle cx='16' cy='16' r='4.5'/%3E%3Ccircle cx='48' cy='48' r='4.5'/%3E%3C/g%3E%3Ccircle cx='32' cy='32' r='7' fill='%23fff' stroke='%23111' stroke-width='3'/%3E%3C/svg%3E" />
+    <title>Metro Timeline Studio — Subway Map & Development Animations</title>
+    <style>
+      html, body { margin: 0; height: 100%; }
+      body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+      .boot-fallback {
+        display: flex; min-height: 100vh; align-items: center; justify-content: center;
+        padding: 24px; box-sizing: border-box; background: #f4f4f1; color: #16181c;
+      }
+      .boot-card {
+        width: 100%; max-width: 560px; padding: 28px 30px; border-radius: 16px;
+        background: #fff; border: 1px solid #e3e3e0;
+        box-shadow: 0 12px 40px rgba(0, 0, 0, 0.08);
+      }
+      .boot-card h1 { margin: 0 0 6px; font-size: 20px; }
+      .boot-card p { margin: 0 0 10px; font-size: 13.5px; line-height: 1.55; color: #4b5563; }
+      .boot-card code {
+        background: #f1f2f4; border-radius: 4px; padding: 1px 5px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px;
+      }
+      .boot-card ol { margin: 0 0 12px 18px; padding: 0; font-size: 13.5px; line-height: 1.65; color: #374151; }
+      .boot-card .hint {
+        margin-top: 14px; padding: 10px 12px; border-radius: 8px;
+        background: #e3f2fd; color: #0b4f8a; font-size: 12.5px;
+      }
+      .boot-spinner {
+        display: inline-block; width: 11px; height: 11px; margin-right: 8px;
+        border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%;
+        vertical-align: -1px; animation: bootSpin 0.8s linear infinite;
+      }
+      @keyframes bootSpin { to { transform: rotate(360deg); } }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <!--
+        This static fallback is replaced by React as soon as the app boots.
+        It stays visible only if the page is opened WITHOUT a production build
+        (for example if the source index.html was uploaded to GitHub Pages).
+      -->
+      <div class="boot-fallback">
+        <div class="boot-card">
+          <h1>🚇 Metro Timeline Studio</h1>
+          <p>
+            <span class="boot-spinner"></span>Загружаем приложение… Если это сообщение
+            не исчезает, значит на сервер загружен <b>исходный</b> <code>index.html</code>,
+            а не собранное приложение.
+          </p>
+          <p>GitHub Pages не компилирует TypeScript и React. Нужно опубликовать папку сборки:</p>
+          <ol>
+            <li>Выполните <code>npm ci</code> и затем <code>npm run build</code>.</li>
+            <li>
+              Возьмите готовый файл <code>dist/index.html</code> и замените им файл
+              <code>index.html</code> в репозитории.
+            </li>
+            <li>
+              В <b>Settings → Pages</b> выберите <b>GitHub Actions</b> (workflow уже
+              добавлен в проект) либо ветку с готовым файлом.
+            </li>
+            <li>Дождитесь публикации и обновите страницу через <b>Ctrl + Shift + R</b>.</li>
+          </ol>
+          <div class="hint">
+            Подробная инструкция — в файле <code>README.md</code>. Для проекта
+            <code>xaritob23.github.io/simsubway/</code> нужен именно собранный
+            <code>dist/index.html</code>.
+          </div>
+          <p style="margin:14px 0 0;font-size:13px">
+            <a href="standalone.html" style="display:inline-block;padding:9px 18px;border-radius:8px;background:#0b5fd1;color:#fff;font-weight:600;text-decoration:none">
+              Открыть приложение →
+            </a>
+          </p>
+        </div>
+      </div>
+    </div>
+    <script>
+      // GitHub Pages cannot compile TypeScript. If this source index.html is
+      // opened on a static host, transparently switch to the prebuilt single-file
+      // app (standalone.html) so the page never stays white.
+      (function () {
+        var host = location.hostname;
+        var isDev =
+          host === 'localhost' ||
+          host === '127.0.0.1' ||
+          host === '0.0.0.0' ||
+          host === '[::1]' ||
+          location.port === '5173';
+        if (isDev) return;
+
+        function booted() {
+          var root = document.getElementById('root');
+          return !!(root && root.firstElementChild);
+        }
+
+        function useStandalone() {
+          if (booted()) return;
+          var url = new URL('standalone.html', location.href).href;
+          fetch(url, { method: 'HEAD' })
+            .then(function (res) {
+              if (res.ok && !booted()) location.replace(url);
+            })
+            .catch(function () {});
+        }
+
+        // Give the dev entry a moment, then fall back to the prebuilt bundle.
+        setTimeout(function () {
+          if (!booted()) useStandalone();
+        }, 1500);
+      })();
+    </script>
+    <noscript>
+      <div style="padding:24px;font-family:system-ui,sans-serif">
+        Для работы приложения нужен включённый JavaScript.
+      </div>
+    </noscript>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

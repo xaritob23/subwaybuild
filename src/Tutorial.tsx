@@ -1,0 +1,210 @@
+import { useEffect, useState } from 'react';
+
+export const TUTORIAL_SEEN_KEY = 'mts_tutorial_seen_v1';
+
+interface Step {
+  emoji: string;
+  title: string;
+  points: React.ReactNode[];
+  tip?: string;
+}
+
+const STEPS: Step[] = [
+  {
+    emoji: '🚇',
+    title: 'Welcome to Metro Timeline Studio',
+    points: [
+      <>Draw a metro network on a real map, give stations <b>opening dates</b>, and the app turns it into a <b>development animation</b> — like the metro-history videos on YouTube.</>,
+      <>Not sure where to start? Press <b>✨ Demo Metro</b> in the side panel: it loads a sample network with openings, a route realignment and a closed section.</>,
+      <>You can reopen this guide any time with the <b>❓</b> button (in the panel header and in the player).</>,
+    ],
+  },
+  {
+    emoji: '🛤️',
+    title: 'Step 1 — Lines & stations',
+    points: [
+      <><b>+ Add Line</b> → choose a label (e.g. “1”), a title, colours and optionally a line opening date.</>,
+      <>Select a line (click its round badge) and <b>click the map</b> to add stations. New stations are inserted into the nearest part of the line — a dashed preview shows where.</>,
+      <>Drag a station to move it. Click a station to open the <b>Station inspector</b> (name, dates, add it to another line as an interchange).</>,
+      <>Use <b>Search location</b> to fly to any city.</>,
+    ],
+    tip: 'Press ⟳ Circular for ring lines and 〜 Smooth for curved tracks.',
+  },
+  {
+    emoji: '📅',
+    title: 'Step 2 — Event date & opening dates',
+    points: [
+      <>The <b>Event date</b> field is the “current year” of your editing. Every new station receives it as its opening date.</>,
+      <>Use the <b>+1m / +6m / +1y / +5y</b> buttons to move forward in time between sections, or enable <b>Auto-advance</b> so each new station is a few months later.</>,
+      <>Each station’s opening date can be changed later in the inspector. A line’s own date (optional) is used when it has no dated stations.</>,
+      <>The route diagram lists stations with their dates — “no date” stations are always visible.</>,
+    ],
+  },
+  {
+    emoji: '🛠️',
+    title: 'Step 3 — Waypoints & route realignments',
+    points: [
+      <>Switch to <b>+ Waypoint</b> and click the map to add invisible curve-control points between stations.</>,
+      <>Set a <b>later Event date</b>, then drag the waypoint: the app records a <b>route realignment event</b>. In the video the track morphs to the new alignment on that date, with the old route fading out as a dashed ghost.</>,
+      <>Enable <b>🔇 Move waypoints without history</b> in the line controls to nudge the curve for layout purposes — the whole history shifts together and no event is recorded.</>,
+      <>Click a waypoint to see its <b>route history</b>: edit the date of each keyframe or delete one.</>,
+      <>Waypoints are never shown as points in the animation — only the track changes.</>,
+    ],
+  },
+  {
+    emoji: '🚧',
+    title: 'Step 4 — Closing stations and sections',
+    points: [
+      <>Open a station inspector and set a <b>Closing date</b>. From that date the station and the track to its neighbours are drawn <b>grey and semi-transparent</b> in the animation.</>,
+      <>Switch <b>“Also close adjacent track”</b> off to close <b>only the station</b> while the line keeps running.</>,
+      <>Add a <b>🔄 Reopens on</b> date to make the closure <b>temporary</b> — the section turns back to its colour on that date (also available for whole lines in ✎ Edit line settings).</>,
+      <>Closures and reopens appear as 🚧 /  events on the timeline and the camera flies to them.</>,
+      <>The demo includes “Zatsepa (temporary)”: closed in 1960, reopened in 1963 — play it to see both effects.</>,
+    ],
+  },
+  {
+    emoji: '🎬',
+    title: 'Step 5 — Animation & recording',
+    points: [
+      <>Press <b>🎬 Animate</b>. The camera starts from a full-network overview, <b>flies to each event, zooms in</b>, shows an event card, and glides to the next location.</>,
+      <>Toggle <b>🗺️ Map / 📐 Grid</b> background, <b>🏷️ Names</b> and the <b>📊 Legend</b> (line name, description and station statistics).</>,
+      <>Use Space, ←/→ (previous/next stage), the speed selector, or drag/scroll the canvas to inspect manually (press 🎯 Auto camera to resume).</>,
+      <><b>⏺ Record WebM</b> replays the whole timeline and downloads a video file; <b>📸 PNG</b> saves the current frame.</>,
+    ],
+    tip: 'Add a short description to each line in “Edit line settings” — it is shown in the legend.',
+  },
+  {
+    emoji: '💾',
+    title: 'Saving your work',
+    points: [
+      <><b>💾</b> downloads the project as JSON (stations, lines, dates, waypoint history, transfers).</>,
+      <><b>📂</b> loads it back — files from the original Simple Subway Map are also supported (dates can then be added or auto-assigned).</>,
+      <>Nothing is uploaded anywhere: everything runs in your browser.</>,
+    ],
+  },
+];
+
+interface Props {
+  open: boolean;
+  initialStep?: number;
+  onClose: () => void;
+}
+
+export default function Tutorial({ open, initialStep = 0, onClose }: Props) {
+  const [step, setStep] = useState(initialStep);
+  const [dontShow, setDontShow] = useState(false);
+
+  useEffect(() => {
+    if (open) setStep(initialStep);
+  }, [open, initialStep]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+      if (e.key === 'ArrowRight') setStep((s) => Math.min(STEPS.length - 1, s + 1));
+      if (e.key === 'ArrowLeft') setStep((s) => Math.max(0, s - 1));
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  if (!open) return null;
+
+  const close = () => {
+    if (dontShow) {
+      try {
+        localStorage.setItem(TUTORIAL_SEEN_KEY, '1');
+      } catch {
+        /* ignore */
+      }
+    }
+    onClose();
+  };
+
+  const s = STEPS[step];
+  const last = step === STEPS.length - 1;
+
+  return (
+    <div
+      className="fixed inset-0 z-[1200] flex items-center justify-center bg-black/60 p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) close();
+      }}
+    >
+      <div className="flex w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--panel)] shadow-2xl">
+        <div className="flex items-center gap-3 border-b border-[var(--border)] bg-[var(--panel-2)] px-5 py-3">
+          <span className="text-2xl">{s.emoji}</span>
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-sm font-bold text-[var(--text)]">{s.title}</div>
+            <div className="text-[10px] uppercase tracking-wider text-[var(--text-2)]">
+              Tutorial · {step + 1} / {STEPS.length}
+            </div>
+          </div>
+          <button
+            onClick={close}
+            className="rounded-md border border-[var(--border)] px-2 py-1 text-xs text-[var(--text)] hover:bg-[var(--panel)]"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="max-h-[60vh] overflow-y-auto px-5 py-4">
+          <ul className="space-y-2.5">
+            {s.points.map((p, i) => (
+              <li key={i} className="flex gap-2.5 text-[13px] leading-snug text-[var(--text)]">
+                <span className="mt-[5px] h-1.5 w-1.5 flex-shrink-0 rounded-full bg-[var(--accent)]" />
+                <span>{p}</span>
+              </li>
+            ))}
+          </ul>
+          {s.tip && (
+            <div className="mt-4 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3 py-2 text-[12px] text-[var(--text)]">
+              💡 {s.tip}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 border-t border-[var(--border)] bg-[var(--panel-2)] px-5 py-3">
+          <div className="flex gap-1">
+            {STEPS.map((_, i) => (
+              <button
+                key={i}
+                onClick={() => setStep(i)}
+                className={
+                  'h-1.5 rounded-full transition-all ' +
+                  (i === step ? 'w-5 bg-[var(--accent)]' : 'w-1.5 bg-[var(--switch-off)]')
+                }
+                aria-label={`Step ${i + 1}`}
+              />
+            ))}
+          </div>
+          <label className="ml-2 flex items-center gap-1.5 text-[11px] text-[var(--text-2)]">
+            <input
+              type="checkbox"
+              checked={dontShow}
+              onChange={(e) => setDontShow(e.target.checked)}
+            />
+            Don’t show on start
+          </label>
+          <div className="ml-auto flex gap-1.5">
+            <button
+              onClick={() => setStep((v) => Math.max(0, v - 1))}
+              disabled={step === 0}
+              className="rounded-md border border-[var(--border)] px-3 py-1.5 text-xs font-semibold text-[var(--text)] disabled:opacity-40"
+            >
+              ← Back
+            </button>
+            <button
+              onClick={() => (last ? close() : setStep((v) => v + 1))}
+              className="rounded-md bg-[var(--accent)] px-3 py-1.5 text-xs font-bold text-white"
+            >
+              {last ? 'Start building 🚀' : 'Next →'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
