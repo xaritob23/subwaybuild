@@ -11,6 +11,7 @@ import type {
   NetworkClosure,
   SectionClosure,
   Station,
+  StationMove,
   StationRename,
   Transfer,
   WPEvent,
@@ -22,15 +23,19 @@ import {
   lineElementarySegments,
   nodesInSection,
   normalizeDisappearDelay,
+  parseDate,
   readClosurePeriod,
+  recordStationPosition,
   recordWaypointPosition,
   sameClosureSegment,
   segmentKey,
   sortLineRenames,
+  sortStationMoves,
   sortStationRenames,
   sortWPEvents,
   stationClosureScope,
   stepIsoDate,
+  validStationMoves,
   wrapLatLng,
 } from './geo';
 import type { ClosureDraft } from './editor/ClosureEditor';
@@ -67,7 +72,11 @@ function buildDemoState(): AppState {
   const stations: Record<string, Station> = {
     s_sok: { id: 's_sok', name: 'Sokolniki', latlng: [55.7892, 37.6797], openDate: '1935-05-15' },
     s_kras: { id: 's_kras', name: 'Krasnoselskaya', latlng: [55.7801, 37.6663], openDate: '1935-05-15' },
-    s_kom: { id: 's_kom', name: 'Komsomolskaya', latlng: [55.7755, 37.6553], openDate: '1935-05-15' },
+    s_kom: {
+      id: 's_kom', name: 'Komsomolskaya', latlng: [55.7755, 37.6553], openDate: '1935-05-15',
+      // Line 5 (1950) only starts serving this Line 1 station when the transfer opens
+      transferDate: '1952-01-30',
+    },
     s_lub: { id: 's_lub', name: 'Lubyanka', latlng: [55.7594, 37.6258], openDate: '1935-05-15' },
     s_okh: {
       id: 's_okh',
@@ -77,7 +86,14 @@ function buildDemoState(): AppState {
       openDate: '1935-05-15',
     },
     s_pk: { id: 's_pk', name: 'Park Kultury', latlng: [55.7354, 37.5934], openDate: '1935-05-15' },
-    s_spor: { id: 's_spor', name: 'Sportivnaya', latlng: [55.7235, 37.5629], openDate: '1957-05-01' },
+    s_spor: {
+      id: 's_spor', name: 'Sportivnaya', openDate: '1957-05-01',
+      moves: [
+        { id: 'mv_spor_origin', date: null, latlng: [55.7235, 37.5629] },
+        { id: 'mv_spor_1964', date: '1964-07-01', latlng: [55.7205, 37.5589] },
+      ],
+      latlng: [55.7205, 37.5589],
+    },
     s_univ: { id: 's_univ', name: 'Universitet', latlng: [55.6931, 37.5344], openDate: '1959-01-12' },
 
     s_bel: { id: 's_bel', name: 'Belorusskaya', latlng: [55.7768, 37.5835], openDate: '1938-09-11' },
@@ -163,7 +179,7 @@ function buildDemoState(): AppState {
         { type: 'station', id: 's_pav' },
         { type: 'station', id: 's_tag' },
         { type: 'station', id: 's_kurs' },
-        { type: 'station', id: 's_kom', openDate: '1952-01-30' },
+        { type: 'station', id: 's_kom' },
         {
           type: 'waypoint',
           id: 'wp_ring_north',
@@ -406,7 +422,9 @@ export default function App() {
         },
       };
     });
-    showToast('Interchange added to active line');
+    setSelectedWaypointId(null);
+    setSelectedStationId(sid);
+    showToast('Interchange added — set its Transfer opening date if it opens later');
   };
 
   const updateStation = (id: string, patch: Partial<Station>) => {
@@ -415,6 +433,71 @@ export default function App() {
       if (!st) return p;
       return { ...p, stations: { ...p.stations, [id]: { ...st, ...patch } } };
     });
+  };
+
+  // ---------- Station drags (with dated location history) ----------
+  const dragStation = (id: string, latlng: LatLng, commit: boolean, origin?: LatLng) => {
+    const clean = wrapLatLng(latlng);
+    const date = editorDate || null;
+    setState((p) => {
+      const st = p.stations[id];
+      if (!st) return p;
+      const next =
+        commit && recordWaypointMoves
+          ? recordStationPosition(st, clean, date, origin)
+          : { ...st, latlng: clean };
+      return { ...p, stations: { ...p.stations, [id]: next } };
+    });
+    if (commit) {
+      showToast(
+        !recordWaypointMoves
+          ? 'Station moved in the editor. Location history unchanged.'
+          : date
+            ? `Station position saved for ${date}`
+            : 'Latest station position updated',
+      );
+    }
+  };
+
+  const updateStationMoveDate = (stationId: string, moveId: string, date: string) => {
+    setState((p) => {
+      const st = p.stations[stationId];
+      if (!st?.moves) return p;
+      const moves = sortStationMoves(st.moves.map((m) => (m.id === moveId ? { ...m, date } : m)));
+      return { ...p, stations: { ...p.stations, [stationId]: { ...st, moves } } };
+    });
+  };
+
+  const deleteStationMove = (stationId: string, moveId: string) => {
+    setState((p) => {
+      const st = p.stations[stationId];
+      if (!st?.moves) return p;
+      const remaining = validStationMoves({
+        ...st,
+        moves: st.moves.filter((m) => m.id !== moveId),
+      });
+      if (remaining.length <= 1) {
+        return {
+          ...p,
+          stations: {
+            ...p.stations,
+            [stationId]: { ...st, latlng: remaining[0]?.latlng ?? st.latlng, moves: undefined },
+          },
+        };
+      }
+      return {
+        ...p,
+        stations: {
+          ...p.stations,
+          [stationId]: {
+            ...st,
+            latlng: remaining[remaining.length - 1].latlng,
+            moves: st.moves.filter((m) => m.id !== moveId),
+          },
+        },
+      };
+    });
+    showToast('Relocation removed');
   };
 
   const addStationRename = (stationId: string) => {
@@ -827,7 +910,7 @@ export default function App() {
 
   const saveToFile = () => {
     const data = {
-      version: 25,
+      version: 26,
       savedAt: new Date().toISOString(),
       stations: state.stations,
       lines: state.lines,
@@ -890,10 +973,40 @@ export default function App() {
               ];
             }),
           );
+          const rawMoves = Array.isArray(s.moves)
+            ? (s.moves as (Record<string, unknown> | null)[])
+            : [];
+          const byDate = new Map<number, StationMove>();
+          let originMove: StationMove | null = null;
+          rawMoves.forEach((m) => {
+            if (!m || !Array.isArray(m.latlng) || m.latlng.length < 2) return;
+            const mlat = Number(m.latlng[0]);
+            const mlng = Number(m.latlng[1]);
+            if (!Number.isFinite(mlat) || !Number.isFinite(mlng)) return;
+            const moveId = typeof m.id === 'string' && m.id ? m.id : genId();
+            const pos = wrapLatLng([mlat, mlng]);
+            if (m.date === null) {
+              if (!originMove) originMove = { id: moveId, date: null, latlng: pos };
+              return;
+            }
+            if (typeof m.date !== 'string') return;
+            const mts = parseDate(m.date);
+            if (mts === null) return;
+            byDate.set(mts, { id: moveId, date: m.date, latlng: pos });
+          });
+          const datedMoves = sortStationMoves([...byDate.values()]);
+          const allMoves =
+            datedMoves.length > 0
+              ? sortStationMoves([
+                  originMove ?? { id: genId(), date: null, latlng: datedMoves[0].latlng },
+                  ...datedMoves,
+                ])
+              : [];
           stations[s.id] = {
             id: s.id,
             name: String(s.name ?? 'Station'),
             renames: renames.length ? renames : undefined,
+            moves: allMoves.length > 1 ? allMoves : undefined,
             latlng: wrapLatLng([lat, lng]),
             openDate: typeof s.openDate === 'string' && s.openDate ? s.openDate : null,
             transferDate: typeof s.transferDate === 'string' && s.transferDate ? s.transferDate : null,
@@ -1215,7 +1328,7 @@ export default function App() {
           onToggleClosureSegment={toggleClosureSegment}
           onAddStation={addStation}
           onAddWaypoint={addWaypoint}
-          onDragStation={(id, latlng) => updateStation(id, { latlng })}
+          onDragStation={dragStation}
           onMoveWaypoint={moveWaypoint}
         />
 
@@ -1295,6 +1408,8 @@ export default function App() {
         onAddStationRename={addStationRename}
         onUpdateStationRename={updateStationRename}
         onDeleteStationRename={deleteStationRename}
+        onUpdateStationMoveDate={updateStationMoveDate}
+        onDeleteStationMove={deleteStationMove}
         onUpdateStopDate={updateStopDate}
         onUpdateTransferDate={updateTransferDate}
         onAddStationToActiveLine={addStationToActiveLine}

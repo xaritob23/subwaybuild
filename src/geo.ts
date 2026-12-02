@@ -1,7 +1,7 @@
 import type {
   AppState, ClosureDates, ClosureSegment, DisappearDelayMonths, LatLng, Line,
   LineNode, LineRename, MapEvent, NetworkClosure, SectionClosure, Station,
-  StationClosureScope, StationRename, StationStop, Transfer, WaypointNode, WPEvent,
+  StationClosureScope, StationMove, StationRename, StationStop, Transfer, WaypointNode, WPEvent,
 } from './types';
 
 export const DAY = 86_400_000;
@@ -188,6 +188,121 @@ export function stationRenamedAt(
   return false;
 }
 
+export interface StationPosition {
+  id: string;
+  /** null for the initial position (where the station was built) */
+  date: string | null;
+  ts: number | null;
+  latlng: LatLng;
+}
+
+/** Station positions in chronological order: undated origin first, then dated relocations. */
+export function sortStationMoves(moves: StationMove[]): StationMove[] {
+  const key = (m: StationMove) => (m.date === null ? -Infinity : parseDate(m.date) ?? Infinity);
+  return [...moves].sort((a, b) => {
+    const ka = key(a);
+    const kb = key(b);
+    return ka === kb ? 0 : ka < kb ? -1 : 1;
+  });
+}
+
+/** Valid station positions in chronological order; empty when the station never moved. */
+export function validStationMoves(st: Station): StationPosition[] {
+  if (!Array.isArray(st.moves) || !st.moves.length) return [];
+  let initial: StationPosition | null = null;
+  const dated: StationPosition[] = [];
+  for (const m of st.moves) {
+    if (!m || !Array.isArray(m.latlng) || m.latlng.length < 2) continue;
+    const lat = Number(m.latlng[0]);
+    const lng = Number(m.latlng[1]);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+    const latlng: LatLng = [lat, lng];
+    if (m.date === null) {
+      if (!initial) initial = { id: m.id, date: null, ts: null, latlng };
+      continue;
+    }
+    const ts = parseDate(m.date);
+    if (ts === null) continue;
+    dated.push({ id: m.id, date: m.date, ts, latlng });
+  }
+  if (!dated.length) return [];
+  dated.sort((a, b) => (a.ts as number) - (b.ts as number));
+  return [initial ?? { id: 'initial', date: null, ts: null, latlng: dated[0].latlng }, ...dated];
+}
+
+/**
+ * Station position at simulated time `time`.
+ * While the beat for one of its relocations is playing (`activeMoveTs`), the station
+ * glides from its previous position to the new one following `progress` (0..1).
+ */
+export function stationPositionAt(
+  st: Station,
+  time: number,
+  activeMoveTs?: number | null,
+  progress = 1,
+): LatLng {
+  const moves = validStationMoves(st);
+  if (!moves.length) return st.latlng;
+  let idx = 0;
+  for (let i = 1; i < moves.length; i++) {
+    if ((moves[i].ts as number) <= time) idx = i;
+    else break;
+  }
+  const cur = moves[idx].latlng;
+  if (idx > 0 && activeMoveTs != null && progress < 1 && moves[idx].ts === activeMoveTs) {
+    return lerpLL(moves[idx - 1].latlng, cur, smoothstep(progress));
+  }
+  return cur;
+}
+
+/** True if `st` takes a new position at exact timestamp `actionTs`. */
+export function stationRelocatedAt(st: Station, actionTs: number | null): boolean {
+  if (actionTs === null) return false;
+  const moves = validStationMoves(st);
+  for (let i = 1; i < moves.length; i++) {
+    if (moves[i].ts === actionTs) {
+      const from = moves[i - 1].latlng;
+      const to = moves[i].latlng;
+      return from[0] !== to[0] || from[1] !== to[1];
+    }
+  }
+  return false;
+}
+
+/**
+ * Record a station drop. A dated drop adds (or updates) the position keyframe for that date;
+ * a blank date only updates the latest known position without adding an event.
+ * `origin` is the position before this drag — it becomes the initial position of the history.
+ */
+export function recordStationPosition(
+  st: Station,
+  latlng: LatLng,
+  date: string | null,
+  origin?: LatLng,
+): Station {
+  const valid = validStationMoves(st).map((m) => ({ id: m.id, date: m.date, latlng: m.latlng }));
+  const kept: StationMove[] = valid.length
+    ? valid
+    : [{ id: genId(), date: null, latlng: origin ?? st.latlng }];
+  // Keep entries whose date is being retyped in the inspector (invalid for now).
+  const pending: StationMove[] = (Array.isArray(st.moves) ? st.moves : []).filter(
+    (m) => m && m.date !== null && valid.every((v) => v.id !== m.id),
+  );
+  const ts = parseDate(date);
+  if (ts === null) {
+    kept[kept.length - 1].latlng = latlng;
+  } else {
+    let index = kept.length - 1;
+    while (index >= 1 && parseDate(kept[index].date) !== ts) index--;
+    const last = kept[kept.length - 1].latlng;
+    const unchanged = last[0] === latlng[0] && last[1] === latlng[1];
+    if (index >= 1) kept[index].latlng = latlng;
+    else if (!unchanged) kept.push({ id: genId(), date: date as string, latlng });
+  }
+  if (kept.length === 1 && !pending.length) return { ...st, latlng, moves: undefined };
+  return { ...st, latlng, moves: sortStationMoves([...kept, ...pending]) };
+}
+
 /** Sort waypoint events chronologically (undated first). */
 export function sortWPEvents(events: WPEvent[]): WPEvent[] {
   return [...events].sort((a, b) => {
@@ -308,7 +423,11 @@ export function wpPositionAt(
 }
 
 export function nodePos(n: LineNode, state: AppState, t?: number): LatLng | null {
-  if (n.type === 'station') return state.stations[n.id]?.latlng ?? null;
+  if (n.type === 'station') {
+    const st = state.stations[n.id];
+    if (!st) return null;
+    return t === undefined ? st.latlng : stationPositionAt(st, t);
+  }
   return t === undefined ? n.latlng : wpPositionAt(n, t);
 }
 
@@ -329,6 +448,9 @@ type Opening = number | null;
 interface ServiceSchedule {
   lines: Map<string, Opening>;
   stations: Map<string, Opening>;
+  /** natural start = latest of line opening, station opening and per-stop date */
+  naturalStops: Map<string, Map<string, Opening>>;
+  /** effective start: additional lines can be held back by the station's transfer opening date */
   stops: Map<string, Map<string, Opening>>;
   interchanges: Map<string, Opening>;
 }
@@ -343,13 +465,16 @@ const firstService = (memberships?: Map<string, Opening>): Opening => {
   return dates.length && dates.every((date): date is number => date !== null) ? Math.min(...dates) : null;
 };
 
+const byOpening = (a: Opening, b: Opening): number =>
+  a === b ? 0 : a === null ? -1 : b === null ? 1 : a - b;
+
 const schedules = new WeakMap<AppState, ServiceSchedule>();
 
 function scheduleFor(state: AppState): ServiceSchedule {
   const cached = schedules.get(state);
   if (cached) return cached;
   const lines = new Map<string, Opening>();
-  const stops = new Map<string, Map<string, Opening>>();
+  const naturalStops = new Map<string, Map<string, Opening>>();
   const stations = new Map(Object.values(state.stations).map((st) => [st.id, parseDate(st.openDate)] as const));
 
   for (const line of Object.values(state.lines)) {
@@ -360,23 +485,39 @@ function scheduleFor(state: AppState): ServiceSchedule {
     lines.set(line.id, opening);
     members.forEach((node, i) => {
       const service = latestOpening(opening, localDates[i]);
-      const entries = stops.get(node.id) ?? new Map<string, Opening>();
+      const entries = naturalStops.get(node.id) ?? new Map<string, Opening>();
       const existing = entries.get(line.id);
       entries.set(line.id, existing === undefined ? service : existing === null || service === null ? null : Math.min(existing, service));
-      stops.set(node.id, entries);
+      naturalStops.set(node.id, entries);
     });
   }
 
   for (const [id, opening] of stations) {
-    if (opening === null) stations.set(id, firstService(stops.get(id)));
+    if (opening === null) stations.set(id, firstService(naturalStops.get(id)));
   }
+  // An explicit transfer opening date holds back every line after the first one:
+  // until the transfer opens, the other lines do not reach this station at all.
+  const stops = new Map<string, Map<string, Opening>>();
   const interchanges = new Map<string, Opening>();
-  for (const [id, memberships] of stops) {
-    if (memberships.size < 2) continue;
-    const dates = [...memberships.values()].sort((a, b) => a === b ? 0 : a === null ? -1 : b === null ? 1 : a - b);
-    interchanges.set(id, latestOpening(dates[1], parseDate(state.stations[id].transferDate)));
+  for (const [id, natural] of naturalStops) {
+    if (natural.size < 2) {
+      stops.set(id, new Map(natural));
+      continue;
+    }
+    const sorted = [...natural.values()].sort(byOpening);
+    const transferTs = parseDate(state.stations[id]?.transferDate);
+    interchanges.set(id, latestOpening(sorted[1], transferTs));
+    const first = sorted[0];
+    const effective = new Map<string, Opening>();
+    for (const [lineId, start] of natural) {
+      effective.set(
+        lineId,
+        transferTs === null || start === first ? start : latestOpening(start, transferTs),
+      );
+    }
+    stops.set(id, effective);
   }
-  const schedule = { lines, stations, stops, interchanges };
+  const schedule = { lines, stations, naturalStops, stops, interchanges };
   // The editor replaces project state instead of mutating it between frames.
   schedules.set(state, schedule);
   return schedule;
@@ -399,6 +540,28 @@ export function stopStartedAt(lineId: string, sid: string, state: AppState, time
 export function interchangeStartedAt(sid: string, state: AppState, time: number): boolean {
   const start = scheduleFor(state).interchanges.get(sid);
   return start !== undefined && (start === null || start <= time);
+}
+
+/** When a line would start serving a station from the dates alone (no transfer delay). */
+export function stopNaturalStart(lineId: string, sid: string, state: AppState): Opening {
+  return scheduleFor(state).naturalStops.get(sid)?.get(lineId) ?? null;
+}
+
+/** When a line actually starts serving a station (after any transfer delay). */
+export function stopEffectiveStart(lineId: string, sid: string, state: AppState): Opening {
+  return scheduleFor(state).stops.get(sid)?.get(lineId) ?? null;
+}
+
+/** When the station becomes an interchange, taking its transfer opening date into account. */
+export function interchangeEffectiveDate(sid: string, state: AppState): Opening {
+  return scheduleFor(state).interchanges.get(sid) ?? null;
+}
+
+/** When the station would become an interchange from the line dates alone. */
+export function interchangeNaturalDate(sid: string, state: AppState): Opening {
+  const natural = scheduleFor(state).naturalStops.get(sid);
+  if (!natural || natural.size < 2) return null;
+  return [...natural.values()].sort(byOpening)[1];
 }
 
 export function linesOfStation(state: AppState, sid: string, time?: number): string[] {
@@ -846,9 +1009,14 @@ export function summarizeNetworkClosure(
   }
 
   const points: LatLng[] = [];
-  stationIds.forEach((sid) => {
+  const positionOf = (sid: string): LatLng | null => {
     const st = state.stations[sid];
-    if (st) points.push(st.latlng);
+    if (!st) return null;
+    return time === undefined ? st.latlng : stationPositionAt(st, time);
+  };
+  stationIds.forEach((sid) => {
+    const p = positionOf(sid);
+    if (p) points.push(p);
   });
   segments.forEach((seg) => {
     const line = state.lines[seg.lineId];
@@ -868,8 +1036,8 @@ export function summarizeNetworkClosure(
     });
   }
   const highlightPts = [...highlightStationSet]
-    .map((id) => state.stations[id]?.latlng)
-    .filter((p): p is LatLng => Boolean(p));
+    .map((id) => positionOf(id))
+    .filter((p): p is LatLng => p !== null);
 
   return {
     title,
@@ -1116,16 +1284,19 @@ export function deriveEvents(state: AppState): MapEvent[] {
     appendClosureEvents(
       evs,
       st,
-      (time) => ({
-        id: `station_${st.id}`,
-        title: stationNameAt(st, time),
-        detail: stationClosureScope(st) === 'adjacent' ? 'Station and adjacent tracks' : 'Station only',
-        stationId: st.id,
-        lineId: firstLine?.id,
-        color,
-        points: [st.latlng],
-        highlightPts: [st.latlng],
-      }),
+      (time) => {
+        const pos = stationPositionAt(st, time);
+        return {
+          id: `station_${st.id}`,
+          title: stationNameAt(st, time),
+          detail: stationClosureScope(st) === 'adjacent' ? 'Station and adjacent tracks' : 'Station only',
+          stationId: st.id,
+          lineId: firstLine?.id,
+          color,
+          points: [pos],
+          highlightPts: [pos],
+        };
+      },
       (time) => stationClosedAt(st.id, state, time),
     );
 
@@ -1140,8 +1311,8 @@ export function deriveEvents(state: AppState): MapEvent[] {
         kind: 'station',
         title: stationNameAt(st, d),
         detail: lineDetail ? `${lineDetail} | Station opened` : 'Station opened',
-        latlng: st.latlng,
-        highlightPts: [st.latlng],
+        latlng: stationPositionAt(st, d),
+        highlightPts: [stationPositionAt(st, d)],
         lineId: ready[0]?.id,
         stationId: st.id,
         color: ready[0]?.bg ?? '#888',
@@ -1166,8 +1337,8 @@ export function deriveEvents(state: AppState): MapEvent[] {
             kind: 'rename',
             title: `${prevName} → ${r.name}`,
             detail: lineDetail ? `${lineDetail} | Station renamed` : 'Station renamed',
-            latlng: st.latlng,
-            highlightPts: [st.latlng],
+            latlng: stationPositionAt(st, r.ts),
+            highlightPts: [stationPositionAt(st, r.ts)],
             stationId: st.id,
             lineId: ready[0]?.id ?? firstLine?.id,
             color: ready[0]?.bg ?? color,
@@ -1175,6 +1346,34 @@ export function deriveEvents(state: AppState): MapEvent[] {
         }
         prevName = r.name;
       }
+    }
+
+    // Station relocations
+    const positions = validStationMoves(st);
+    for (let i = 1; i < positions.length; i++) {
+      const moveTs = positions[i].ts as number;
+      const from = positions[i - 1].latlng;
+      const to = positions[i].latlng;
+      if (from[0] === to[0] && from[1] === to[1]) continue;
+      if (effOpen !== null && moveTs <= effOpen) continue;
+      const ready = linesOfStation(state, st.id, moveTs)
+        .map((id) => state.lines[id])
+        .filter(Boolean);
+      const lineDetail = ready.map((l) => lineIdentityAt(l, moveTs).displayName).join(' / ');
+      evs.push({
+        id: `ev_move_${st.id}_${positions[i].id}`,
+        date: positions[i].date as string,
+        ts: moveTs,
+        kind: 'relocate',
+        title: `${stationNameAt(st, moveTs)}: relocated`,
+        detail: lineDetail ? `${lineDetail} | Station relocated` : 'Station relocated',
+        latlng: to,
+        focusPoints: [from, to],
+        highlightPts: [to],
+        stationId: st.id,
+        lineId: ready[0]?.id ?? firstLine?.id,
+        color: ready[0]?.bg ?? color,
+      });
     }
 
     const entries = Array.from(scheduleFor(state).stops.get(st.id) ?? []);
@@ -1189,8 +1388,8 @@ export function deriveEvents(state: AppState): MapEvent[] {
         kind: 'transfer',
         title: `${stationNameAt(st, interchange)}: transfer opens`,
         detail: ready.map((line) => lineIdentityAt(line, interchange).displayName).join(' / '),
-        latlng: st.latlng,
-        highlightPts: [st.latlng],
+        latlng: stationPositionAt(st, interchange),
+        highlightPts: [stationPositionAt(st, interchange)],
         stationId: st.id,
         lineId: newLine?.id,
         color: newLine?.bg ?? color,
@@ -1210,8 +1409,8 @@ export function deriveEvents(state: AppState): MapEvent[] {
         kind: 'station',
         title: `${stationNameAt(st, time)}: service begins`,
         detail: newLines.map((line) => lineIdentityAt(line, time).displayName).join(' / '),
-        latlng: st.latlng,
-        highlightPts: [st.latlng],
+        latlng: stationPositionAt(st, time),
+        highlightPts: [stationPositionAt(st, time)],
         stationId: st.id,
         lineId: newLines[0].id,
         color: newLines[0].bg,
@@ -1231,9 +1430,9 @@ export function deriveEvents(state: AppState): MapEvent[] {
       kind: 'transfer',
       title: `${stationNameAt(a, time)} to ${stationNameAt(b, time)}`,
       detail: 'Transfer passage opens',
-      latlng: centroid([a.latlng, b.latlng]),
-      focusPoints: [a.latlng, b.latlng],
-      highlightPts: [a.latlng, b.latlng],
+      latlng: centroid([stationPositionAt(a, time), stationPositionAt(b, time)]),
+      focusPoints: [stationPositionAt(a, time), stationPositionAt(b, time)],
+      highlightPts: [stationPositionAt(a, time), stationPositionAt(b, time)],
       color: '#465764',
     });
   }
@@ -1329,6 +1528,11 @@ export function allPoints(state: AppState): LatLng[] {
   Object.values(state.stations).forEach((s) => {
     if (Array.isArray(s.latlng) && Number.isFinite(s.latlng[0]) && Number.isFinite(s.latlng[1])) {
       pts.push(s.latlng);
+    }
+    if (Array.isArray(s.moves)) {
+      s.moves.forEach((m) => {
+        if (m && Array.isArray(m.latlng)) pts.push(m.latlng);
+      });
     }
   });
   Object.values(state.lines).forEach((l) =>

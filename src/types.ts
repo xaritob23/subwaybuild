@@ -70,10 +70,19 @@ export interface NetworkClosure extends ClosureDates {
   segments: ClosureSegment[];
 }
 
+export interface StationMove {
+  id: string;
+  /** null = initial position (where the station was built); otherwise 'YYYY-MM-DD' when it took this position */
+  date: string | null;
+  latlng: LatLng;
+}
+
 export interface Station extends ClosureDates {
   id: string;
   name: string;
   renames?: StationRename[];
+  /** Dated relocations; `latlng` always holds the current (latest) position */
+  moves?: StationMove[];
   latlng: LatLng;
   /** 'YYYY-MM-DD' or null */
   openDate: string | null;
@@ -117,6 +126,7 @@ export type EventKind =
   | 'line'
   | 'transfer'
   | 'rename'
+  | 'relocate'
   | 'wpmove'
   | 'close'
   | 'reopen';

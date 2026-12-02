@@ -15,6 +15,8 @@ import {
   stationClosureOpacity,
   stationEffectiveDate,
   stationNameAt,
+  stationPositionAt,
+  stationRelocatedAt,
   stationRenamedAt,
   stationVanishedAt,
   stationVisibleAt,
@@ -320,7 +322,9 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     // Ghost of the previous alignment during a route realignment
     if (hasActiveWpMove && actionTs !== null) {
       const oldPts: LatLng[] = subNodes.map((n) =>
-        n.type === 'station' ? state.stations[n.id].latlng : wpPositionAt(n, actionTs - 1),
+        n.type === 'station'
+          ? stationPositionAt(state.stations[n.id], actionTs - 1)
+          : wpPositionAt(n, actionTs - 1),
       );
       const oldPath = line.smooth
         ? catmullRom(oldPts, closedLoop, STEPS)
@@ -345,7 +349,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
 
     const curPts: LatLng[] = subNodes.map((n) =>
       n.type === 'station'
-        ? state.stations[n.id].latlng
+        ? stationPositionAt(state.stations[n.id], simT, actionTs, actionProgress)
         : wpPositionAt(n, simT, actionTs, actionProgress),
     );
     const fullPath = line.smooth
@@ -473,8 +477,8 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
         linkedStations.add(tr.a);
         linkedStations.add(tr.b);
       }
-      const p1 = sx(projectLL(s1.latlng, view.zoom));
-      const p2 = sx(projectLL(s2.latlng, view.zoom));
+      const p1 = sx(projectLL(stationPositionAt(s1, simT, actionTs, actionProgress), view.zoom));
+      const p2 = sx(projectLL(stationPositionAt(s2, simT, actionTs, actionProgress), view.zoom));
       if (!onScreen(p1) && !onScreen(p2)) return;
       ctx.beginPath();
       ctx.moveTo(p1.x, p1.y);
@@ -515,6 +519,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     scale: number;
     isNew: boolean;
     isRenamed: boolean;
+    isRelocated: boolean;
     closed: boolean;
     traceOpacity: number;
   }[] = [];
@@ -526,21 +531,23 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const traceOpacity = closed ? stationClosureOpacity(st.id, state, simT) : 1;
     if (closed && traceOpacity <= 0) return;
     if (!closed) openStationCount++;
-    const pt = sx(projectLL(st.latlng, view.zoom));
+    const pos = stationPositionAt(st, simT, actionTs, actionProgress);
+    const pt = sx(projectLL(pos, view.zoom));
     if (!onScreen(pt)) return;
     const eff = stationEffectiveDate(st.id, state);
     const isNew = actionTs !== null && (eff === actionTs || (!closed && stationClosedAt(st.id, state, actionTs - 1)));
     const isRenamed = stationRenamedAt(st, state, actionTs);
+    const isRelocated = stationRelocatedAt(st, actionTs);
     const scale = isNew && actionProgress < 1 ? Math.max(0.05, easeOutBack(actionProgress)) : 1;
-    drawnStations.push({ st, pt, scale, isNew, isRenamed, closed, traceOpacity });
+    drawnStations.push({ st, pt, scale, isNew, isRenamed, isRelocated, closed, traceOpacity });
   });
 
-  drawnStations.forEach(({ st, pt, scale, isNew, isRenamed, closed, traceOpacity }) => {
+  drawnStations.forEach(({ st, pt, scale, isNew, isRenamed, isRelocated, closed, traceOpacity }) => {
     const lids = linesOfStation(state, st.id, simT).filter((id) => !closureActiveAt(state.lines[id], simT));
     const hasTransfer = (lids.length > 1 && interchangeStartedAt(st.id, state, simT)) || linkedStations.has(st.id);
     const r = 7.8 * vs * scale;
 
-    if ((isNew || isRenamed) && actionProgress < 1) {
+    if ((isNew || isRenamed || isRelocated) && actionProgress < 1) {
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, r + 28 * actionProgress * vs, 0, Math.PI * 2);
       ctx.strokeStyle = lids.length ? state.lines[lids[0]]?.bg ?? '#0b5fd1' : '#0b5fd1';
@@ -602,7 +609,8 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     ctx.font = `600 ${fontPx}px system-ui, sans-serif`;
     const sortedForLabels = [...drawnStations].sort(
       (a, b) =>
-        Number(b.isNew || b.isRenamed) - Number(a.isNew || a.isRenamed) ||
+        Number(b.isNew || b.isRenamed || b.isRelocated) -
+          Number(a.isNew || a.isRenamed || a.isRelocated) ||
         Number(a.closed) - Number(b.closed),
     );
     const placedBoxes: { x0: number; y0: number; x1: number; y1: number }[] = [];
@@ -647,6 +655,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       fb.kind === 'station' ? '🚉'
       : fb.kind === 'line' ? '🚇'
       : fb.kind === 'rename' ? '🏷️'
+      : fb.kind === 'relocate' ? '📍'
       : fb.kind === 'wpmove' ? '🛠️'
       : fb.kind === 'close' ? '🚧'
       : fb.kind === 'reopen' ? '🔓'

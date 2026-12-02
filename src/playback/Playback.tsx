@@ -24,6 +24,7 @@ const KIND_ICON: Record<TimelineBeat['kind'], string> = {
   line: '🚇',
   transfer: '⇄',
   rename: '🏷️',
+  relocate: '📍',
   wpmove: '🛠️',
   close: '🚧',
   reopen: '🔓',

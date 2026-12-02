@@ -12,13 +12,18 @@ import type {
 import {
   countWaypointMoves,
   fmtDate,
+  interchangeEffectiveDate,
+  interchangeNaturalDate,
   lineEffectiveDate,
   lineIdentityAt,
   parseDate,
   readClosurePeriod,
+  sortStationMoves,
   stationEffectiveDate,
   stationNameAt,
   stepIsoDate,
+  stopEffectiveStart,
+  stopNaturalStart,
 } from '../geo';
 import {
   ClosureDateFields,
@@ -73,6 +78,8 @@ export interface PanelProps {
     patch: { date?: string; name?: string },
   ) => void;
   onDeleteStationRename: (stationId: string, renameId: string) => void;
+  onUpdateStationMoveDate: (stationId: string, moveId: string, date: string) => void;
+  onDeleteStationMove: (stationId: string, moveId: string) => void;
   onUpdateStopDate: (lineId: string, stationId: string, date: string | null) => void;
   onUpdateTransferDate: (id: string, date: string | null) => void;
   onAddStationToActiveLine: (sid: string) => void;
@@ -178,6 +185,16 @@ export default function Panel(props: PanelProps) {
     .filter((line) => line.nodes.some((node) => node.type === 'station' && node.id === selStation.id)) : [];
   const stationTransfers = selStation ? Object.values(state.transfers ?? {})
     .filter((transfer) => transfer.a === selStation.id || transfer.b === selStation.id) : [];
+  const stationMoves = selStation ? sortStationMoves(selStation.moves ?? []) : [];
+  const transferInfo = selStation
+    ? (() => {
+        const explicit = parseDate(selStation.transferDate);
+        const natural = interchangeNaturalDate(selStation.id, state);
+        const effective = interchangeEffectiveDate(selStation.id, state);
+        const tooEarly = explicit !== null && natural !== null && natural > explicit;
+        return { explicit, natural, effective, tooEarly };
+      })()
+    : null;
 
   return (
     <div
@@ -274,12 +291,12 @@ export default function Panel(props: PanelProps) {
               checked={recordWaypointMoves}
               onChange={(e) => props.setRecordWaypointMoves(e.target.checked)}
             />
-            Record waypoint moves
+            Record moves (waypoints &amp; stations)
           </label>
           <p className="mt-1.5 text-[10px] leading-snug text-[var(--text-2)]">
             {recordWaypointMoves
-              ? 'New stations and waypoint moves use the event date.'
-              : 'Waypoint drags affect only the editor. The animation history stays unchanged.'}
+              ? 'Dragged waypoints and stations get a dated keyframe on the event date.'
+              : 'Drags affect only the editor. The animation keeps every recorded keyframe.'}
           </p>
         </div>
 
@@ -784,39 +801,163 @@ export default function Panel(props: PanelProps) {
                 )}
               </div>
 
+              {/* Station location history (dated relocations) */}
+              <div className="border-t border-[var(--border)] pt-2">
+                <span className="text-[11px] font-semibold text-[var(--text)]">
+                  📍 Location history
+                </span>
+                {stationMoves.length === 0 ? (
+                  <p className="mt-1 text-[10px] leading-snug text-[var(--text-2)]">
+                    No relocations recorded. Set an <b>Event date</b> and drag the station on the
+                    map to record where it moved — the animation glides it there on that date.
+                  </p>
+                ) : (
+                  <div className="mt-1.5 space-y-1.5">
+                    {stationMoves.map((m, idx) => {
+                      const isInitial = m.date === null;
+                      const no = isInitial
+                        ? 0
+                        : stationMoves.slice(0, idx + 1).filter((x) => x.date !== null).length;
+                      return (
+                        <div
+                          key={m.id}
+                          className="flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--panel)] px-2 py-1"
+                        >
+                          <span className="w-11 flex-shrink-0 text-[10px] font-semibold text-[var(--text-2)]">
+                            {isInitial ? 'Origin' : `Move ${no}`}
+                          </span>
+                          {isInitial ? (
+                            <span className="min-w-0 flex-1 text-[10px] text-[var(--text-2)]">
+                              position at opening
+                            </span>
+                          ) : (
+                            <input
+                              type="date"
+                              aria-label={`Relocation ${no} date`}
+                              className="min-w-0 flex-1 rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
+                              value={m.date ?? ''}
+                              onChange={(e) =>
+                                props.onUpdateStationMoveDate(selStation.id, m.id, e.target.value)
+                              }
+                            />
+                          )}
+                          <span className="flex-shrink-0 font-mono text-[10px] tabular-nums text-[var(--text)]">
+                            {m.latlng[0].toFixed(4)}, {m.latlng[1].toFixed(4)}
+                          </span>
+                          {!isInitial && (
+                            <button
+                              type="button"
+                              aria-label={`Remove relocation ${no}`}
+                              onClick={() => props.onDeleteStationMove(selStation.id, m.id)}
+                              className="px-1 text-xs font-bold text-[var(--danger)]"
+                              title="Remove this relocation"
+                            >
+                              ×
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                {stationMoves.length > 0 && !recordWaypointMoves && (
+                  <p className="mt-1 text-[10px] text-[var(--warning)]">
+                    Move recording is off: drags change only the editor position.
+                  </p>
+                )}
+              </div>
+
               <div className="flex flex-wrap items-center gap-1">
                 {stationLines.map((l) => (
-                    <span
-                      key={l.id}
-                      className="flex h-5 w-5 items-center justify-center rounded-full text-[9px] font-bold"
-                      style={{ background: l.bg, color: l.fg }}
-                    >
-                      {l.label}
-                    </span>
-                  ))}
+                  <span
+                    key={l.id}
+                    className="flex h-5 w-5 items-center justify-center rounded-full text-[9px] font-bold"
+                    style={{ background: l.bg, color: l.fg }}
+                  >
+                    {lineIdentityAt(l).label}
+                  </span>
+                ))}
               </div>
-              {(activeStop || stationLines.length > 1 || stationTransfers.length > 0) && (
-                <details className="border-t border-[var(--border)] pt-2 text-[11px]">
-                  <summary className="cursor-pointer font-semibold">Service and transfers</summary>
+              {stationLines.length > 0 && (
+                <details className="border-t border-[var(--border)] pt-2 text-[11px]" open={stationLines.length > 1}>
+                  <summary className="cursor-pointer font-semibold">
+                    {stationLines.length > 1 ? '⇄ Service and transfer' : 'Service by line'}
+                  </summary>
                   <div className="mt-2 space-y-2">
-                    {activeLine && activeStop && (
-                      <label className="block text-[10px] text-[var(--text-2)]">
-                        Service start on Line {activeLine.label}
-                        <input type="date" className={inputCls + ' mt-0.5'} value={activeStop.openDate ?? ''}
-                          onChange={(e) => props.onUpdateStopDate(activeLine.id, selStation.id, e.target.value || null)} />
-                      </label>
-                    )}
-                    {stationLines.length > 1 && (
-                      <div>
+                    {stationLines.map((line, idx) => {
+                      const stop = line.nodes.find(
+                        (n): n is StationStop => n.type === 'station' && n.id === selStation.id,
+                      );
+                      const natural = stopNaturalStart(line.id, selStation.id, state);
+                      const effective = stopEffectiveStart(line.id, selStation.id, state);
+                      const held = natural !== effective;
+                      const lineId = lineIdentityAt(line);
+                      return (
+                        <div key={line.id}>
+                          <label className="block text-[10px] text-[var(--text-2)]">
+                            <span
+                              className="mr-1 inline-flex h-4 w-4 items-center justify-center rounded-full align-middle text-[9px] font-bold"
+                              style={{ background: line.bg, color: line.fg }}
+                            >
+                              {lineId.label}
+                            </span>
+                            {lineId.displayName} — serves this station from
+                            <input
+                              type="date"
+                              aria-label={`Service start on line ${idx + 1} of ${stationLines.length}`}
+                              className={inputCls + ' mt-0.5'}
+                              value={stop?.openDate ?? ''}
+                              onChange={(e) =>
+                                props.onUpdateStopDate(line.id, selStation.id, e.target.value || null)
+                              }
+                            />
+                          </label>
+                          <p className="mt-0.5 text-[10px] text-[var(--text-2)]">
+                            {effective === null
+                              ? 'In service from the start'
+                              : `In service from ${fmtDate(effective)}`}
+                            {held ? ' · held until the transfer opens' : ''}
+                          </p>
+                        </div>
+                      );
+                    })}
+                    {stationLines.length > 1 && transferInfo && (
+                      <div className="rounded border border-[var(--accent)] bg-[var(--accent-soft)] p-2">
                         <label className="block text-[10px] text-[var(--text-2)]">
-                          Transfer opening date
-                          <input type="date" className={inputCls + ' mt-0.5'} value={selStation.transferDate ?? ''}
+                          ⇄ Transfer opening date
+                          <input
+                            type="date"
+                            aria-label="Transfer opening date"
+                            className={inputCls + ' mt-0.5'}
+                            value={selStation.transferDate ?? ''}
                             aria-describedby="transfer-date-help"
-                            onChange={(e) => props.onUpdateStation(selStation.id, { transferDate: e.target.value || null })} />
+                            onChange={(e) =>
+                              props.onUpdateStation(selStation.id, {
+                                transferDate: e.target.value || null,
+                              })
+                            }
+                          />
                         </label>
-                        <p id="transfer-date-help" className="mt-1 text-[10px] text-[var(--text-2)]">
-                          Blank: the transfer opens when a second line serves this station.
+                        <p
+                          id="transfer-date-help"
+                          className="mt-1 text-[10px] leading-snug text-[var(--text-2)]"
+                        >
+                          Blank: opens when a second line starts serving this station. A later date
+                          holds back the other lines until the transfer opens.
                         </p>
+                        <p className="mt-1 text-[10px] font-semibold text-[var(--text)]">
+                          Transfer opens:{' '}
+                          {transferInfo.effective === null
+                            ? 'from the start'
+                            : fmtDate(transferInfo.effective)}
+                          {transferInfo.explicit === null ? ' (automatic)' : ''}
+                        </p>
+                        {transferInfo.tooEarly && transferInfo.natural !== null && (
+                          <p className="mt-0.5 text-[10px] text-[var(--warning)]">
+                            The second line only reaches this station on {fmtDate(transferInfo.natural)} —
+                            the transfer cannot open earlier.
+                          </p>
+                        )}
                       </div>
                     )}
                     {stationTransfers.map((transfer) => (

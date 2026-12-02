@@ -7,6 +7,7 @@ import {
   linePath,
   sameClosureSegment,
   stationNameAt,
+  validStationMoves,
   wrapLatLng,
 } from '../geo';
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
@@ -51,7 +52,8 @@ export interface MapViewProps {
   onToggleClosureSegment: (segment: ClosureSegment) => void;
   onAddStation: (latlng: LatLng, insertAfter: number) => void;
   onAddWaypoint: (latlng: LatLng, insertAfter: number) => void;
-  onDragStation: (id: string, latlng: LatLng) => void;
+  /** `origin` is the station position before the drag that ended with this commit */
+  onDragStation: (id: string, latlng: LatLng, commit: boolean, origin?: LatLng) => void;
   onMoveWaypoint: (lineId: string, wpId: string, latlng: LatLng, commit: boolean) => void;
 }
 
@@ -120,6 +122,8 @@ export default function MapView(props: MapViewProps) {
   const wpHistoryLayer = useRef<L.Polyline | null>(null);
   const stMarkers = useRef(new Map<string, L.Marker>());
   const wpMarkers = useRef(new Map<string, L.Marker>());
+  const stHistoryLayer = useRef<L.LayerGroup | null>(null);
+  const stationDragOrigin = useRef<{ id: string; latlng: LatLng } | null>(null);
   const previewRef = useRef<L.Polyline | null>(null);
   const draggedMarker = useRef<L.Marker | null>(null);
   const propsRef = useRef(props);
@@ -243,6 +247,8 @@ export default function MapView(props: MapViewProps) {
       transferLayers.current = [];
       wpHistoryLayer.current = null;
       stMarkers.current.clear();
+      stHistoryLayer.current = null;
+      stationDragOrigin.current = null;
       wpMarkers.current.clear();
       previewRef.current = null;
       draggedMarker.current = null;
@@ -445,6 +451,10 @@ export default function MapView(props: MapViewProps) {
     const map = mapRef.current;
     if (!map) return;
     const { stations, lines, transfers } = props.state;
+    if (stHistoryLayer.current) {
+      map.removeLayer(stHistoryLayer.current);
+      stHistoryLayer.current = null;
+    }
     const lineOf: Record<string, string[]> = {};
     Object.values(lines).forEach((l) =>
       l.nodes.forEach((n) => {
@@ -465,6 +475,7 @@ export default function MapView(props: MapViewProps) {
       if (!m) {
         const el = document.createElement('div');
         el.className = 'sdot';
+        el.dataset.stationId = st.id;
         const icon = L.divIcon({
           html: el,
           className: '',
@@ -473,6 +484,12 @@ export default function MapView(props: MapViewProps) {
         });
         m = L.marker(st.latlng, { icon, draggable: true, zIndexOffset: 200 });
         trackDrag(m);
+        m.on('dragstart', () => {
+          stationDragOrigin.current = {
+            id: st.id,
+            latlng: propsRef.current.state.stations[st.id]?.latlng ?? st.latlng,
+          };
+        });
         m.addTo(map);
         stMarkers.current.set(st.id, m);
         m.on('click', (ev) => {
@@ -484,10 +501,22 @@ export default function MapView(props: MapViewProps) {
           propsRef.current.onSelectWaypoint(null);
           propsRef.current.onSelectStation(st.id);
         });
-        m.on('drag dragend', (ev) => {
+        m.on('drag', (ev) => {
           if (propsRef.current.closureSelection) return;
           const ll = (ev.target as L.Marker).getLatLng().wrap();
-          propsRef.current.onDragStation(st.id, wrapLatLng([ll.lat, ll.lng]));
+          propsRef.current.onDragStation(st.id, wrapLatLng([ll.lat, ll.lng]), false);
+        });
+        m.on('dragend', (ev) => {
+          if (propsRef.current.closureSelection) return;
+          const ll = (ev.target as L.Marker).getLatLng().wrap();
+          const origin = stationDragOrigin.current;
+          propsRef.current.onDragStation(
+            st.id,
+            wrapLatLng([ll.lat, ll.lng]),
+            true,
+            origin && origin.id === st.id ? origin.latlng : undefined,
+          );
+          stationDragOrigin.current = null;
         });
         m.bindTooltip('', { direction: 'top', offset: [0, -10], opacity: 0.92 });
       }
@@ -527,6 +556,34 @@ export default function MapView(props: MapViewProps) {
         m.setTooltipContent(nameDisplay + (st.openDate ? ' · ' + st.openDate : ' · no date'));
       }
     });
+    // Trail of the selected station's recorded positions
+    const selSt = props.selectedStationId ? stations[props.selectedStationId] : undefined;
+    const selMoves = selSt ? validStationMoves(selSt) : [];
+    if (!pickingClosure && selSt && selMoves.length > 1) {
+      const group = L.layerGroup();
+      const color = lines[(lineOf[selSt.id] ?? [])[0]]?.bg || '#888';
+      L.polyline(selMoves.map((mv) => mv.latlng), {
+        color,
+        weight: 2,
+        opacity: 0.75,
+        dashArray: '4 5',
+        interactive: false,
+      }).addTo(group);
+      selMoves.slice(0, -1).forEach((mv) => {
+        L.circleMarker(mv.latlng, {
+          radius: 5,
+          color,
+          weight: 2,
+          opacity: 0.85,
+          dashArray: '3 3',
+          fillColor: '#ffffff',
+          fillOpacity: 0.9,
+          interactive: false,
+        }).addTo(group);
+      });
+      group.addTo(map);
+      stHistoryLayer.current = group;
+    }
     Array.from(stMarkers.current.entries()).forEach(([id, m]) => {
       if (!seen.has(id)) {
         map.removeLayer(m);

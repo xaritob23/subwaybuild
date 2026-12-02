@@ -37,7 +37,8 @@ const STEPS: Step[] = [
       <>The <b>Event date</b> field is the “current year” of your editing. Every new station receives it as its opening date.</>,
       <>Use the <b>+1m / +6m / +1y / +5y</b> buttons to move forward in time between sections, or enable <b>Auto-advance</b> so each new station is a few months later.</>,
       <>Set <b>Line opening date</b> in line settings to start a new line between existing stations on a later date. Its tracks grow into view when service starts.</>,
-      <>A shared station becomes an interchange once a second line serves it. In the station inspector, <b>Service and transfers</b> lets you set a stop's own service date or a later transfer opening date.</>,
+      <>A shared station only becomes an interchange when the second line reaches it. Open <b>⇄ Service and transfer</b> in the station inspector and set the <b>Transfer opening date</b>: until then the other lines do not go to the station. Each line's own service start can be set there too.</>,
+      <>To move a station, set an <b>Event date</b> and drag the station on the map. <b>📍 Location history</b> keeps every dated position; the animation glides the station (and its lines) there on that date.</>,
       <>In <b>🏷️ Name history (renames)</b> inside the station inspector (or <b>Edit line settings</b> for lines), add dated renames — the animation updates station labels, line badges, and the legend right on schedule.</>,
     ],
   },
@@ -47,7 +48,7 @@ const STEPS: Step[] = [
     points: [
       <>Switch to <b>+ Waypoint</b> and click the map to add invisible curve-control points between stations.</>,
       <>Set an <b>Event date</b> and drag the waypoint to record its position for that date. Other dates stay unchanged. In the video the track morphs to the new alignment on that date.</>,
-      <>Turn off <b>Record waypoint moves</b> to drag a point in the editor without changing any recorded position or the animation.</>,
+      <>Turn off <b>Record moves (waypoints &amp; stations)</b> to drag things in the editor without changing any recorded keyframe or the animation.</>,
       <>Click a waypoint to see its <b>route history</b>: edit the date of each keyframe or delete one.</>,
       <>Waypoints are never shown as points in the animation — only the track changes.</>,
     ],

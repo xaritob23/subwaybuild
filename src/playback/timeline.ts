@@ -8,6 +8,7 @@ import {
   fitZoom,
   lineIdentityAt,
   maxClosureVanishDate,
+  nodePos,
   parseDate,
   projectLL,
   stopStartedAt,
@@ -154,16 +155,14 @@ function collectBeatFramingPoints(
         if (posInOpen > 0) {
           const prevIdx = stIndices[posInOpen - 1];
           for (let k = prevIdx; k <= myNodeIdx; k++) {
-            const nd = line.nodes[k];
-            const p = nd.type === 'station' ? state.stations[nd.id]?.latlng : wpPositionAt(nd, ts);
+            const p = nodePos(line.nodes[k], state, ts);
             if (p) focusPts.push(p);
           }
         }
         if (posInOpen >= 0 && posInOpen < stIndices.length - 1) {
           const nextIdx = stIndices[posInOpen + 1];
           for (let k = myNodeIdx; k <= nextIdx; k++) {
-            const nd = line.nodes[k];
-            const p = nd.type === 'station' ? state.stations[nd.id]?.latlng : wpPositionAt(nd, ts);
+            const p = nodePos(line.nodes[k], state, ts);
             if (p) focusPts.push(p);
           }
         }
@@ -225,6 +224,14 @@ function summarizeBeat(
       kind: 'rename',
       title: `${evs.length} ${noun}`,
       detail: evs.slice(0, 3).map((e) => e.title).join(', ') + (evs.length > 3 ? '…' : ''),
+      color: evs[0].color,
+    };
+  }
+  if (kind === 'relocate' && evs.every((ev) => ev.kind === 'relocate')) {
+    return {
+      kind: 'relocate',
+      title: `${evs.length} stations relocated`,
+      detail: evs.slice(0, 3).map((e) => e.title).join(', '),
       color: evs[0].color,
     };
   }
