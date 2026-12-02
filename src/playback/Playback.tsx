@@ -1,52 +1,69 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { AppState } from '../types';
+import type { AppState, Appearance } from '../types';
 import { fmtDate, projectLL, unprojectLL } from '../geo';
 import { drawScene } from './render';
+import { buildTimeline, evaluateTimeline, type BuiltTimeline, type TimelineBeat, type View } from './timeline';
 import { recordCanvas, supportedVideoFormats, type VideoFormat, type VideoSession } from './video';
-import {
-  buildTimeline,
-  evaluateTimeline,
-  type BuiltTimeline,
-  type TimelineBeat,
-  type View,
-} from './timeline';
 
 interface Props {
   state: AppState;
   dark: boolean;
+  appearance: Appearance;
+  onAppearanceChange: (next: Appearance) => void;
   onClose: () => void;
   onAutoAssignDates: () => void;
   onHelp: () => void;
 }
 
 const KIND_ICON: Record<TimelineBeat['kind'], string> = {
-  station: '🚉',
-  line: '🚇',
-  transfer: '⇄',
-  rename: '🏷️',
-  relocate: '📍',
-  wpmove: '🛠️',
-  close: '🚧',
-  reopen: '🔓',
-  multi: '✨',
+  station: '🚉', line: '🚇', transfer: '⇄', rename: '🏷️', relocate: '📍',
+  wpmove: '🛠️', close: '🚧', reopen: '🔓', multi: '✨',
 };
 
+const TOOL_BTN = 'rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)] disabled:opacity-40 disabled:cursor-not-allowed';
+const APPEARANCE_MIN = 0.5;
+const APPEARANCE_MAX = 2.5;
+const APPEARANCE_STEP = 0.1;
+const clampAppearance = (v: number) => Math.round(Math.min(APPEARANCE_MAX, Math.max(APPEARANCE_MIN, v)) * 10) / 10;
+
 function fmtDuration(ms: number): string {
-  const totalSec = Math.max(0, Math.round(ms / 1000));
-  const m = Math.floor(totalSec / 60);
-  const s = totalSec % 60;
-  return `${m}:${String(s).padStart(2, '0')}`;
+  const total = Math.max(0, Math.round(ms / 1000));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 }
 
-export default function Playback({ state, dark, onClose, onAutoAssignDates, onHelp }: Props) {
+/** Range slider for a global appearance multiplier (0.5× … 2.5×). */
+function AppearanceSlider({ label, icon, value, onChange, disabled }: {
+  label: string; icon: string; value: number; onChange: (v: number) => void; disabled?: boolean;
+}) {
+  const pct = ((value - APPEARANCE_MIN) / (APPEARANCE_MAX - APPEARANCE_MIN)) * 100;
+  const id = `appearance-${label.replace(/\s+/g, '-').toLowerCase()}`;
+  return (
+    <label htmlFor={id} className="flex items-center gap-2 whitespace-nowrap text-xs text-[var(--text-2)]" title={`Adjust ${label.toLowerCase()} for the whole animation`}>
+      <span className="w-[15px] text-center" aria-hidden="true">{icon}</span>
+      <span className="w-[104px]">{label}</span>
+      <input
+        id={id}
+        type="range"
+        min={APPEARANCE_MIN}
+        max={APPEARANCE_MAX}
+        step={APPEARANCE_STEP}
+        value={value}
+        disabled={disabled}
+        onChange={(e) => onChange(clampAppearance(Number(e.target.value)))}
+        className="tl-range w-[88px]"
+        style={{ background: `linear-gradient(to right, var(--accent) ${pct}%, var(--switch-off) ${pct}%)` }}
+      />
+      <span className="w-[34px] text-right font-semibold tabular-nums text-[var(--text)]">{value.toFixed(1)}×</span>
+    </label>
+  );
+}
+
+export default function Playback({ state, dark, appearance, onAppearanceChange, onClose, onAutoAssignDates, onHelp }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
 
   const [canvasSize, setCanvasSize] = useState<{ w: number; h: number }>({ w: 960, h: 600 });
-  const timeline: BuiltTimeline = useMemo(
-    () => buildTimeline(state, canvasSize.w, canvasSize.h),
-    [state, canvasSize.w, canvasSize.h],
-  );
+  const timeline: BuiltTimeline = useMemo(() => buildTimeline(state, canvasSize.w, canvasSize.h), [state, canvasSize.w, canvasSize.h]);
 
   const [playing, setPlaying] = useState(true);
   const [recording, setRecording] = useState(false);
@@ -71,30 +88,19 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
   const sizeRef = useRef({ w: 0, h: 0 });
   const dragRef = useRef<{ startX: number; startY: number; baseView: View } | null>(null);
 
-  const liveRef = useRef({
-    state,
-    timeline,
-    dark,
-    showNames,
-    showMapBg,
-    showLegend,
-    speedMul,
-  });
-  liveRef.current = { state, timeline, dark, showNames, showMapBg, showLegend, speedMul };
+  const liveRef = useRef({ state, timeline, dark, showNames, showMapBg, showLegend, speedMul, appearance });
+  liveRef.current = { state, timeline, dark, showNames, showMapBg, showLegend, speedMul, appearance };
   manualViewRef.current = manualView;
 
   const stopRecording = () => recRef.current?.stop();
 
-  // Observe wrapper size so overview & beat framing always match real viewport
   useEffect(() => {
     const wrap = wrapRef.current;
     if (!wrap) return;
     const update = () => {
       const cw = wrap.clientWidth;
       const ch = wrap.clientHeight;
-      if (cw > 0 && ch > 0) {
-        setCanvasSize((prev) => (prev.w === cw && prev.h === ch ? prev : { w: cw, h: ch }));
-      }
+      if (cw > 0 && ch > 0) setCanvasSize((prev) => (prev.w === cw && prev.h === ch ? prev : { w: cw, h: ch }));
     };
     update();
     const ro = new ResizeObserver(update);
@@ -106,20 +112,16 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
   useEffect(() => {
     let raf = 0;
     let lastNow: number | null = null;
-
     const frame = (nowMs: number) => {
       raf = requestAnimationFrame(frame);
       const canvas = canvasRef.current;
       const wrap = wrapRef.current;
       if (!canvas || !wrap) return;
-
       const dtMs = lastNow === null ? 0 : Math.max(0, Math.min(64, nowMs - lastNow));
       lastNow = nowMs;
-
       const p = liveRef.current;
       const tl = p.timeline;
 
-      // 1. Ensure backing store matches wrapper dimensions FIRST
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       const cw = wrap.clientWidth;
       const ch = wrap.clientHeight;
@@ -128,12 +130,10 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
         canvas.width = Math.round(cw * dpr);
         canvas.height = Math.round(ch * dpr);
       }
-
       const w = sizeRef.current.w;
       const h = sizeRef.current.h;
       if (!w || !h) return;
 
-      // 2. Advance animation cursor uRef
       let reachedEnd = false;
       if (playingRef.current && tl.totalDurationMs > 0) {
         uRef.current += dtMs * p.speedMul;
@@ -145,34 +145,19 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
         }
       }
 
-      // 3. Evaluate deterministic camera & state at uRef
       const sample = evaluateTimeline(tl, uRef.current, w, h);
       lastAutoViewRef.current = sample.view;
       const activeView = manualViewRef.current ?? sample.view;
 
-      // 4. Draw frame
       const ctx = canvas.getContext('2d');
       if (ctx) {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        drawScene(
-          ctx,
-          {
-            w,
-            h,
-            dark: p.dark,
-            showMapBg: p.showMapBg,
-            showLegend: p.showLegend,
-            simT: sample.simT,
-            view: activeView,
-            focusBeat: sample.focusBeat,
-            focusAlpha: sample.focusAlpha,
-            actionProgress: sample.actionProgress,
-            actionTs: sample.actionTs,
-            showNames: p.showNames,
-            nowMs,
-          },
-          p.state,
-        );
+        drawScene(ctx, {
+          w, h, dark: p.dark, showMapBg: p.showMapBg, showLegend: p.showLegend,
+          simT: sample.simT, view: activeView, focusBeat: sample.focusBeat, focusAlpha: sample.focusAlpha,
+          actionProgress: sample.actionProgress, actionTs: sample.actionTs, showNames: p.showNames, nowMs,
+          stationScale: p.appearance.stationScale, lineWidth: p.appearance.lineWidth,
+        }, p.state);
       }
 
       const session = recRef.current;
@@ -181,13 +166,11 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
         if (reachedEnd) requestAnimationFrame(() => { if (recRef.current === session) session.stop(); });
       }
 
-      // 5. Throttled React UI update
       if (nowMs - lastUiRef.current > 80) {
         lastUiRef.current = nowMs;
         setUMs(uRef.current);
       }
     };
-
     raf = requestAnimationFrame(frame);
     return () => {
       cancelAnimationFrame(raf);
@@ -203,26 +186,16 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
     uRef.current = clamped;
     setUMs(clamped);
   };
-
   const togglePlay = () => {
     if (!timeline.totalDurationMs || recRef.current) return;
     if (!playingRef.current) {
-      // Re-attach to automatic camera when resuming playback
       setManualView(null);
-      if (uRef.current >= timeline.totalDurationMs - 20) {
-        uRef.current = 0;
-        setUMs(0);
-      }
+      if (uRef.current >= timeline.totalDurationMs - 20) { uRef.current = 0; setUMs(0); }
     }
     playingRef.current = !playingRef.current;
     setPlaying(playingRef.current);
   };
-
-  const jumpToBeat = (beat: TimelineBeat) => {
-    setManualView(null);
-    seekMs(beat.holdStartMs);
-  };
-
+  const jumpToBeat = (beat: TimelineBeat) => { setManualView(null); seekMs(beat.holdStartMs); };
   const stepBeat = (dir: -1 | 1) => {
     const { beats } = timeline;
     if (!beats.length) return;
@@ -233,16 +206,12 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
     } else {
       let prev: TimelineBeat | undefined;
       for (let i = beats.length - 1; i >= 0; i--) {
-        if (beats[i].holdStartMs < uRef.current - 300) {
-          prev = beats[i];
-          break;
-        }
+        if (beats[i].holdStartMs < uRef.current - 300) { prev = beats[i]; break; }
       }
       seekMs(prev ? prev.holdStartMs : 0);
     }
   };
 
-  // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -250,74 +219,56 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
         else onClose();
         return;
       }
-      if (recRef.current || (e.target instanceof HTMLElement && e.target.closest('input, select, button, a'))) return;
-      if (e.key === ' ') {
-        e.preventDefault();
-        togglePlay();
-      }
-      if (e.key === 'ArrowRight') {
-        e.preventDefault();
-        stepBeat(1);
-      }
-      if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        stepBeat(-1);
-      }
+      const target = e.target as HTMLElement | null;
+      const inField = Boolean(target && target.closest('input, select, textarea, button, a'));
+      // A focused range input keeps its own arrow-key semantics.
+      if (e.key === ' ' && !inField) { e.preventDefault(); togglePlay(); }
+      if (e.key === 'ArrowRight' && !inField) { e.preventDefault(); stepBeat(1); }
+      if (e.key === 'ArrowLeft' && !inField) { e.preventDefault(); stepBeat(-1); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timeline]);
 
-  // Manual pan/zoom on canvas
-  const onCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (e.button !== 0 || recording) return;
+  const pauseForInspect = () => {
+    if (recRef.current) return;
     playingRef.current = false;
     setPlaying(false);
-    const base = manualViewRef.current ?? lastAutoViewRef.current;
-    dragRef.current = { startX: e.clientX, startY: e.clientY, baseView: { ...base } };
   };
-
+  const onCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0 || recRef.current) return;
+    pauseForInspect();
+    dragRef.current = { startX: e.clientX, startY: e.clientY, baseView: { ...(manualViewRef.current ?? lastAutoViewRef.current) } };
+  };
   const onCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const d = dragRef.current;
     if (!d) return;
-    const dx = e.clientX - d.startX;
-    const dy = e.clientY - d.startY;
     const p0 = projectLL([d.baseView.lat, d.baseView.lng], d.baseView.zoom);
-    const [lat, lng] = unprojectLL({ x: p0.x - dx, y: p0.y - dy }, d.baseView.zoom);
+    const [lat, lng] = unprojectLL({ x: p0.x - (e.clientX - d.startX), y: p0.y - (e.clientY - d.startY) }, d.baseView.zoom);
     setManualView({ lat, lng, zoom: d.baseView.zoom });
   };
-
-  const onCanvasMouseUp = () => {
-    dragRef.current = null;
-  };
-
+  const onCanvasMouseUp = () => { dragRef.current = null; };
   const onCanvasWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    if (recording) return;
+    if (recRef.current) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('input')) return;
     e.preventDefault();
-    playingRef.current = false;
-    setPlaying(false);
+    pauseForInspect();
     const cur = manualViewRef.current ?? lastAutoViewRef.current;
-    const nextZoom = Math.max(1.5, Math.min(18, cur.zoom - e.deltaY * 0.002));
-    setManualView({ ...cur, zoom: nextZoom });
+    setManualView({ ...cur, zoom: Math.max(1.5, Math.min(18, cur.zoom - e.deltaY * 0.002)) });
   };
 
   const snapshotPng = () => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    try {
-      canvas.toBlob((b) => {
-        if (!b) return;
-        const url = URL.createObjectURL(b);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'subway-frame-' + Date.now() + '.png';
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
-      }, 'image/png');
-    } catch {
-      // ignore
-    }
+    canvasRef.current?.toBlob((b) => {
+      if (!b) return;
+      const url = URL.createObjectURL(b);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'subway-frame-' + Date.now() + '.png';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    }, 'image/png');
   };
 
   const startRecording = () => {
@@ -331,10 +282,7 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
       recRef.current = recordCanvas(canvas, videoFormat, (result) => {
         recRef.current = null;
         setRecording(false);
-        if ('error' in result) {
-          setVideoError(result.error);
-          return;
-        }
+        if ('error' in result) { setVideoError(result.error); return; }
         const url = URL.createObjectURL(result.file);
         videoUrlRef.current = url;
         const name = `subway-timeline.${videoFormat}`;
@@ -353,7 +301,6 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
     setRecording(true);
     manualViewRef.current = null;
     dragRef.current = null;
-    setManualView(null);
     uRef.current = 0;
     setUMs(0);
     playingRef.current = true;
@@ -375,17 +322,11 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
           </p>
           <div className="flex justify-center gap-2">
             {stationCount > 0 && (
-              <button
-                onClick={onAutoAssignDates}
-                className="rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-white hover:opacity-90"
-              >
+              <button onClick={onAutoAssignDates} className="rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-white hover:opacity-90">
                 ✨ Auto-assign sequential dates
               </button>
             )}
-            <button
-              onClick={onClose}
-              className="rounded-lg border border-[var(--border)] bg-[var(--panel-2)] px-4 py-2 text-sm font-semibold text-[var(--text)]"
-            >
+            <button onClick={onClose} className="rounded-lg border border-[var(--border)] bg-[var(--panel-2)] px-4 py-2 text-sm font-semibold text-[var(--text)]">
               Back to editor
             </button>
           </div>
@@ -404,68 +345,27 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
       <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--panel)] px-4 py-2">
         <span className="text-lg">🎬</span>
         <div className="min-w-0 flex-1">
-          <div className="truncate text-sm font-bold text-[var(--text)]">
-            Development Animation
-          </div>
+          <div className="truncate text-sm font-bold text-[var(--text)]">Development Animation</div>
           <div className="text-[11px] text-[var(--text-2)]">
-            {fmtDate(uiSample.simT)} · stage {Math.max(1, uiSample.activeBeatIdx + 1)}/
-            {timeline.beats.length}
+            {fmtDate(uiSample.simT)} · stage {Math.max(1, uiSample.activeBeatIdx + 1)}/{timeline.beats.length}
           </div>
         </div>
-
         {manualView && (
-          <button
-            onClick={() => setManualView(null)}
-            className="rounded-md border border-[var(--accent)] bg-[var(--accent-soft)] px-2.5 py-1.5 text-xs font-semibold text-[var(--accent)]"
-            title="Return to automatic event camera"
-          >
+          <button onClick={() => setManualView(null)} className={TOOL_BTN + ' !border-[var(--accent)] !bg-[var(--accent-soft)] !text-[var(--accent)]'} title="Return to automatic event camera">
             🎯 Auto camera
           </button>
         )}
-
-        <button
-          onClick={() => setShowMapBg((v) => !v)}
-          disabled={recording}
-          className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]"
-          title="Toggle OpenStreetMap background"
-          aria-pressed={showMapBg}
-        >
+        <button onClick={() => setShowMapBg((v) => !v)} disabled={recording} className={TOOL_BTN} title="Toggle OpenStreetMap background" aria-pressed={showMapBg}>
           {showMapBg ? '🗺️ Map on' : '📐 Grid'}
         </button>
-
-        <button
-          onClick={() => setShowNames((v) => !v)}
-          disabled={recording}
-          className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]"
-          title="Toggle station names"
-        >
+        <button onClick={() => setShowNames((v) => !v)} disabled={recording} className={TOOL_BTN} title="Toggle station names">
           {showNames ? '🏷️ Names on' : '🏷️ Names off'}
         </button>
-
-        <button
-          onClick={() => setShowLegend((v) => !v)}
-          disabled={recording}
-          className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]"
-          title="Toggle line legend (name, description, station stats)"
-        >
+        <button onClick={() => setShowLegend((v) => !v)} disabled={recording} className={TOOL_BTN} title="Toggle line legend (name, description, station stats)">
           {showLegend ? '📊 Legend on' : '📊 Legend off'}
         </button>
-
-        <button
-          onClick={onHelp}
-          className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]"
-          title="Tutorial"
-        >
-          ❓
-        </button>
-
-        <button
-          onClick={snapshotPng}
-          className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]"
-        >
-          📸 PNG
-        </button>
-
+        <button onClick={onHelp} className={TOOL_BTN} title="Tutorial">❓</button>
+        <button onClick={snapshotPng} className={TOOL_BTN}>📸 PNG</button>
         <div className="flex items-center gap-1.5">
           <select aria-label="Video format" value={videoFormat} disabled={recording || !formats.length}
             className="rounded-md border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-xs text-[var(--text)] disabled:opacity-60"
@@ -479,15 +379,23 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
             {recording ? 'Stop and save' : videoFormat === 'mp4' ? 'Record MP4' : 'Record WebM'}
           </button>
         </div>
+        <button onClick={onClose} disabled={recording} className={TOOL_BTN}>✕ Close</button>
+      </div>
 
-        <button
-          onClick={onClose}
-          disabled={recording}
-          className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]"
-        >
-          ✕ Close
+      {/* Appearance: global station size & line thickness */}
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-[var(--border)] bg-[var(--panel-2)] px-4 py-2">
+        <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Appearance</span>
+        <AppearanceSlider label="Station size" icon="🚉" value={appearance.stationScale}
+          onChange={(v) => onAppearanceChange({ ...appearance, stationScale: v })} />
+        <AppearanceSlider label="Line thickness" icon="🚇" value={appearance.lineWidth}
+          onChange={(v) => onAppearanceChange({ ...appearance, lineWidth: v })} />
+        <button onClick={() => onAppearanceChange({ stationScale: 1, lineWidth: 1 })}
+          disabled={(appearance.stationScale === 1 && appearance.lineWidth === 1)}
+          className={TOOL_BTN + ' ml-auto'} title="Reset both to default">
+          ↺ Reset
         </button>
       </div>
+
       {(videoError || videoFile || !formats.includes('mp4')) && (
         <p role="status" className="border-b border-[var(--border)] bg-[var(--panel)] px-4 py-1.5 text-xs text-[var(--text-2)]">
           {videoError ?? (videoFile ? (
@@ -498,101 +406,44 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
         </p>
       )}
 
-      {/* Main viewport + right-side beat list */}
+      {/* Viewport + stage list */}
       <div className="flex min-h-0 flex-1">
         <div ref={wrapRef} className="relative min-w-0 flex-1 overflow-hidden">
-          <canvas
-            ref={canvasRef}
-            onMouseDown={onCanvasMouseDown}
-            onMouseMove={onCanvasMouseMove}
-            onMouseUp={onCanvasMouseUp}
-            onMouseLeave={onCanvasMouseUp}
-            onWheel={onCanvasWheel}
-            className="absolute inset-0 h-full w-full cursor-grab active:cursor-grabbing"
-          />
+          <canvas ref={canvasRef} onMouseDown={onCanvasMouseDown} onMouseMove={onCanvasMouseMove} onMouseUp={onCanvasMouseUp}
+            onMouseLeave={onCanvasMouseUp} onWheel={onCanvasWheel}
+            className="absolute inset-0 h-full w-full cursor-grab active:cursor-grabbing" />
         </div>
-
         <div className="hidden w-72 flex-shrink-0 overflow-y-auto border-l border-[var(--border)] bg-[var(--panel)] md:block">
           <div className="sticky top-0 z-10 border-b border-[var(--border)] bg-[var(--panel)] px-3 py-2 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">
             Stages ({timeline.beats.length})
           </div>
-          {timeline.beats.map((beat, i) => {
-            const isActive = i === uiSample.activeBeatIdx;
-            return (
-              <button
-                key={beat.id}
-                onClick={() => jumpToBeat(beat)}
-                disabled={recording}
-                className={
-                  'flex w-full items-start gap-2 border-b border-[var(--border-soft)] px-3 py-2 text-left transition-colors hover:bg-[var(--panel-2)] ' +
-                  (isActive ? 'bg-[var(--accent-soft)]' : '')
-                }
-              >
-                <span
-                  className="mt-1 h-2.5 w-2.5 flex-shrink-0 rounded-full"
-                  style={{ background: beat.color }}
-                />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-xs font-semibold text-[var(--text)]">
-                    {KIND_ICON[beat.kind]} {beat.title}
-                  </span>
-                  <span className="block truncate text-[10px] text-[var(--text-2)]">
-                    {beat.detail}
-                  </span>
-                  <span className="block text-[10px] font-medium text-[var(--text-2)] opacity-80">
-                    {fmtDate(beat.ts)}
-                  </span>
-                </span>
-              </button>
-            );
-          })}
+          {timeline.beats.map((beat, i) => (
+            <button key={beat.id} onClick={() => jumpToBeat(beat)} disabled={recording}
+              className={'flex w-full items-start gap-2 border-b border-[var(--border-soft)] px-3 py-2 text-left transition-colors hover:bg-[var(--panel-2)] disabled:cursor-not-allowed ' +
+                (i === uiSample.activeBeatIdx ? 'bg-[var(--accent-soft)]' : '')}>
+              <span className="mt-1 h-2.5 w-2.5 flex-shrink-0 rounded-full" style={{ background: beat.color }} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-xs font-semibold text-[var(--text)]">{KIND_ICON[beat.kind]} {beat.title}</span>
+                <span className="block truncate text-[10px] text-[var(--text-2)]">{beat.detail}</span>
+                <span className="block text-[10px] font-medium text-[var(--text-2)] opacity-80">{fmtDate(beat.ts)}</span>
+              </span>
+            </button>
+          ))}
         </div>
       </div>
 
-      {/* Bottom transport */}
+      {/* Transport */}
       <div className="border-t border-[var(--border)] bg-[var(--panel)] px-4 py-3">
         <div className="mb-2 flex items-center gap-2">
-          <button
-            onClick={() => {
-              setManualView(null);
-              seekMs(0);
-            }}
-            className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]"
-            title="Restart"
-            disabled={recording}
-          >
-            ⏮
-          </button>
-          <button
-            onClick={() => stepBeat(-1)}
-            className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]"
-            title="Previous event (←)"
-            disabled={recording}
-          >
-            ⏪
-          </button>
-          <button
-            onClick={togglePlay}
-            disabled={recording}
-            className="rounded-md bg-[var(--accent)] px-4 py-1.5 text-xs font-bold text-white hover:opacity-90"
-          >
+          <button onClick={() => { setManualView(null); seekMs(0); }} disabled={recording} className={TOOL_BTN} title="Restart">⏮</button>
+          <button onClick={() => stepBeat(-1)} disabled={recording} className={TOOL_BTN} title="Previous event (←)">⏪</button>
+          <button onClick={togglePlay} disabled={recording} className="rounded-md bg-[var(--accent)] px-4 py-1.5 text-xs font-bold text-white hover:opacity-90 disabled:opacity-50">
             {playing ? '⏸ Pause' : '▶ Play'}
           </button>
-          <button
-            onClick={() => stepBeat(1)}
-            className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]"
-            title="Next event (→)"
-            disabled={recording}
-          >
-            ⏩
-          </button>
-          <select
-            value={speedMul}
+          <button onClick={() => stepBeat(1)} disabled={recording} className={TOOL_BTN} title="Next event (→)">⏩</button>
+          <select aria-label="Animation speed" value={speedMul} disabled={recording}
             onChange={(e) => setSpeedMul(Number(e.target.value))}
-            className="rounded-md border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-xs text-[var(--text)]"
-            title="Animation speed"
-            disabled={recording}
-          >
+            className="rounded-md border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-xs text-[var(--text)] disabled:opacity-50">
             <option value={0.5}>0.5× speed</option>
             <option value={0.75}>0.75× speed</option>
             <option value={1}>1× speed</option>
@@ -600,45 +451,21 @@ export default function Playback({ state, dark, onClose, onAutoAssignDates, onHe
             <option value={2}>2× speed</option>
             <option value={3}>3× speed</option>
           </select>
-
           <div className="ml-auto text-xs font-semibold tabular-nums text-[var(--text)]">
             {fmtDuration(uMs)} / {fmtDuration(total)} · {fmtDate(uiSample.simT)}
           </div>
         </div>
-
         <div className="relative">
           <div className="pointer-events-none absolute inset-x-0 top-1/2 h-4 -translate-y-1/2">
             {timeline.beats.map((b) => (
-              <span
-                key={b.id}
-                className="absolute top-0 h-2 w-0.5 rounded"
-                style={{
-                  left: `${(b.holdStartMs / total) * 100}%`,
-                  background: b.color,
-                  opacity: 0.9,
-                }}
-              />
+              <span key={b.id} className="absolute top-0 h-2 w-0.5 rounded" style={{ left: `${(b.holdStartMs / total) * 100}%`, background: b.color, opacity: 0.9 }} />
             ))}
           </div>
-          <input
-            type="range"
-            aria-label="Animation timeline"
-            disabled={recording}
-            min={0}
-            max={total}
-            step={16}
-            value={uMs}
-            onChange={(e) => {
-              setManualView(null);
-              seekMs(Number(e.target.value));
-            }}
+          <input type="range" aria-label="Animation timeline" disabled={recording} min={0} max={total} step={16} value={uMs}
+            onChange={(e) => { setManualView(null); seekMs(Number(e.target.value)); }}
             className="tl-range relative w-full"
-            style={{
-              background: `linear-gradient(to right, var(--accent) ${pct}%, var(--switch-off) ${pct}%)`,
-            }}
-          />
+            style={{ background: `linear-gradient(to right, var(--accent) ${pct}%, var(--switch-off) ${pct}%)` }} />
         </div>
-
         <div className="mt-1 flex justify-between text-[10px] text-[var(--text-2)]">
           <span>{fmtDate(timeline.beats[0].ts)}</span>
           <span>Space = play/pause · ←/→ = prev/next stage · drag/wheel = inspect</span>

@@ -14,8 +14,7 @@
       }
       .boot-card {
         width: 100%; max-width: 560px; padding: 28px 30px; border-radius: 16px;
-        background: #fff; border: 1px solid #e3e3e0;
-        box-shadow: 0 12px 40px rgba(0, 0, 0, 0.08);
+        background: #fff; border: 1px solid #e3e3e0; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.08);
       }
       .boot-card h1 { margin: 0 0 6px; font-size: 20px; }
       .boot-card p { margin: 0 0 10px; font-size: 13.5px; line-height: 1.55; color: #4b5563; }
@@ -77,41 +76,6 @@
         </div>
       </div>
     </div>
-    <script>
-      // GitHub Pages cannot compile TypeScript. If this source index.html is
-      // opened on a static host, transparently switch to the prebuilt single-file
-      // app (standalone.html) so the page never stays white.
-      (function () {
-        var host = location.hostname;
-        var isDev =
-          host === 'localhost' ||
-          host === '127.0.0.1' ||
-          host === '0.0.0.0' ||
-          host === '[::1]' ||
-          location.port === '5173';
-        if (isDev) return;
-
-        function booted() {
-          var root = document.getElementById('root');
-          return !!(root && root.firstElementChild);
-        }
-
-        function useStandalone() {
-          if (booted()) return;
-          var url = new URL('standalone.html', location.href).href;
-          fetch(url, { method: 'HEAD' })
-            .then(function (res) {
-              if (res.ok && !booted()) location.replace(url);
-            })
-            .catch(function () {});
-        }
-
-        // Give the dev entry a moment, then fall back to the prebuilt bundle.
-        setTimeout(function () {
-          if (!booted()) useStandalone();
-        }, 1500);
-      })();
-    </script>
     <noscript>
       <div style="padding:24px;font-family:system-ui,sans-serif">
         Для работы приложения нужен включённый JavaScript.

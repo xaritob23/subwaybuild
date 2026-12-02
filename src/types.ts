@@ -16,7 +16,7 @@ export interface WaypointNode {
 export interface StationStop {
   type: 'station';
   id: string;
-  openDate?: string | null; // start of service on this line, not the station's opening
+  openDate?: string | null; // start of service on this line
 }
 
 export type LineNode = StationStop | WaypointNode;
@@ -26,11 +26,9 @@ export type DisappearDelayMonths = 6 | 12 | 60 | 120;
 export interface ClosureDates {
   closeDate?: string | null;
   reopenDate?: string | null;
-  /** For permanent closures (no reopenDate): months after closeDate when even the grey trace disappears */
+  /** For permanent closures: months after closeDate when even the grey trace disappears */
   disappearAfterMonths?: DisappearDelayMonths | null;
 }
-
-export type StationClosureScope = 'station' | 'adjacent';
 
 export interface SectionClosure extends ClosureDates {
   id: string;
@@ -41,18 +39,22 @@ export interface SectionClosure extends ClosureDates {
 
 export interface StationRename {
   id: string;
-  /** 'YYYY-MM-DD' */
   date: string;
   name: string;
 }
 
 export interface LineRename {
   id: string;
-  /** 'YYYY-MM-DD' */
   date: string;
   title: string;
-  /** Optional updated 1-4 char badge */
   label?: string;
+}
+
+export interface StationMove {
+  id: string;
+  /** null = initial position; otherwise 'YYYY-MM-DD' */
+  date: string | null;
+  latlng: LatLng;
 }
 
 export interface ClosureSegment {
@@ -70,18 +72,12 @@ export interface NetworkClosure extends ClosureDates {
   segments: ClosureSegment[];
 }
 
-export interface StationMove {
-  id: string;
-  /** null = initial position (where the station was built); otherwise 'YYYY-MM-DD' when it took this position */
-  date: string | null;
-  latlng: LatLng;
-}
+export type StationClosureScope = 'station' | 'adjacent';
 
 export interface Station extends ClosureDates {
   id: string;
   name: string;
   renames?: StationRename[];
-  /** Dated relocations; `latlng` always holds the current (latest) position */
   moves?: StationMove[];
   latlng: LatLng;
   /** 'YYYY-MM-DD' or null */
@@ -97,10 +93,8 @@ export interface Line extends ClosureDates {
   renames?: LineRename[];
   bg: string;
   fg: string;
-  /** 'YYYY-MM-DD' or null (falls back to earliest station date) */
   openDate: string | null;
   sectionClosures?: SectionClosure[];
-  /** Short description shown in the animation legend */
   description?: string;
   circular: boolean;
   smooth: boolean;
@@ -112,6 +106,14 @@ export interface Transfer {
   a: string;
   b: string;
   openDate?: string | null;
+}
+
+/** Global appearance of the animation (shared by every line & station). */
+export interface Appearance {
+  /** Multiplier for station markers (1 = default size). */
+  stationScale: number;
+  /** Multiplier for track thickness (1 = default width). */
+  lineWidth: number;
 }
 
 export interface AppState {
