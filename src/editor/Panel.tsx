@@ -4,9 +4,10 @@ import type {
 } from '../types';
 import {
   countWaypointMoves, fmtDate, interchangeEffectiveDate, interchangeNaturalDate, lineEffectiveDate,
-  lineIdentityAt, parseDate, readClosurePeriod, sortStationMoves, stationEffectiveDate,
+  lineIdentityAt, parseDate, readClosurePeriod, resolveSharedStretch, sortStationMoves, stationEffectiveDate,
   stationNameAt, stepIsoDate, stopEffectiveStart, stopNaturalStart,
 } from '../geo';
+import type { AppState as AppStateT, Line as LineT, SharedStretchNode } from '../types';
 import { ClosureDateFields, ClosurePickerSection, type ClosureDraft } from './ClosureEditor';
 
 export interface PanelProps {
@@ -16,7 +17,7 @@ export interface PanelProps {
   selectedStationId: string | null;
   selectedWaypointId: string | null;
   closureDraft: ClosureDraft | null;
-  editMode: 'station' | 'waypoint';
+  editMode: 'station' | 'waypoint' | 'shared';
   dark: boolean;
   editorDate: string;
   recordMoves: boolean;
@@ -24,7 +25,13 @@ export interface PanelProps {
   appearance: { stationScale: number; lineWidth: number };
   mobileOpen: boolean;
   setActiveLineId: (id: string | null) => void;
-  setEditMode: (m: 'station' | 'waypoint') => void;
+  setEditMode: (m: 'station' | 'waypoint' | 'shared') => void;
+  sharedDraft: { hostLineId: string | null; fromNode: string | null } | null;
+  onStartSharedPick: () => void;
+  onCancelSharedPick: () => void;
+  onAddSharedStretch: (hostLineId: string, fromNode: string, toNode: string) => void;
+  onUpdateSharedStretch: (lineId: string, nodeId: string, patch: { fromDate?: string | null; toDate?: string | null }) => void;
+  onDeleteSharedStretch: (lineId: string, nodeId: string) => void;
   setSelectedStationId: (id: string | null) => void;
   setSelectedWaypointId: (id: string | null) => void;
   setEditorDate: (d: string) => void;
@@ -82,6 +89,94 @@ function SectionTitle({ children }: { children: React.ReactNode }) {
 
 const APPEARANCE_MIN = 0.5;
 const APPEARANCE_MAX = 2.5;
+
+/**
+ * Shared stretches of the active line: run along another line's tracks.
+ * The stations of the stretch get a gradient of both lines' colours and are not interchanges.
+ */
+function SharedStretchPanel({ state, line, draft, active, editorDate, onStart, onCancel, onRemove, onUpdate }: {
+  state: AppStateT;
+  line: LineT;
+  draft: { hostLineId: string | null; fromNode: string | null } | null;
+  active: boolean;
+  editorDate: string;
+  onStart: () => void;
+  onCancel: () => void;
+  onRemove: (nodeId: string) => void;
+  onUpdate: (nodeId: string, patch: { fromDate?: string | null; toDate?: string | null }) => void;
+}) {
+  const stretches = line.nodes.filter((n): n is SharedStretchNode => n.type === 'shared');
+  const nameOf = (lineId: string, nodeId: string) => {
+    const host = state.lines[lineId];
+    const n = host?.nodes.find((x) => x.type !== 'shared' && x.id === nodeId);
+    if (!n || n.type === 'shared') return nodeId;
+    return n.type === 'station' ? stationNameAt(state.stations[n.id]) : 'waypoint';
+  };
+  const otherLines = Object.values(state.lines).filter((l) => l.id !== line.id && !l.nodes.some((n) => n.type === 'shared'));
+  return (
+    <div className="rounded-md border border-[var(--border)] bg-[var(--panel)] p-2 text-[11px]">
+      <div className="mb-1 flex items-center justify-between gap-2">
+        <span className="font-semibold text-[var(--text)]">⇉ Run along another line</span>
+        {draft && (
+          <button type="button" onClick={onCancel} className="text-[10px] font-semibold text-[var(--text-2)] hover:text-[var(--text)]">✕ Cancel</button>
+        )}
+      </div>
+      {!draft ? (
+        <>
+          <button type="button" onClick={onStart} disabled={!active || otherLines.length === 0}
+            className="w-full rounded-md bg-[var(--accent)] py-1.5 text-[11px] font-bold text-white disabled:opacity-40">
+            {active ? 'Pick stretch on map…' : 'Select “⇉ Along line” mode first'}
+          </button>
+          <p className="mt-1 text-[10px] leading-snug text-[var(--text-2)]">
+            Then click two nodes (stations or waypoints) of another line. Every station between them is shared:
+            both lines run side by side there, the stations get a gradient of both colours and do <b>not</b> become interchanges.
+          </p>
+        </>
+      ) : (
+        <div className="rounded border border-[var(--accent)] bg-[var(--accent-soft)] p-2">
+          <p className="text-[10px] font-semibold text-[var(--text)]">
+            {draft.hostLineId
+              ? <>Start: <b>{nameOf(draft.hostLineId, draft.fromNode ?? '')}</b> ({lineIdentityAt(state.lines[draft.hostLineId]).displayName}). Now click the <b>end</b> node on the same line.</>
+              : 'Click the START node (station or waypoint) on another line…'}
+          </p>
+        </div>
+      )}
+      {stretches.length > 0 && (
+        <div className="mt-2 space-y-1.5">
+          {stretches.map((n) => {
+            const r = resolveSharedStretch(n, state);
+            const host = state.lines[n.lineId];
+            return (
+              <div key={n.id} className="space-y-1 rounded border border-[var(--border)] bg-[var(--panel-2)] p-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="h-2.5 w-2.5 flex-shrink-0 rounded-full" style={{ background: host?.bg ?? '#888' }} />
+                  <span className="min-w-0 flex-1 truncate font-semibold text-[var(--text)]">
+                    {host ? `${nameOf(n.lineId, n.fromNode)} – ${nameOf(n.lineId, n.toNode)} · ${lineIdentityAt(host).displayName}` : 'host line missing'}
+                  </span>
+                  <button type="button" aria-label="Remove shared stretch" onClick={() => onRemove(n.id)} className="px-1 text-xs font-bold text-[var(--danger)]">×</button>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <label className="text-[10px] text-[var(--text-2)]">Runs from
+                    <input type="date" aria-label="Shared stretch start date" className={inputCls + ' mt-0.5'} value={n.fromDate ?? ''}
+                      onChange={(e) => onUpdate(n.id, { fromDate: e.target.value || null })} />
+                  </label>
+                  <label className="text-[10px] text-[var(--text-2)]">Leaves (optional)
+                    <input type="date" aria-label="Shared stretch end date" className={inputCls + ' mt-0.5'} value={n.toDate ?? ''}
+                      onChange={(e) => onUpdate(n.id, { toDate: e.target.value || null })} />
+                  </label>
+                </div>
+                {r && r.members.filter((m) => m.kind === 'station').length === 1 && (
+                  <p className="text-[10px] text-[var(--warning)]">A stretch needs at least two host stations.</p>
+                )}
+                <span className="hidden">{editorDate}</span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
 
 /** Compact appearance row (0.5× … 2.5×) shared by the editor panel and the player. */
 export function AppearanceControls({ value, onChange }: {
@@ -281,14 +376,30 @@ export default function Panel(props: PanelProps) {
                 <button onClick={() => props.setActiveLineId(null)} className={btnCls}>✕</button>
               </div>
               <div className="flex gap-1">
-                {(['station', 'waypoint'] as const).map((mode) => (
-                  <button key={mode} onClick={() => props.setEditMode(mode)}
-                    className={'flex-1 rounded-md border px-2 py-1.5 text-[11px] font-semibold ' +
+                {([
+                  ['station', '+ Station'],
+                  ['waypoint', '+ Waypoint'],
+                  ['shared', '⇉ Along line'],
+                ] as const).map(([mode, label]) => (
+                  <button key={mode} onClick={() => { props.setEditMode(mode); if (mode !== 'shared') props.onCancelSharedPick(); }}
+                    title={mode === 'shared' ? 'Extend this line along another line: click two nodes (station or waypoint) of the other line' : undefined}
+                    className={'flex-1 rounded-md border px-1.5 py-1.5 text-[11px] font-semibold whitespace-nowrap ' +
                       (editMode === mode ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-2)]')}>
-                    + {mode === 'station' ? 'Station' : 'Waypoint'}
+                    {label}
                   </button>
                 ))}
               </div>
+              <SharedStretchPanel
+                state={state}
+                line={activeLine}
+                draft={props.sharedDraft}
+                active={editMode === 'shared'}
+                editorDate={editorDate}
+                onStart={props.onStartSharedPick}
+                onCancel={props.onCancelSharedPick}
+                onRemove={(nodeId) => props.onDeleteSharedStretch(activeLine.id, nodeId)}
+                onUpdate={(nodeId, patch) => props.onUpdateSharedStretch(activeLine.id, nodeId, patch)}
+              />
               <label className="flex items-center justify-between text-[11px] text-[var(--text)]">⟳ Circular
                 <input type="checkbox" checked={activeLine.circular} onChange={(e) => props.onUpdateLine(activeLine.id, { circular: e.target.checked })} />
               </label>

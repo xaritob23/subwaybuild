@@ -16,7 +16,7 @@ interface Props {
 }
 
 const KIND_ICON: Record<TimelineBeat['kind'], string> = {
-  station: '🚉', line: '🚇', transfer: '⇄', rename: '🏷️', relocate: '📍',
+  station: '🚉', line: '🚇', transfer: '⇄', rename: '🏷️', relocate: '📍', shared: '⇉', sharedEnd: '⇉',
   wpmove: '🛠️', close: '🚧', reopen: '🔓', multi: '✨',
 };
 

@@ -1,8 +1,12 @@
 import { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import type { AppState, ClosureSegment, LatLng, Line } from '../types';
-import { lineElementarySegments, linePath, sameClosureSegment, stationNameAt, validStationMoves, wrapLatLng } from '../geo';
+import type { AppState, ClosureSegment, LatLng, Line, StationStop, WaypointNode } from '../types';
+import {
+  STEPS, catmullRom, coRunnersByLink, lineElementarySegments, resolveSharedStretch, sameClosureSegment,
+  slicePolyline, stationLinesAt, stationNameAt, stretchActiveAt, validStationMoves, wrapLatLng, lineIdentityAt, type ResolvedStretch,
+} from '../geo';
+import { offsetPolylinePx, parallelSlots } from '../shared';
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
 
 export type TilesKey = 'osm' | 'carto-dark' | 'esri';
@@ -28,7 +32,9 @@ export interface MapViewProps {
   selectedStationId: string | null;
   selectedWaypointId: string | null;
   closureSelection: { stationIds: string[]; segments: ClosureSegment[] } | null;
-  editMode: 'station' | 'waypoint';
+  /** while set, the user is picking the endpoints of a shared stretch on another line */
+  sharedDraft: { hostLineId: string | null; fromNode: string | null } | null;
+  editMode: 'station' | 'waypoint' | 'shared';
   tilesKey: TilesKey;
   dark: boolean;
   onMapReady: (map: L.Map) => void;
@@ -38,6 +44,8 @@ export interface MapViewProps {
   onToggleClosureSegment: (segment: ClosureSegment) => void;
   onAddStation: (latlng: LatLng, insertAfter: number) => void;
   onAddWaypoint: (latlng: LatLng, insertAfter: number) => void;
+  /** In 'shared' mode the user picks the host line's node where the shared stretch should attach */
+  onPickSharedNode: (hostLineId: string, nodeId: string, isStation: boolean) => void;
   /** `origin` = station position before the drag that ended with this commit */
   onDragStation: (id: string, latlng: LatLng, commit: boolean, origin?: LatLng) => void;
   onMoveWaypoint: (lineId: string, wpId: string, latlng: LatLng, commit: boolean) => void;
@@ -60,6 +68,7 @@ function segProject(map: L.Map, A: LatLng, B: LatLng, P: LatLng) {
 export function findInsertion(map: L.Map, state: AppState, line: Line, P: LatLng): number {
   const valid: { idx: number; pt: LatLng }[] = [];
   line.nodes.forEach((n, i) => {
+    if (n.type === 'shared') return;
     const pt = n.type === 'station' ? state.stations[n.id]?.latlng ?? null : n.latlng;
     if (pt) valid.push({ idx: i, pt });
   });
@@ -88,6 +97,114 @@ export function findInsertion(map: L.Map, state: AppState, line: Line, P: LatLng
 
 const isDragging = (m: L.Marker) => Boolean((m as unknown as { _dragging?: boolean })._dragging);
 
+interface EditorNode {
+  node: StationStop | WaypointNode;
+  via: ResolvedStretch | null;
+}
+
+/** Expand a line into own nodes + host nodes borrowed through active shared stretches. */
+function editorNodes(line: Line, state: AppState): EditorNode[] {
+  const out: EditorNode[] = [];
+  line.nodes.forEach((n) => {
+    if (n.type === 'shared') {
+      if (!stretchActiveAt(n, state, Infinity)) return;
+      const r = resolveSharedStretch(n, state);
+      if (!r) return;
+      const slice = r.hostLine.nodes
+        .slice(r.members[0].hostIndex, r.members[r.members.length - 1].hostIndex + 1)
+        .filter((x): x is StationStop | WaypointNode => x.type === 'station' || x.type === 'waypoint');
+      (r.reversed ? slice.reverse() : slice).forEach((x) => {
+        if (x.type === 'station' && !state.stations[x.id]) return;
+        out.push({ node: x, via: r });
+      });
+      return;
+    }
+    if (n.type === 'station' && !state.stations[n.id]) return;
+    out.push({ node: n, via: null });
+  });
+  const dedup: EditorNode[] = [];
+  out.forEach((d: EditorNode) => {
+    const prev: EditorNode | undefined = dedup[dedup.length - 1];
+    if (prev && prev.node.type === 'station' && d.node.type === 'station' && prev.node.id === d.node.id) {
+      if (!prev.via) return;
+      dedup[dedup.length - 1] = { node: d.node, via: d.via };
+      return;
+    }
+    dedup.push(d);
+  });
+  return dedup;
+}
+
+/**
+ * Paths of a line in the editor: one array of latlngs per elementary station link.
+ * Links that are shared with other lines are shifted sideways (in map pixels) so the
+ * lines run visibly next to each other, blending back into the host alignment at the ends.
+ */
+function editorLinePaths(
+  line: Line,
+  state: AppState,
+  runnersFor: (host: Line) => Map<string, { line: Line; stretch: ResolvedStretch }[]>,
+  trackWidthPx: number,
+): LatLng[][] {
+  const nodes = editorNodes(line, state);
+  const stIdx: number[] = [];
+  nodes.forEach((d, i) => { if (d.node.type === 'station') stIdx.push(i); });
+  if (stIdx.length < 2) return [];
+  const closed = Boolean(line.circular && stIdx.length >= 3);
+  const pts = nodes.map((d) => (d.node.type === 'station' ? state.stations[d.node.id].latlng : d.node.latlng));
+  const stepMul = line.smooth ? STEPS : 1;
+  const full = line.smooth ? catmullRom(pts, closed) : closed ? [...pts, pts[0]] : pts;
+  const paths: LatLng[][] = [];
+  const sidAt = (i: number) => (nodes[i].node as StationStop).id;
+  const segs: { v0: number; v1: number; a: string; b: string; via: ResolvedStretch | null }[] = [];
+  for (let i = 0; i < stIdx.length - 1; i++) {
+    segs.push({ v0: stIdx[i] * stepMul, v1: stIdx[i + 1] * stepMul, a: sidAt(stIdx[i]), b: sidAt(stIdx[i + 1]), via: nodes[stIdx[i] + 1]?.via ?? null });
+  }
+  if (closed) segs.push({ v0: stIdx[stIdx.length - 1] * stepMul, v1: full.length - 1, a: sidAt(stIdx[stIdx.length - 1]), b: sidAt(stIdx[0]), via: null });
+
+  segs.forEach((seg) => {
+    const sliced = slicePolyline(full, seg.v0, seg.v1);
+    if (sliced.length < 2) return;
+    let out = sliced;
+    if (seg.via) {
+      const host = seg.via.hostLine;
+      const hostA = seg.via.reversed ? seg.b : seg.a;
+      const hostB = seg.via.reversed ? seg.a : seg.b;
+      const runners = runnersFor(host).get(`${hostA}>${hostB}`) ?? runnersFor(host).get(`${hostB}>${hostA}`) ?? [];
+      const others = runners.filter((r) => r.line.id !== line.id);
+      if (others.length) {
+        const slots = parallelSlots(others.length, trackWidthPx);
+        const isHost = line.id === host.id;
+        const idx = isHost ? 0 : others.findIndex((o) => o.line.id === line.id) + 1;
+        const dist = slots[Math.max(0, idx)] ?? 0;
+        const dir = isHost ? 1 : seg.via.reversed ? -1 : 1;
+        // work in zoom-13 pixel space for a stable offset regardless of the current zoom
+        const Z = 13;
+        const pxPts = sliced.map((ll) => map_project(ll, Z));
+        const shifted = offsetPolylinePx(pxPts, dist * Math.pow(2, Z - 12) * 0.9 * dir, 26 * Math.pow(2, Z - 12));
+        out = shifted.map((p) => map_unproject(p, Z));
+      }
+    }
+    paths.push(out);
+  });
+  return paths;
+}
+
+// Local copies of the Mercator projection (kept at zoom 13 for pixel-accurate offsets).
+function map_project(ll: LatLng, zoom: number): { x: number; y: number } {
+  const s = 256 * Math.pow(2, zoom);
+  const lat = Math.max(-85.05112878, Math.min(85.05112878, ll[0]));
+  const sn = Math.sin((lat * Math.PI) / 180);
+  return { x: ((ll[1] + 180) / 360) * s, y: (0.5 - Math.log((1 + sn) / (1 - sn)) / (4 * Math.PI)) * s };
+}
+function map_unproject(p: { x: number; y: number }, zoom: number): LatLng {
+  const s = 256 * Math.pow(2, zoom);
+  const lng = (p.x / s) * 360 - 180;
+  const n = Math.PI - (2 * Math.PI * p.y) / s;
+  const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+  return [lat, lng];
+}
+
 export default function MapView(props: MapViewProps) {
   const divRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -97,6 +214,7 @@ export default function MapView(props: MapViewProps) {
   const wpHistoryLayer = useRef<L.Polyline | null>(null);
   const stHistoryLayer = useRef<L.LayerGroup | null>(null);
   const closureSegGroup = useRef<L.LayerGroup | null>(null);
+  const sharedPickGroup = useRef<L.LayerGroup | null>(null);
   const stMarkers = useRef(new Map<string, L.Marker>());
   const wpMarkers = useRef(new Map<string, L.Marker>());
   const previewRef = useRef<L.Polyline | null>(null);
@@ -123,6 +241,7 @@ export default function MapView(props: MapViewProps) {
     map.on('click', (e: L.LeafletMouseEvent) => {
       const p = propsRef.current;
       if (p.closureSelection) return;
+      if (p.editMode === 'shared') return;
       p.onSelectStation(null);
       p.onSelectWaypoint(null);
       const line = p.activeLineId ? p.state.lines[p.activeLineId] : null;
@@ -140,6 +259,7 @@ export default function MapView(props: MapViewProps) {
       const P = toLL(e.latlng);
       const valid: { idx: number; pt: LatLng }[] = [];
       line.nodes.forEach((n, i) => {
+        if (n.type === 'shared') return;
         const pt = n.type === 'station' ? p.state.stations[n.id]?.latlng ?? null : n.latlng;
         if (pt) valid.push({ idx: i, pt });
       });
@@ -171,6 +291,7 @@ export default function MapView(props: MapViewProps) {
       tileRef.current = null;
       lineLayers.current.clear();
       closureSegGroup.current = null;
+      sharedPickGroup.current = null;
       transferLayers.current = [];
       wpHistoryLayer.current = null;
       stHistoryLayer.current = null;
@@ -197,27 +318,32 @@ export default function MapView(props: MapViewProps) {
     tileRef.current = L.tileLayer(p.url, p.opts).addTo(map);
   }, [props.tilesKey]);
 
-  // ---- line polylines & transfers ----
+  // ---- line polylines (shared stretches expanded, co-running lines drawn side by side) ----
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
     const seen = new Set<string>();
+    const zoom = map.getZoom();
+    const px = (ll: LatLng) => map.project(L.latLng(ll[0], ll[1]), zoom);
+    const unpx = (p: L.Point) => map.unproject(p, zoom);
     Object.values(props.state.lines).forEach((line) => {
       seen.add(line.id);
-      const pts = linePath(line, props.state);
       const active = line.id === props.activeLineId;
-      let pl = lineLayers.current.get(line.id);
-      if (pts.length < 2) {
-        if (pl) { map.removeLayer(pl); lineLayers.current.delete(line.id); }
-        return;
+      let entry = lineLayers.current.get(line.id);
+      if (entry) {
+        map.removeLayer(entry);
+        lineLayers.current.delete(line.id);
       }
+      const paths: LatLng[][] = editorLinePaths(line, props.state, (host) => coRunnersByLink(props.state, host, Infinity), 6);
+      if (!paths.length) return;
       const style: L.PolylineOptions = { color: line.bg, weight: active ? 7 : 5, opacity: active ? 1 : 0.85, lineJoin: 'round', lineCap: 'round', interactive: false };
-      if (!pl) lineLayers.current.set(line.id, L.polyline(pts, style).addTo(map));
-      else { pl.setLatLngs(pts); pl.setStyle(style); }
+      const pl = L.polyline(paths, style).addTo(map);
+      lineLayers.current.set(line.id, pl);
     });
     Array.from(lineLayers.current.entries()).forEach(([id, pl]) => {
       if (!seen.has(id)) { map.removeLayer(pl); lineLayers.current.delete(id); }
     });
+    void px; void unpx;
     transferLayers.current.forEach((pl) => map.removeLayer(pl));
     transferLayers.current = [];
     const col = props.dark ? '#ffffff' : '#111111';
@@ -263,6 +389,57 @@ export default function MapView(props: MapViewProps) {
       });
     });
   }, [props.state, props.closureSelection]);
+
+  // ---- shared-stretch picker: click two nodes of ANOTHER line to run along it ----
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (sharedPickGroup.current) {
+      map.removeLayer(sharedPickGroup.current);
+      sharedPickGroup.current = null;
+    }
+    const draft = props.sharedDraft;
+    if (!draft) return;
+    const group = L.layerGroup().addTo(map);
+    sharedPickGroup.current = group;
+    const host = draft.hostLineId ? props.state.lines[draft.hostLineId] : undefined;
+    const activeId = props.activeLineId;
+
+    // Every station / waypoint that can become an endpoint of the stretch
+    Object.values(props.state.lines).forEach((line) => {
+      if (line.id === activeId) return; // cannot share with itself
+      if (host && line.id !== host.id) return; // second pick must be on the same host
+      if (line.nodes.some((n) => n.type === 'shared')) return; // nested sharing is not supported
+      line.nodes.forEach((n) => {
+        if (n.type === 'shared') return;
+        const pos = n.type === 'station' ? props.state.stations[n.id]?.latlng : n.latlng;
+        if (!pos) return;
+        const isFirst = draft.fromNode === n.id;
+        const marker = L.circleMarker(pos, {
+          radius: isFirst ? 10 : 7,
+          color: line.bg,
+          weight: 3,
+          opacity: 0.95,
+          fillColor: isFirst ? line.bg : '#ffffff',
+          fillOpacity: isFirst ? 0.9 : 0.85,
+          className: 'shared-pick-node',
+        }).addTo(group);
+        const label = n.type === 'station'
+          ? stationNameAt(props.state.stations[n.id])
+          : `waypoint ${n.id.slice(-4)}`;
+        marker.bindTooltip(
+          host
+            ? `${label} · Line ${lineIdentityAt(line).label} — click to END the shared stretch here`
+            : `${label} · Line ${lineIdentityAt(line).label} — click to START running along this line`,
+          { direction: 'top', offset: [0, -6], opacity: 0.95 },
+        );
+        marker.on('click', (ev) => {
+          L.DomEvent.stopPropagation(ev);
+          propsRef.current.onPickSharedNode(line.id, n.id, n.type === 'station');
+        });
+      });
+    });
+  }, [props.state, props.activeLineId, props.sharedDraft]);
 
   // ---- station markers ----
   useEffect(() => {
@@ -310,10 +487,21 @@ export default function MapView(props: MapViewProps) {
       }
       if (picking) m.dragging?.disable();
       else m.dragging?.enable();
+      // Stations that several lines only pass through via a shared stretch get a gradient
+      // ring in those lines' colours and are NOT treated as interchanges.
+      const viaLines = stationLinesAt(props.state, st.id, Infinity);
+      const sharedOnly = viaLines.length >= 2 && viaLines.some((x) => x.shared);
+      const gradient = sharedOnly
+        ? `conic-gradient(from -90deg, ${viaLines.map((x, i) => `${x.line.bg} ${(i / viaLines.length) * 100}% ${((i + 1) / viaLines.length) * 100}%`).join(', ')})`
+        : '';
       const dot = m.getElement()?.firstElementChild as HTMLElement | undefined;
       if (dot) {
-        dot.className = 'sdot' + (hasXfer ? ' xfer' : '') + (sel ? ' sel' : '') + (inClosure ? ' closure-sel' : picking ? ' closure-pick' : '');
-        dot.style.borderColor = inClosure || hasXfer ? '' : lines[lids[0]]?.bg || '#888';
+        dot.className = 'sdot' + (hasXfer && !sharedOnly ? ' xfer' : '') + (sharedOnly ? ' shared-ring' : '') + (sel ? ' sel' : '') + (inClosure ? ' closure-sel' : picking ? ' closure-pick' : '');
+        if (inClosure) dot.style.borderColor = '';
+        else if (sharedOnly) {
+          dot.style.border = 'none';
+          (dot.style as CSSStyleDeclaration & { background: string }).background = gradient;
+        } else dot.style.borderColor = hasXfer ? '' : lines[lids[0]]?.bg || '#888';
       }
       if (draggedMarker.current !== m) {
         if (!m.getLatLng().equals(st.latlng)) m.setLatLng(st.latlng);

@@ -54,6 +54,7 @@ const STEPS: Step[] = [
     points: [
       <>Switch to <b>+ Waypoint</b> and click the map to add invisible curve-control points between stations. Set an <b>Event date</b> and drag the waypoint: the track morphs to the new alignment on that date.</>,
       <>To move a station, set an <b>Event date</b> and drag the station on the map. <b>📍 Location history</b> keeps every dated position; the animation glides the station (and its lines) there on that date.</>,
+      <>To extend a line <b>along another line</b>, select it and press <b>⇉ Along line</b>, then click two nodes (stations or waypoints) of the other line. Both lines run literally side by side over that stretch and follow the same waypoints; the stations in between get a <b>gradient</b> of both line colours and do <b>not</b> become interchanges. The stretch starts on the <b>Event date</b>; change it or add an end date in <b>⇉ Run along another line</b>.</>,
       <>Turn off <b>Record moves (waypoints &amp; stations)</b> to drag things in the editor without changing any recorded keyframe or the animation.</>,
     ],
   },

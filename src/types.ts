@@ -19,7 +19,28 @@ export interface StationStop {
   openDate?: string | null; // start of service on this line
 }
 
-export type LineNode = StationStop | WaypointNode;
+/**
+ * A stretch this line runs together with another ("host") line.
+ * The stretch has no geometry of its own: every station and waypoint of the
+ * host between `fromNode` and `toNode` (inclusive, in host order) is shared,
+ * so moving a host waypoint moves this line too.
+ */
+export interface SharedStretchNode {
+  type: 'shared';
+  id: string;
+  /** Id of the line whose tracks are used */
+  lineId: string;
+  /** Station or waypoint id of the host where the shared stretch begins */
+  fromNode: string;
+  /** Station or waypoint id of the host where the shared stretch ends */
+  toNode: string;
+  /** When this line starts running over the shared stretch */
+  fromDate: string | null;
+  /** When this line leaves the shared stretch (null = still shares it) */
+  toDate?: string | null;
+}
+
+export type LineNode = StationStop | WaypointNode | SharedStretchNode;
 
 export type DisappearDelayMonths = 6 | 12 | 60 | 120;
 
@@ -126,6 +147,8 @@ export interface AppState {
 export type EventKind =
   | 'station'
   | 'line'
+  | 'shared'
+  | 'sharedEnd'
   | 'transfer'
   | 'rename'
   | 'relocate'
@@ -147,5 +170,7 @@ export interface MapEvent {
   stationId?: string;
   waypointId?: string;
   wpEventIndex?: number;
+  /** For shared-stretch events: the other line taking part */
+  otherLineId?: string;
   color: string;
 }

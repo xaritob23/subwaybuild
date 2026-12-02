@@ -5,7 +5,7 @@ import type {
   NetworkClosure, Station, StationMove, Transfer, WPEvent,
 } from './types';
 import {
-  deriveEvents, expandSectionToElementarySegments, genId, lineElementarySegments,
+  deriveEvents, expandSectionToElementarySegments, genId, lineElementarySegments, lineIdentityAt,
   normalizeDisappearDelay, parseDate, readClosurePeriod, recordStationPosition,
   recordWaypointPosition, sameClosureSegment, segmentKey, sortLineRenames, sortStationMoves,
   sortStationRenames, sortWPEvents, stationClosureScope, stepIsoDate, validStationMoves, wrapLatLng,
@@ -98,6 +98,9 @@ function buildDemoState(): AppState {
       nodes: [
         { type: 'station', id: 's_bel' }, { type: 'station', id: 's_may' }, { type: 'station', id: 's_tver' },
         { type: 'station', id: 's_nov' }, { type: 'station', id: 's_pav' }, { type: 'station', id: 's_zat' },
+        // From 1966 line 2 also runs along line 1 between Lubyanka and Park Kultury
+        // (side by side, gradient stations, no interchange).
+        { type: 'shared', id: 'sh_l2_on_l1', lineId: 'L1', fromNode: 's_lub', toNode: 's_pk', fromDate: '1966-03-01', toDate: null },
       ],
     },
     L5: {
@@ -126,7 +129,8 @@ export default function App() {
   const [selectedStationId, setSelectedStationId] = useState<string | null>(null);
   const [selectedWaypointId, setSelectedWaypointId] = useState<string | null>(null);
   const [closureDraft, setClosureDraft] = useState<ClosureDraft | null>(null);
-  const [editMode, setEditMode] = useState<'station' | 'waypoint'>('station');
+  const [editMode, setEditMode] = useState<'station' | 'waypoint' | 'shared'>('station');
+  const [sharedDraft, setSharedDraft] = useState<{ hostLineId: string | null; fromNode: string | null } | null>(null);
   const [editorDate, setEditorDate] = useState<string>(today());
   const [recordMoves, setRecordMoves] = useState(true);
   const [autoStepMonths, setAutoStepMonths] = useState<number>(0);
@@ -207,6 +211,10 @@ export default function App() {
       Object.values(p.stations).forEach((s) => { if (used.has(s.id)) stations[s.id] = s; });
       const transfers: Record<string, Transfer> = {};
       Object.values(p.transfers ?? {}).forEach((t) => { if (stations[t.a] && stations[t.b]) transfers[t.id] = t; });
+      // lines that borrowed this line's tracks lose that stretch
+      Object.values(lines).forEach((l) => {
+        l.nodes = l.nodes.filter((n) => !(n.type === 'shared' && n.lineId === id));
+      });
       const closures: Record<string, NetworkClosure> = {};
       Object.values(p.closures ?? {}).forEach((cl) => {
         const stationIds = cl.stationIds.filter((sid) => Boolean(stations[sid]));
@@ -419,6 +427,81 @@ export default function App() {
     showToast('Waypoint deleted');
   };
 
+  // ---------- Shared stretches (run along another line) ----------
+  const startSharedPick = () => {
+    if (!activeLineId) return;
+    const line = state.lines[activeLineId];
+    if (!line || line.nodes.some((n) => n.type === 'shared')) {
+      showToast('This line already runs along another line — remove that stretch first');
+      setEditMode(line ? 'station' : editMode);
+      return;
+    }
+    setSelectedStationId(null);
+    setSelectedWaypointId(null);
+    setSharedDraft({ hostLineId: null, fromNode: null });
+    setEditMode('shared');
+    showToast('Click the START node (station or waypoint) on another line');
+  };
+  const cancelSharedPick = () => {
+    setSharedDraft(null);
+    if (editMode === 'shared') setEditMode('station');
+  };
+  const pickSharedNode = (hostLineId: string, nodeId: string) => {
+    if (!sharedDraft || !sharedDraft.hostLineId) {
+      setSharedDraft({ hostLineId, fromNode: nodeId });
+      showToast('Now click the END node on the same line');
+      return;
+    }
+    if (sharedDraft.hostLineId !== hostLineId) {
+      setSharedDraft({ hostLineId, fromNode: nodeId });
+      showToast('Both ends must be on the same line — picked a new start');
+      return;
+    }
+    const fromNode = sharedDraft.fromNode;
+    if (!fromNode) {
+      setSharedDraft({ hostLineId, fromNode: nodeId });
+      return;
+    }
+    if (fromNode === nodeId) {
+      showToast('Pick a different end node');
+      return;
+    }
+    addSharedStretch(hostLineId, fromNode, nodeId);
+  };
+  const addSharedStretch = (hostLineId: string, fromNode: string, toNode: string) => {
+    if (!activeLineId) return;
+    setState((p) => {
+      const line = p.lines[activeLineId];
+      const host = p.lines[hostLineId];
+      if (!line || !host) return p;
+      const node: LineNode = { type: 'shared', id: genId(), lineId: hostLineId, fromNode, toNode, fromDate: editorDate || null, toDate: null };
+      // append at the end of the line (or before a trailing own waypoint so the path stays continuous)
+      const nodes = [...line.nodes];
+      nodes.push(node);
+      return { ...p, lines: { ...p.lines, [activeLineId]: { ...line, nodes } } };
+    });
+    setSharedDraft(null);
+    setEditMode('station');
+    const host = state.lines[hostLineId];
+    showToast(`Now runs along ${host ? lineIdentityAt(host).displayName : 'the other line'} — stations get a gradient, no interchange`);
+  };
+  const updateSharedStretch = (lineId: string, nodeId: string, patch: { fromDate?: string | null; toDate?: string | null }) => {
+    setState((p) => {
+      const line = p.lines[lineId];
+      if (!line) return p;
+      const nodes = line.nodes.map((n): LineNode => (n.type === 'shared' && n.id === nodeId ? { ...n, ...patch } : n));
+      return { ...p, lines: { ...p.lines, [lineId]: { ...line, nodes } } };
+    });
+  };
+  const deleteSharedStretch = (lineId: string, nodeId: string) => {
+    setState((p) => {
+      const line = p.lines[lineId];
+      if (!line) return p;
+      return { ...p, lines: { ...p.lines, [lineId]: { ...line, nodes: line.nodes.filter((n) => !(n.type === 'shared' && n.id === nodeId)) } } };
+    });
+    showToast('Shared stretch removed');
+  };
+
   // ---------- Interactive closures ----------
   const expandSegmentsForState = (segments: ClosureSegment[], st: AppState): ClosureSegment[] => {
     const seen = new Set<string>();
@@ -426,7 +509,7 @@ export default function App() {
     segments.forEach((seg) => {
       const line = st.lines[seg.lineId];
       if (!line) return;
-      expandSectionToElementarySegments(line, seg, st.stations).forEach((el) => {
+      expandSectionToElementarySegments(line, seg, st).forEach((el) => {
         const k = segmentKey(el.lineId, el.fromStationId, el.toStationId);
         if (!seen.has(k)) { seen.add(k); out.push(el); }
       });
@@ -556,7 +639,7 @@ export default function App() {
 
   const saveToFile = () => {
     const data = {
-      version: 27,
+      version: 28,
       savedAt: new Date().toISOString(),
       stations: state.stations, lines: state.lines, transfers: state.transfers ?? {}, closures: state.closures ?? {},
       appearance,
@@ -630,6 +713,9 @@ export default function App() {
         const lines: Record<string, Line> = {};
         const normalizeNode = (raw: Record<string, unknown>): LineNode | null => {
           if (!raw || typeof raw !== 'object') return null;
+          if (raw.type === 'shared' && typeof raw.lineId === 'string' && typeof raw.fromNode === 'string' && typeof raw.toNode === 'string') {
+            return { type: 'shared', id: typeof raw.id === 'string' && raw.id ? raw.id : genId(), lineId: raw.lineId, fromNode: raw.fromNode, toNode: raw.toNode, fromDate: typeof raw.fromDate === 'string' && raw.fromDate ? raw.fromDate : null, toDate: typeof raw.toDate === 'string' && raw.toDate ? raw.toDate : null };
+          }
           if (raw.type === 'station' && typeof raw.id === 'string' && stations[raw.id]) {
             return { type: 'station', id: raw.id, openDate: typeof raw.openDate === 'string' && raw.openDate ? raw.openDate : undefined };
           }
@@ -722,7 +808,7 @@ export default function App() {
           const stationIds = Array.isArray(cl.stationIds) ? cl.stationIds.filter((sid): sid is string => typeof sid === 'string' && Boolean(stations[sid])) : [];
           const validSegs: ClosureSegment[] = ((Array.isArray(cl.segments) ? cl.segments : []) as (Record<string, unknown> | null)[]).flatMap((sg) => {
             if (!sg || typeof sg.lineId !== 'string' || typeof sg.fromStationId !== 'string' || typeof sg.toStationId !== 'string' || !lines[sg.lineId]) return [];
-            return expandSectionToElementarySegments(lines[sg.lineId], { fromStationId: sg.fromStationId, toStationId: sg.toStationId }, stations);
+            return expandSectionToElementarySegments(lines[sg.lineId], { fromStationId: sg.fromStationId, toStationId: sg.toStationId }, { stations, lines, transfers });
           });
           if (stationIds.length || validSegs.length) {
             closures[id] = { id, title: typeof cl.title === 'string' && cl.title.trim() ? cl.title.trim() : undefined, closeDate: cl.closeDate, reopenDate, disappearAfterMonths: reopenDate ? null : normalizeDisappearDelay(cl.disappearAfterMonths), stationIds, segments: validSegs };
@@ -731,7 +817,7 @@ export default function App() {
         // legacy line.sectionClosures → closures
         Object.values(lines).forEach((line) => {
           line.sectionClosures?.forEach((sc) => {
-            const segments = expandSectionToElementarySegments(line, sc, stations);
+            const segments = expandSectionToElementarySegments(line, sc, tempState);
             if (!segments.length) return;
             const id = 'cl_sec_' + sc.id;
             closures[id] = { id, closeDate: sc.closeDate, reopenDate: sc.reopenDate ?? null, disappearAfterMonths: sc.reopenDate ? null : normalizeDisappearDelay(sc.disappearAfterMonths), stationIds: [], segments };
@@ -796,7 +882,9 @@ export default function App() {
     ? '🚧 Closure selection — click track sections and stations on the map to toggle them (Esc = cancel)'
     : !activeLine
       ? 'Select or create a line, then click the map'
-      : `Line ${activeLine.label} — click to add ${editMode === 'waypoint' ? 'waypoints' : 'stations'} · drag markers to move`;
+      : editMode === 'shared'
+        ? `Line ${activeLine.label} — ⇉ click two nodes of another line to run along it`
+        : `Line ${activeLine.label} — click to add ${editMode === 'waypoint' ? 'waypoints' : 'stations'} · drag markers to move`;
 
   return (
     <div className="flex h-dvh w-screen overflow-hidden bg-[var(--bg)] text-[var(--text)]">
@@ -808,6 +896,8 @@ export default function App() {
           onSelectStation={setSelectedStationId} onSelectWaypoint={setSelectedWaypointId}
           onToggleClosureStation={toggleClosureStation} onToggleClosureSegment={toggleClosureSegment}
           onAddStation={addStation} onAddWaypoint={addWaypoint}
+          sharedDraft={sharedDraft}
+          onPickSharedNode={pickSharedNode}
           onDragStation={dragStation} onMoveWaypoint={moveWaypoint}
         />
 
@@ -843,6 +933,12 @@ export default function App() {
         recordMoves={recordMoves} autoStepMonths={autoStepMonths} appearance={appearance} mobileOpen={mobileOpen}
         setActiveLineId={(id) => { setActiveLineId(id); setSelectedWaypointId(null); }}
         setEditMode={setEditMode}
+        sharedDraft={sharedDraft}
+        onStartSharedPick={startSharedPick}
+        onCancelSharedPick={cancelSharedPick}
+        onAddSharedStretch={addSharedStretch}
+        onUpdateSharedStretch={updateSharedStretch}
+        onDeleteSharedStretch={deleteSharedStretch}
         setSelectedStationId={setSelectedStationId} setSelectedWaypointId={setSelectedWaypointId}
         setEditorDate={setEditorDate} setRecordMoves={setRecordMoves} setAutoStepMonths={setAutoStepMonths}
         setAppearance={setAppearance}
