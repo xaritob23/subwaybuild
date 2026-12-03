@@ -3,7 +3,7 @@
  * No audio files are needed; everything is generated in the browser.
  */
 
-export type MusicTrackId = 'none' | 'ambient' | 'pulse' | 'curious';
+export type MusicTrackId = 'none' | 'ambient' | 'pulse' | 'curious' | (string & {});
 
 export interface TrackDef {
   id: Exclude<MusicTrackId, 'none'>;
@@ -33,7 +33,7 @@ export const MUSIC_TRACKS: TrackDef[] = [
 ];
 
 /** Kind of UI event the player reports for sound effects. */
-export type SfxKind = 'open' | 'close' | 'reopen' | 'rename' | 'relocate' | 'transfer' | 'align' | 'shared';
+export type SfxKind = 'open' | 'close' | 'reopen' | 'rename' | 'relocate' | 'transfer' | 'align' | 'shared' | 'note';
 
 export class AudioEngine {
   private ctx: AudioContext | null = null;
@@ -51,6 +51,10 @@ export class AudioEngine {
   private _sfxVolume = 0.6;
   private _enabled = true;
   private _sfxEnabled = true;
+  // user-uploaded music (looped AudioBufferSource through the same music bus)
+  private customSource: AudioBufferSourceNode | null = null;
+  private customId: string | null = null;
+  private customToken = 0;
 
   get supported(): boolean {
     return typeof window !== 'undefined' && Boolean(window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext);
@@ -102,12 +106,20 @@ export class AudioEngine {
   setSfxEnabled(v: boolean): void { this._sfxEnabled = v; }
   get sfxEnabled(): boolean { return this._sfxEnabled; }
 
-  get currentTrack(): MusicTrackId { return this.track?.id ?? 'none'; }
+  get currentTrack(): MusicTrackId { return this.track?.id ?? this.customId ?? 'none'; }
 
-  /** Start (or switch) generative music. Pass 'none' to stop. */
-  startMusic(id: MusicTrackId): void {
+  /**
+   * Start (or switch) background music. Pass 'none' to stop.
+   * Built-in ids ('ambient' | 'pulse' | 'curious') play the generative soundtrack;
+   * 'custom:<id>' plays the user-uploaded file whose data URL is passed as `customDataUrl`.
+   */
+  startMusic(id: MusicTrackId, customDataUrl?: string): void {
     if (!this.supported) return;
     if (id === 'none') { this.stopMusic(); return; }
+    if (typeof id === 'string' && id.startsWith('custom:')) {
+      void this.startCustomMusic(id, customDataUrl);
+      return;
+    }
     const def = MUSIC_TRACKS.find((t) => t.id === id) ?? MUSIC_TRACKS[0];
     if (this.track?.id === def.id && this.musicTimer !== null) return;
     this.stopMusic();
@@ -132,7 +144,47 @@ export class AudioEngine {
     this.musicTimer = window.setInterval(tick, 50);
   }
 
-  stopMusic(): void {
+  /** Play a user-uploaded audio file (data URL) looped through the music bus. */
+  async startCustomMusic(id: string, dataUrl?: string): Promise<void> {
+    if (!this.supported || !dataUrl) return;
+    this.unlock();
+    if (!this.ctx) return;
+    const token = ++this.customToken;
+    this.stopGenerative();
+    this.stopCustomSource();
+    this.customId = id;
+    try {
+      const res = await fetch(dataUrl);
+      const buf = await res.arrayBuffer();
+      const audioBuf = await this.ctx.decodeAudioData(buf);
+      if (token !== this.customToken || this.customId !== id) return; // superseded by a newer request
+      if (!this._enabled) return;
+      this.playCustomBuffer(audioBuf);
+    } catch {
+      if (this.customId === id) this.customId = null;
+    }
+  }
+
+  private playCustomBuffer(buf: AudioBuffer): void {
+    if (!this.ctx || !this.musicBus) return;
+    this.stopCustomSource();
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
+    src.connect(this.musicBus);
+    src.start();
+    this.customSource = src;
+  }
+
+  private stopCustomSource(): void {
+    if (this.customSource) {
+      try { this.customSource.stop(); } catch { /* already stopped */ }
+      try { this.customSource.disconnect(); } catch { /* already disconnected */ }
+      this.customSource = null;
+    }
+  }
+
+  private stopGenerative(): void {
     if (this.musicTimer !== null) { window.clearInterval(this.musicTimer); this.musicTimer = null; }
     const ctx = this.ctx;
     if (ctx) {
@@ -146,6 +198,13 @@ export class AudioEngine {
     }
     this.padVoices = [];
     this.track = null;
+  }
+
+  stopMusic(): void {
+    this.customToken++;
+    this.stopGenerative();
+    this.stopCustomSource();
+    this.customId = null;
   }
 
   private scheduleStep(step: number, time: number, stepDur: number): void {
@@ -265,6 +324,12 @@ export class AudioEngine {
       }
       case 'shared': {
         this.sweep(ctx, bus, 180, 520, t, 0.45, 0.35, 'sine');
+        break;
+      }
+      case 'note': {
+        // soft two-note cue for a "Note" overview beat
+        this.blip(ctx, bus, 659.25, t, 0.12, 0.35);
+        this.blip(ctx, bus, 523.25, t + 0.12, 0.18, 0.35);
         break;
       }
     }

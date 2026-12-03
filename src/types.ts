@@ -21,7 +21,7 @@ export interface StationStop {
 
 export type LineNode = StationStop | WaypointNode;
 
-export type DisappearDelayMonths = 6 | 12 | 60 | 120;
+export type DisappearDelayMonths = 0 | 6 | 12 | 60 | 120;
 
 export interface ClosureDates {
   closeDate?: string | null;
@@ -108,6 +108,14 @@ export interface Transfer {
   openDate?: string | null;
 }
 
+/** A user-uploaded music file stored inside the project JSON as a data URL. */
+export interface CustomMusicTrack {
+  id: string;
+  name: string;
+  /** data:audio/... base64 URL */
+  dataUrl: string;
+}
+
 /** Player settings: appearance of the animation, what is shown, and how video/audio are exported. */
 export interface PlayerSettings {
   /** Multiplier for station markers (1 = default size). */
@@ -117,6 +125,8 @@ export interface PlayerSettings {
   showMapBg: boolean;
   showNames: boolean;
   showLegend: boolean;
+  /** Animation playback speed multiplier (1 = normal). Custom values allowed. */
+  playbackSpeed: number;
   /** Video output */
   videoFormat: 'mp4' | 'webm';
   videoQuality: '1080p' | '720p' | '480p';
@@ -124,7 +134,10 @@ export interface PlayerSettings {
   videoBitrateKbps: number;
   /** Audio */
   audioEnabled: boolean;
-  musicTrack: 'none' | 'ambient' | 'pulse' | 'curious';
+  /** 'none' | built-in track id ('ambient' | 'pulse' | 'curious') | 'custom:<CustomMusicTrack.id>' */
+  musicTrack: string;
+  /** User-uploaded music files (multiple allowed), stored in the project JSON. */
+  customTracks: CustomMusicTrack[];
   musicVolume: number; // 0..1
   sfxEnabled: boolean;
   sfxVolume: number; // 0..1
@@ -136,22 +149,33 @@ export const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   showMapBg: true,
   showNames: true,
   showLegend: true,
+  playbackSpeed: 1,
   videoFormat: 'mp4',
   videoQuality: '1080p',
   videoFps: 30,
   videoBitrateKbps: 8000,
   audioEnabled: true,
   musicTrack: 'ambient',
+  customTracks: [],
   musicVolume: 0.35,
   sfxEnabled: true,
   sfxVolume: 0.6,
 };
+
+/** A "Note" timeline event: on its date the camera surveys the whole system. */
+export interface TimelineNote {
+  id: string;
+  /** 'YYYY-MM-DD' */
+  date: string;
+  text: string;
+}
 
 export interface AppState {
   stations: Record<string, Station>;
   lines: Record<string, Line>;
   transfers?: Record<string, Transfer>;
   closures?: Record<string, NetworkClosure>;
+  notes?: Record<string, TimelineNote>;
 }
 
 export type EventKind =
@@ -162,7 +186,8 @@ export type EventKind =
   | 'relocate'
   | 'wpmove'
   | 'close'
-  | 'reopen';
+  | 'reopen'
+  | 'note';
 
 export interface MapEvent {
   id: string;

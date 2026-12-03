@@ -158,6 +158,14 @@ function summarizeBeat(evs: MapEvent[], state: AppState): { kind: TimelineBeat['
   return { kind: 'multi', title: `${evs.length} network updates`, detail: evs.slice(0, 2).map((e) => e.title).join(' · '), color: evs[0].color };
 }
 
+function flyDurationMs(from: View, to: View): number {
+  const pA = projectLL([from.lat, from.lng], Z_REF);
+  const pB = projectLL([to.lat, to.lng], Z_REF);
+  const zAvg = (from.zoom + to.zoom) * 0.5;
+  const distPx = Math.hypot(pB.x - pA.x, pB.y - pA.y) * Math.pow(2, zAvg - Z_REF);
+  return Math.round(Math.max(1050, Math.min(1750, 950 + distPx * 0.45)));
+}
+
 export function buildTimeline(state: AppState, w: number, h: number): BuiltTimeline {
   const safeW = Math.max(320, w || 960);
   const safeH = Math.max(240, h || 600);
@@ -166,6 +174,11 @@ export function buildTimeline(state: AppState, w: number, h: number): BuiltTimel
   if (!raw.length) {
     return { beats: [], overview, endSimT: Date.now(), totalDurationMs: 0, introHoldMs: INTRO_HOLD_MS, introFlyMs: INTRO_FLY_MS, outroFlyMs: OUTRO_FLY_MS, outroHoldMs: OUTRO_HOLD_MS };
   }
+  // "Today" (local midnight): when the simulated date reaches today, the camera
+  // surveys the whole system before continuing into the future.
+  const now = new Date();
+  const todayTs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const todayIso = `${String(now.getFullYear()).padStart(4, '0')}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   const groups: MapEvent[][] = [];
   for (const ev of raw) {
     const last = groups[groups.length - 1];
@@ -194,13 +207,10 @@ export function buildTimeline(state: AppState, w: number, h: number): BuiltTimel
       }
       view = { lat: center[0], lng: center[1], zoom };
     }
+    // "Note" beats (and any beat dated today) survey the whole system.
+    if (evs.some((e) => e.kind === 'note') || ts === todayTs) view = { ...overview };
     if (index > 0) {
-      const prev = beats[index - 1].view;
-      const pA = projectLL([prev.lat, prev.lng], Z_REF);
-      const pB = projectLL([view.lat, view.lng], Z_REF);
-      const zAvg = (prev.zoom + view.zoom) * 0.5;
-      const distPx = Math.hypot(pB.x - pA.x, pB.y - pA.y) * Math.pow(2, zAvg - Z_REF);
-      cursor += Math.round(Math.max(1050, Math.min(1750, 950 + distPx * 0.45)));
+      cursor += flyDurationMs(beats[index - 1].view, view);
     }
     const summary = summarizeBeat(evs, state);
     const holdStartMs = cursor;
@@ -208,6 +218,42 @@ export function buildTimeline(state: AppState, w: number, h: number): BuiltTimel
     cursor = holdEndMs;
     beats.push({ id: `beat_${ts}_${index}`, index, date: evs[0].date, ts, events: evs, ...summary, highlightPts, view, holdStartMs, holdEndMs });
   });
+
+  // Insert a dedicated "Today" overview beat when today falls after the first
+  // event and no beat already covers today (an existing today beat already
+  // surveys the whole system via the rule above).
+  if (todayTs > beats[0].ts && !beats.some((b) => b.ts === todayTs)) {
+    const insertAt = beats.findIndex((b) => b.ts > todayTs);
+    const at = insertAt === -1 ? beats.length : insertAt;
+    const prev = at > 0 ? beats[at - 1] : null;
+    const next = at < beats.length ? beats[at] : null;
+    const todayEvent: MapEvent = {
+      id: 'ev_today_overview', date: todayIso, ts: todayTs, kind: 'note',
+      title: 'Today', detail: 'Current network', latlng: [overview.lat, overview.lng],
+      highlightPts: [], color: '#0b5fd1',
+    };
+    const flyIn = prev ? flyDurationMs(prev.view, overview) : 0;
+    const holdStartMs = (prev ? prev.holdEndMs : INTRO_HOLD_MS + INTRO_FLY_MS) + flyIn;
+    const holdEndMs = holdStartMs + HOLD_MS;
+    const todayBeat: TimelineBeat = {
+      id: `beat_today_${todayTs}`, index: at, date: todayIso, ts: todayTs, events: [todayEvent],
+      kind: 'note', title: 'Today', detail: 'Current network', color: '#0b5fd1',
+      highlightPts: [], view: { ...overview }, holdStartMs, holdEndMs,
+    };
+    if (next) {
+      const flyOut = flyDurationMs(overview, next.view);
+      const shift = holdEndMs + flyOut - next.holdStartMs;
+      for (let i = at; i < beats.length; i++) {
+        beats[i].holdStartMs += shift;
+        beats[i].holdEndMs += shift;
+      }
+      cursor += shift;
+    } else {
+      cursor = holdEndMs;
+    }
+    beats.splice(at, 0, todayBeat);
+    beats.forEach((b, i) => { b.index = i; });
+  }
 
   const lastTs = beats[beats.length - 1].ts;
   const maxVanish = maxClosureVanishDate(state);

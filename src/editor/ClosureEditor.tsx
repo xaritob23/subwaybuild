@@ -176,7 +176,7 @@ export function ClosurePickerSection({ state, activeLine, draft, onStartPick, on
                 {period && (
                   <div className="mt-0.5 text-[10px] font-medium text-[var(--text-2)]">
                     {fmtDate(period.start)}
-                    {period.end === null ? ` · Permanent${cl.disappearAfterMonths ? ` · vanishes after ${formatDisappearDelay(cl.disappearAfterMonths)}` : ''}` : ` → ${fmtDate(period.end)}`}
+                    {period.end === null ? ` · Permanent${cl.disappearAfterMonths === 0 ? ' · vanishes immediately' : cl.disappearAfterMonths ? ` · vanishes after ${formatDisappearDelay(cl.disappearAfterMonths)}` : ''}` : ` → ${fmtDate(period.end)}`}
                   </div>
                 )}
                 <div className="mt-1.5 flex gap-3 text-[10px]">

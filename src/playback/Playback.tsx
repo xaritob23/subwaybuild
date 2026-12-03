@@ -18,14 +18,33 @@ interface Props {
 
 const KIND_ICON: Record<TimelineBeat['kind'], string> = {
   station: '🚉', line: '🚇', transfer: '⇄', rename: '🏷️', relocate: '📍',
-  wpmove: '🛠️', close: '🚧', reopen: '🔓', multi: '✨',
+  wpmove: '🛠️', close: '🚧', reopen: '🔓', note: '📝', multi: '✨',
 };
 
 /** Which sound effect plays when a stage becomes active. */
 const SFX_FOR: Record<TimelineBeat['kind'], SfxKind | null> = {
   station: 'open', line: 'open', transfer: 'transfer', rename: 'rename', relocate: 'relocate',
-  wpmove: 'align', close: 'close', reopen: 'reopen', multi: 'open',
+  wpmove: 'align', close: 'close', reopen: 'reopen', note: 'note', multi: 'open',
 };
+
+const SPEED_PRESETS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5];
+const SPEED_MIN = 0.1;
+const SPEED_MAX = 10;
+export function clampSpeed(v: number): number {
+  if (!Number.isFinite(v)) return 1;
+  return Math.round(Math.min(SPEED_MAX, Math.max(SPEED_MIN, v)) * 100) / 100;
+}
+function fmtSpeed(v: number): string {
+  return `${v}×`;
+}
+function customTrackId(trackId: string): string | null {
+  return trackId.startsWith('custom:') ? trackId.slice('custom:'.length) : null;
+}
+function fmtFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 const TOOL_BTN = 'rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)] disabled:opacity-40 disabled:cursor-not-allowed';
 const SETTINGS_KEY = 'S';
@@ -99,19 +118,59 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
 }) {
   const [tab, setTab] = useState<Tab>('screen');
   const [previewing, setPreviewing] = useState<string | null>(null);
+  const [speedDraft, setSpeedDraft] = useState<string | null>(null);
+  const musicFileRef = useRef<HTMLInputElement>(null);
   const set = (patch: Partial<PlayerSettings>) => onChange({ ...settings, ...patch });
   const formatsSupported = formats.length > 0;
   const effFormat: VideoFormat = formats.includes(settings.videoFormat) ? settings.videoFormat : (formats[0] ?? 'webm');
 
-  const previewTrack = (id: typeof settings.musicTrack) => {
+  const dataUrlFor = (trackId: string): string | undefined => {
+    const cid = customTrackId(trackId);
+    if (!cid) return undefined;
+    return settings.customTracks.find((t) => t.id === cid)?.dataUrl;
+  };
+
+  const previewTrack = (id: string) => {
     if (previewing === id) { audioEngine.stopMusic(); setPreviewing(null); return; }
     audioEngine.unlock();
     audioEngine.setEnabled(true);
     audioEngine.setMusicVolume(settings.musicVolume);
-    audioEngine.startMusic(id);
+    audioEngine.startMusic(id, dataUrlFor(id));
     setPreviewing(id);
   };
   useEffect(() => () => { if (previewing) audioEngine.stopMusic(); }, [previewing]);
+
+  const onMusicFiles = (files: FileList | null) => {
+    if (!files?.length) return;
+    const list = Array.from(files).filter((f) => f.type.startsWith('audio/') || /\.(mp3|wav|ogg|m4a|aac|flac|webm)$/i.test(f.name));
+    if (!list.length) return;
+    // Read all files first, then append them in a single settings update.
+    Promise.all(list.map((file) => new Promise<{ name: string; dataUrl: string } | null>((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result ?? '');
+        resolve(dataUrl.startsWith('data:audio/') ? { name: file.name.replace(/\.[^.]+$/, ''), dataUrl } : null);
+      };
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(file);
+    }))).then((results) => {
+      const added = results.filter((r): r is { name: string; dataUrl: string } => r !== null).map((r, i) => ({
+        id: `ct_${Date.now().toString(36)}_${i}_${Math.random().toString(36).slice(2, 8)}`,
+        name: r.name,
+        dataUrl: r.dataUrl,
+      }));
+      if (added.length) set({ customTracks: [...settings.customTracks, ...added] });
+    });
+    if (musicFileRef.current) musicFileRef.current.value = '';
+  };
+
+  const removeCustomTrack = (id: string) => {
+    const next = settings.customTracks.filter((t) => t.id !== id);
+    const patch: Partial<PlayerSettings> = { customTracks: next };
+    if (settings.musicTrack === `custom:${id}`) patch.musicTrack = 'none';
+    if (previewing === `custom:${id}`) { audioEngine.stopMusic(); setPreviewing(null); }
+    onChange({ ...settings, ...patch });
+  };
 
   const tabs: { id: Tab; label: string; icon: string }[] = [
     { id: 'screen', label: 'Screen', icon: '🖥' },
@@ -158,6 +217,35 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
                 <button onClick={() => set({ stationScale: 1, lineWidth: 1 })} disabled={settings.stationScale === 1 && settings.lineWidth === 1}
                   className={TOOL_BTN + ' mt-1'}>↺ Reset appearance</button>
               </div>
+              <div className="border-t border-[var(--border)] pt-2">
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">⏩ Animation speed</div>
+                <div className="flex flex-wrap gap-1">
+                  {SPEED_PRESETS.map((s) => (
+                    <button key={s} type="button" onClick={() => set({ playbackSpeed: s })}
+                      className={'rounded-md border px-2 py-1 text-[11px] font-semibold transition-colors ' +
+                        (settings.playbackSpeed === s ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-2)] hover:bg-[var(--panel-2)]')}>
+                      {fmtSpeed(s)}
+                    </button>
+                  ))}
+                </div>
+                <Slider id="set-speed" label="Speed" value={Math.min(5, settings.playbackSpeed)} min={SPEED_MIN} max={5} step={0.05} format={(v) => fmtSpeed(v)}
+                  onChange={(v) => set({ playbackSpeed: clampSpeed(v) })} />
+                <div className="flex items-center gap-2 py-1 text-xs text-[var(--text-2)]">
+                  <span className="w-[120px] flex-shrink-0">Custom speed</span>
+                  <input type="number" aria-label="Custom animation speed" min={SPEED_MIN} max={SPEED_MAX} step={0.05}
+                    value={speedDraft ?? settings.playbackSpeed}
+                    onChange={(e) => setSpeedDraft(e.target.value)}
+                    onBlur={() => {
+                      const v = Number(speedDraft);
+                      if (speedDraft !== null && Number.isFinite(v) && v > 0) set({ playbackSpeed: clampSpeed(v) });
+                      setSpeedDraft(null);
+                    }}
+                    onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
+                    className="w-24 rounded-md border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs text-[var(--text)]" />
+                  <span className="text-[10px]">× (0.1–10, saved in the project JSON)</span>
+                </div>
+                <p className="text-[10px] leading-snug text-[var(--text-2)]">Speed also applies while recording video. The transport bar below stays in sync.</p>
+              </div>
             </div>
           )}
 
@@ -193,12 +281,43 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
               <div className={settings.audioEnabled ? '' : 'pointer-events-none opacity-50'}>
                 <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Background music</div>
                 <Segmented options={[{ value: 'none', label: 'None' }, ...MUSIC_TRACKS.map((t) => ({ value: t.id, label: t.name }))]} value={settings.musicTrack} onChange={(v) => { set({ musicTrack: v }); if (v === 'none') { audioEngine.stopMusic(); setPreviewing(null); } }} />
-                {settings.musicTrack !== 'none' && (
+                {settings.musicTrack !== 'none' && !customTrackId(settings.musicTrack) && (
                   <div className="mt-2 flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--panel-2)] px-3 py-2">
                     <span className="min-w-0 flex-1 text-[10px] text-[var(--text-2)]">{MUSIC_TRACKS.find((t) => t.id === settings.musicTrack)?.hint}</span>
                     <button onClick={() => previewTrack(settings.musicTrack)} className={TOOL_BTN}>{previewing === settings.musicTrack ? '⏹ Stop' : '▶ Preview'}</button>
                   </div>
                 )}
+                <div className="mt-3">
+                  <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">🎵 My music</div>
+                  <input ref={musicFileRef} type="file" accept="audio/*,.mp3,.wav,.ogg,.m4a,.aac,.flac,.webm" multiple className="hidden"
+                    onChange={(e) => onMusicFiles(e.target.files)} />
+                  <button type="button" onClick={() => musicFileRef.current?.click()} className={TOOL_BTN + ' w-full'}>＋ Add music file(s)</button>
+                  <p className="mt-1 text-[10px] leading-snug text-[var(--text-2)]">You can add several songs. They are stored inside the project JSON and loop during the animation / video recording.</p>
+                  {settings.customTracks.length > 0 && (
+                    <div className="mt-2 space-y-1.5">
+                      {settings.customTracks.map((t) => {
+                        const trackId = `custom:${t.id}`;
+                        const selected = settings.musicTrack === trackId;
+                        const sizeKb = Math.round((t.dataUrl.length * 3) / 4 / 1024);
+                        return (
+                          <div key={t.id} className={'flex items-center gap-2 rounded-md border px-2.5 py-2 ' + (selected ? 'border-[var(--accent)] bg-[var(--accent-soft)]' : 'border-[var(--border)] bg-[var(--panel-2)]')}>
+                            <button type="button" role="radio" aria-checked={selected} aria-label={`Use ${t.name} as background music`}
+                              onClick={() => set({ musicTrack: selected ? 'none' : trackId })}
+                              className={'flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-full border-2 ' + (selected ? 'border-[var(--accent)]' : 'border-[var(--border)]')}>
+                              {selected && <span className="h-2 w-2 rounded-full bg-[var(--accent)]" />}
+                            </button>
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-xs font-semibold text-[var(--text)]">{t.name}</span>
+                              <span className="block text-[10px] text-[var(--text-2)]">≈ {fmtFileSize(sizeKb * 1024)} · loops in the animation</span>
+                            </span>
+                            <button type="button" onClick={() => previewTrack(trackId)} className={TOOL_BTN + ' !px-2 !py-1 !text-[10px]'}>{previewing === trackId ? '⏹' : '▶'}</button>
+                            <button type="button" aria-label={`Remove ${t.name}`} onClick={() => removeCustomTrack(t.id)} className="px-1 text-xs font-bold text-[var(--danger)]">×</button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
                 <Slider id="set-music-vol" label="Music volume" value={settings.musicVolume} min={0} max={1} step={0.05} format={(v) => `${Math.round(v * 100)}%`}
                   onChange={(v) => { set({ musicVolume: v }); audioEngine.setMusicVolume(v); }} />
                 <div className="mt-2 border-t border-[var(--border)] pt-2">
@@ -207,7 +326,7 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
                     onChange={(v) => { set({ sfxVolume: v }); audioEngine.setSfxVolume(v); }} />
                 </div>
               </div>
-              <p className="text-[10px] leading-snug text-[var(--text-2)]">Music and effects are synthesised in the browser (no audio files). Browsers allow sound only after a click or key press.</p>
+              <p className="text-[10px] leading-snug text-[var(--text-2)]">Built-in music and effects are synthesised in the browser; your own songs are stored in the project JSON. Browsers allow sound only after a click or key press.</p>
             </div>
           )}
         </div>
@@ -237,7 +356,6 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
   const [videoError, setVideoError] = useState<string | null>(null);
   const [videoFile, setVideoFile] = useState<{ url: string; name: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [speedMul, setSpeedMul] = useState(1);
   const [uMs, setUMs] = useState(0);
   const [manualView, setManualView] = useState<View | null>(null);
 
@@ -252,8 +370,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
   const dragRef = useRef<{ startX: number; startY: number; baseView: View } | null>(null);
   const lastBeatIdxRef = useRef(-1);
 
-  const liveRef = useRef({ state, timeline, dark, speedMul, settings });
-  liveRef.current = { state, timeline, dark, speedMul, settings };
+  const liveRef = useRef({ state, timeline, dark, speedMul: settings.playbackSpeed, settings });
+  liveRef.current = { state, timeline, dark, speedMul: settings.playbackSpeed, settings };
   manualViewRef.current = manualView;
 
   const effFormat: VideoFormat = formats.includes(settings.videoFormat) ? settings.videoFormat : (formats[0] ?? 'webm');
@@ -520,7 +638,10 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
     playingRef.current = true;
     setPlaying(true);
     // background music starts with the recording
-    if (settings.audioEnabled) audioEngine.startMusic(settings.musicTrack);
+    if (settings.audioEnabled) {
+      const cid = customTrackId(settings.musicTrack);
+      audioEngine.startMusic(settings.musicTrack, cid ? settings.customTracks.find((t) => t.id === cid)?.dataUrl : undefined);
+    }
   };
 
   const stationCount = Object.keys(state.stations).length;
@@ -629,8 +750,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
             {playing ? '⏸ Pause' : '▶ Play'}
           </button>
           <button onClick={() => stepBeat(1)} disabled={recording} className={TOOL_BTN} title="Next event (→)">⏩</button>
-          <select aria-label="Animation speed" value={speedMul} disabled={recording}
-            onChange={(e) => setSpeedMul(Number(e.target.value))}
+          <select aria-label="Animation speed" value={settings.playbackSpeed} disabled={recording}
+            onChange={(e) => onSettingsChange({ ...settings, playbackSpeed: clampSpeed(Number(e.target.value)) })}
             className="rounded-md border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-xs text-[var(--text)] disabled:opacity-50">
             <option value={0.5}>0.5× speed</option>
             <option value={0.75}>0.75× speed</option>
@@ -638,6 +759,9 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
             <option value={1.5}>1.5× speed</option>
             <option value={2}>2× speed</option>
             <option value={3}>3× speed</option>
+            {![0.5, 0.75, 1, 1.5, 2, 3].includes(settings.playbackSpeed) && (
+              <option value={settings.playbackSpeed}>{fmtSpeed(settings.playbackSpeed)} speed (custom)</option>
+            )}
           </select>
           <div className="ml-auto text-xs font-semibold tabular-nums text-[var(--text)]">
             {fmtDuration(uMs)} / {fmtDuration(total)} · {fmtDate(uiSample.simT)}

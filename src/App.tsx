@@ -3,7 +3,7 @@ import type L from 'leaflet';
 import { DEFAULT_PLAYER_SETTINGS, type PlayerSettings } from './types';
 import type {
   AppState, ClosureSegment, LatLng, Line, LineNode, LineRename, MapEvent,
-  NetworkClosure, Station, StationMove, Transfer, WPEvent,
+  NetworkClosure, Station, StationMove, TimelineNote, Transfer, WPEvent,
 } from './types';
 import {
   deriveEvents, expandSectionToElementarySegments, genId, lineElementarySegments,
@@ -30,24 +30,44 @@ function cleanUnit(v: unknown, fallback: number): number {
   if (!Number.isFinite(n)) return fallback;
   return Math.min(1, Math.max(0, n));
 }
+/** Clamp & round a loaded playback speed to the supported 0.1–10 range. */
+function cleanSpeed(v: unknown, fallback: number): number {
+  const n = typeof v === 'number' ? v : Number(v);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.round(Math.min(10, Math.max(0.1, n)) * 100) / 100;
+}
 /** Merge a loaded (possibly partial / legacy) settings object onto defaults. */
 function cleanSettings(raw: unknown, legacyAppearance?: unknown): PlayerSettings {
   const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const ap = (legacyAppearance && typeof legacyAppearance === 'object' ? legacyAppearance : {}) as Record<string, unknown>;
   const oneOf = <T extends string>(v: unknown, allowed: readonly T[], fb: T): T => (typeof v === 'string' && (allowed as readonly string[]).includes(v) ? (v as T) : fb);
   const bitrate = Number(r.videoBitrateKbps);
+  const customTracks = Array.isArray(r.customTracks)
+    ? (r.customTracks as Record<string, unknown>[]).flatMap((t) => {
+        if (!t || typeof t.id !== 'string' || !t.id || typeof t.dataUrl !== 'string' || !t.dataUrl.startsWith('data:audio/')) return [];
+        return [{ id: t.id, name: typeof t.name === 'string' && t.name ? t.name : 'Custom track', dataUrl: t.dataUrl }];
+      })
+    : [];
+  const rawTrack = typeof r.musicTrack === 'string' ? r.musicTrack : DEFAULT_PLAYER_SETTINGS.musicTrack;
+  const musicTrack = rawTrack === 'none' || rawTrack === 'ambient' || rawTrack === 'pulse' || rawTrack === 'curious'
+    ? rawTrack
+    : rawTrack.startsWith('custom:') && customTracks.some((t) => `custom:${t.id}` === rawTrack)
+      ? rawTrack
+      : DEFAULT_PLAYER_SETTINGS.musicTrack;
   return {
     stationScale: cleanAppearance(r.stationScale ?? ap.stationScale, 1),
     lineWidth: cleanAppearance(r.lineWidth ?? ap.lineWidth, 1),
     showMapBg: typeof r.showMapBg === 'boolean' ? r.showMapBg : DEFAULT_PLAYER_SETTINGS.showMapBg,
     showNames: typeof r.showNames === 'boolean' ? r.showNames : DEFAULT_PLAYER_SETTINGS.showNames,
     showLegend: typeof r.showLegend === 'boolean' ? r.showLegend : DEFAULT_PLAYER_SETTINGS.showLegend,
+    playbackSpeed: cleanSpeed(r.playbackSpeed, DEFAULT_PLAYER_SETTINGS.playbackSpeed),
     videoFormat: oneOf(r.videoFormat, ['mp4', 'webm'] as const, DEFAULT_PLAYER_SETTINGS.videoFormat),
     videoQuality: oneOf(r.videoQuality, ['1080p', '720p', '480p'] as const, DEFAULT_PLAYER_SETTINGS.videoQuality),
     videoFps: r.videoFps === 60 ? 60 : 30,
     videoBitrateKbps: Number.isFinite(bitrate) && bitrate > 0 ? Math.round(Math.min(40_000, Math.max(500, bitrate))) : DEFAULT_PLAYER_SETTINGS.videoBitrateKbps,
     audioEnabled: typeof r.audioEnabled === 'boolean' ? r.audioEnabled : DEFAULT_PLAYER_SETTINGS.audioEnabled,
-    musicTrack: oneOf(r.musicTrack, ['none', 'ambient', 'pulse', 'curious'] as const, DEFAULT_PLAYER_SETTINGS.musicTrack),
+    musicTrack,
+    customTracks,
     musicVolume: cleanUnit(r.musicVolume, DEFAULT_PLAYER_SETTINGS.musicVolume),
     sfxEnabled: typeof r.sfxEnabled === 'boolean' ? r.sfxEnabled : DEFAULT_PLAYER_SETTINGS.sfxEnabled,
     sfxVolume: cleanUnit(r.sfxVolume, DEFAULT_PLAYER_SETTINGS.sfxVolume),
@@ -144,11 +164,14 @@ function buildDemoState(): AppState {
     cl_red_works: { id: 'cl_red_works', closeDate: '1956-02-01', reopenDate: '1956-06-01', stationIds: [], segments: [{ lineId: 'L1', fromStationId: 's_kom', toStationId: 's_lub' }] },
     cl_zat: { id: 'cl_zat', closeDate: '1960-05-01', reopenDate: null, disappearAfterMonths: 12, stationIds: ['s_zat'], segments: [{ lineId: 'L2', fromStationId: 's_pav', toStationId: 's_zat' }] },
   };
-  return { stations, lines, transfers, closures };
+  const notes: Record<string, TimelineNote> = {
+    note_demo_1955: { id: 'note_demo_1955', date: '1955-01-01', text: 'Mid-century network overview' },
+  };
+  return { stations, lines, transfers, closures, notes };
 }
 
 export default function App() {
-  const [state, setState] = useState<AppState>({ stations: {}, lines: {}, transfers: {}, closures: {} });
+  const [state, setState] = useState<AppState>({ stations: {}, lines: {}, transfers: {}, closures: {}, notes: {} });
   const [activeLineId, setActiveLineId] = useState<string | null>(null);
   const [selectedStationId, setSelectedStationId] = useState<string | null>(null);
   const [selectedWaypointId, setSelectedWaypointId] = useState<string | null>(null);
@@ -240,7 +263,7 @@ export default function App() {
         const segments = cl.segments.filter((s) => s.lineId !== id && stations[s.fromStationId] && stations[s.toStationId]);
         if (stationIds.length || segments.length) closures[cl.id] = { ...cl, stationIds, segments };
       });
-      return { stations, lines, transfers, closures };
+      return { stations, lines, transfers, closures, notes: p.notes ?? {} };
     });
     if (activeLineId === id) setActiveLineId(null);
     setSelectedWaypointId(null);
@@ -366,7 +389,7 @@ export default function App() {
         const segments = cl.segments.filter((s) => s.fromStationId !== id && s.toStationId !== id);
         if (stationIds.length || segments.length) closures[cl.id] = { ...cl, stationIds, segments };
       });
-      return { stations, lines, transfers, closures };
+      return { stations, lines, transfers, closures, notes: p.notes ?? {} };
     });
     if (selectedStationId === id) setSelectedStationId(null);
     showToast('Station deleted');
@@ -530,6 +553,28 @@ export default function App() {
     showToast('Closure removed');
   };
 
+  // ---------- Notes ("Примечание") ----------
+  const addNote = () => {
+    const id = genId();
+    const date = editorDate || today();
+    setState((p) => ({ ...p, notes: { ...(p.notes ?? {}), [id]: { id, date, text: '' } } }));
+    showToast('Note added — type its text');
+  };
+  const updateNote = (id: string, patch: { date?: string; text?: string }) => {
+    setState((p) => {
+      const note = p.notes?.[id];
+      return note ? { ...p, notes: { ...(p.notes ?? {}), [id]: { ...note, ...patch } } } : p;
+    });
+  };
+  const deleteNote = (id: string) => {
+    setState((p) => {
+      const notes = { ...(p.notes ?? {}) };
+      delete notes[id];
+      return { ...p, notes };
+    });
+    showToast('Note removed');
+  };
+
   // ---------- Auto dates & Demo ----------
   const autoAssignDates = () => {
     setState((p) => {
@@ -583,9 +628,9 @@ export default function App() {
 
   const saveToFile = () => {
     const data = {
-      version: 29,
+      version: 30,
       savedAt: new Date().toISOString(),
-      stations: state.stations, lines: state.lines, transfers: state.transfers ?? {}, closures: state.closures ?? {},
+      stations: state.stations, lines: state.lines, transfers: state.transfers ?? {}, closures: state.closures ?? {}, notes: state.notes ?? {},
       playerSettings: settings,
       settings: { dark, tilesKey, editorDate, recordMoves },
     };
@@ -778,7 +823,17 @@ export default function App() {
           st.closeDate = undefined; st.reopenDate = undefined; st.closeScope = undefined;
         });
 
-        setState({ stations, lines, transfers, closures });
+        // 5. Notes ("Примечание")
+        const notes: Record<string, TimelineNote> = {};
+        const rawNotes: Record<string, unknown>[] = Array.isArray(data.notes) ? data.notes : Object.values((data.notes ?? {}) as Record<string, Record<string, unknown>>);
+        rawNotes.forEach((n) => {
+          if (!n || typeof n.date !== 'string' || typeof n.text !== 'string') return;
+          if (parseDate(n.date) === null) return;
+          const id = typeof n.id === 'string' && n.id ? n.id : genId();
+          notes[id] = { id, date: n.date, text: n.text };
+        });
+
+        setState({ stations, lines, transfers, closures, notes });
         setActiveLineId(null);
         setSelectedStationId(null);
         setSelectedWaypointId(null);
@@ -807,7 +862,7 @@ export default function App() {
 
   const clearAll = () => {
     if (!window.confirm('Clear the whole map?')) return;
-    setState({ stations: {}, lines: {}, transfers: {}, closures: {} });
+    setState({ stations: {}, lines: {}, transfers: {}, closures: {}, notes: {} });
     setActiveLineId(null);
     setSelectedStationId(null);
     setSelectedWaypointId(null);
@@ -886,6 +941,7 @@ export default function App() {
         onSelectEntireLineClosure={selectEntireLineClosure}
         onToggleClosureStation={toggleClosureStation} onToggleClosureSegment={toggleClosureSegment}
         onSaveClosureDraft={saveClosureDraft} onCancelClosureDraft={() => setClosureDraft(null)} onDeleteClosure={deleteClosure}
+        onAddNote={addNote} onUpdateNote={updateNote} onDeleteNote={deleteNote}
         onUpdateWaypointEventDate={updateWaypointEventDate} onDeleteWaypointEvent={deleteWaypointEvent} onDeleteWaypoint={deleteWaypoint}
         onLoadDemo={loadDemo} onHelp={() => openTutorial(0)}
         onSave={saveToFile} onLoad={loadFromFile} onAnimate={() => setShowPlayback(true)} onClearAll={clearAll}

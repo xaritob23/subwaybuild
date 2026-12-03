@@ -427,14 +427,15 @@ export function transferStartedAt(tr: Transfer, state: AppState, time: number): 
 }
 
 // ---------- closures ----------
-export const DISAPPEAR_DELAY_OPTIONS: readonly DisappearDelayMonths[] = [6, 12, 60, 120];
+export const DISAPPEAR_DELAY_OPTIONS: readonly DisappearDelayMonths[] = [0, 6, 12, 60, 120];
 
 export function normalizeDisappearDelay(val: unknown): DisappearDelayMonths | null {
   const n = typeof val === 'string' && val.trim() ? Number(val) : val;
-  return n === 6 || n === 12 || n === 60 || n === 120 ? n : null;
+  return n === 0 || n === 6 || n === 12 || n === 60 || n === 120 ? n : null;
 }
 
 export function formatDisappearDelay(months?: DisappearDelayMonths | null): string {
+  if (months === 0) return 'Immediately';
   if (months === 6) return '6 months';
   if (months === 12) return '1 year';
   if (months === 60) return '5 years';
@@ -447,7 +448,11 @@ export function readClosurePeriod(dates: ClosureDates): { start: number; end: nu
   const end = parseDate(dates.reopenDate);
   if (start === null || (dates.reopenDate && (end === null || end <= start))) return null;
   const delay = normalizeDisappearDelay(dates.disappearAfterMonths);
-  const vanish = end === null && dates.closeDate && delay !== null ? parseDate(stepIsoDate(dates.closeDate, delay)) : null;
+  // delay === 0: vanish right after the closing beat (grey trace only during the
+  // closing animation itself, gone by the next beat) instead of lingering for months.
+  const vanish = end === null && dates.closeDate && delay !== null
+    ? (delay === 0 ? start + DAY : parseDate(stepIsoDate(dates.closeDate, delay)))
+    : null;
   return { start, end, vanish };
 }
 
@@ -747,7 +752,6 @@ interface EventTarget { id: string; title: string; detail: string; color: string
 function appendClosureEvents(events: MapEvent[], dates: ClosureDates, targetAt: (time: number) => EventTarget, stillClosedAt?: (time: number) => boolean) {
   const period = readClosurePeriod(dates);
   if (!period || !dates.closeDate) return;
-  const suffix = period.end === null && dates.disappearAfterMonths ? ` · vanishes after ${formatDisappearDelay(dates.disappearAfterMonths)}` : '';
   const append = (kind: 'close' | 'reopen', date: string, ts: number) => {
     const target = targetAt(ts);
     if (!target.points.length) return;
@@ -755,7 +759,7 @@ function appendClosureEvents(events: MapEvent[], dates: ClosureDates, targetAt: 
     events.push({
       id: `ev_${kind}_${target.id}`,
       title: stillClosed ? `${target.title}: closure ended` : `${target.title} ${kind === 'close' ? 'closed' : 'reopened'}`,
-      detail: stillClosed ? `${target.detail} | Another closure remains` : kind === 'close' ? `${target.detail}${suffix}` : target.detail,
+      detail: stillClosed ? `${target.detail} | Another closure remains` : target.detail,
       kind, date, ts,
       latlng: centroid(target.points),
       focusPoints: target.points.length > 1 ? target.points : undefined,
@@ -928,6 +932,18 @@ export function deriveEvents(state: AppState): MapEvent[] {
     const pb = stationPositionAt(b, time);
     evs.push({ id: `ev_transfer_${tr.id}`, date: isoDate(time), ts: time, kind: 'transfer', title: `${stationNameAt(a, time)} to ${stationNameAt(b, time)}`,
       detail: 'Transfer passage opens', latlng: centroid([pa, pb]), focusPoints: [pa, pb], highlightPts: [pa, pb], color: '#465764' });
+  }
+
+  // "Note" events: on their date the camera surveys the whole system (see timeline.ts).
+  const allPts = allPoints(state);
+  const noteCenter: LatLng = allPts.length ? centroid(allPts) : [55.75, 37.62];
+  for (const note of Object.values(state.notes ?? {})) {
+    if (!note || typeof note.text !== 'string') continue;
+    const text = note.text.trim();
+    const ts = parseDate(note.date);
+    if (!text || ts === null) continue;
+    evs.push({ id: `ev_note_${note.id}`, date: isoDate(ts), ts, kind: 'note', title: text,
+      detail: 'Note', latlng: noteCenter, highlightPts: [], color: '#0b5fd1' });
   }
 
   evs.sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));

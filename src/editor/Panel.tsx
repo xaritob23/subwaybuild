@@ -58,6 +58,9 @@ export interface PanelProps {
   onSaveClosureDraft: () => void;
   onCancelClosureDraft: () => void;
   onDeleteClosure: (id: string) => void;
+  onAddNote: () => void;
+  onUpdateNote: (id: string, patch: { date?: string; text?: string }) => void;
+  onDeleteNote: (id: string) => void;
   onUpdateWaypointEventDate: (lineId: string, wpId: string, idx: number, date: string | null) => void;
   onDeleteWaypointEvent: (lineId: string, wpId: string, idx: number) => void;
   onDeleteWaypoint: (lineId: string, wpId: string) => void;
@@ -344,6 +347,41 @@ export default function Panel(props: PanelProps) {
           onSelectEntireLine={props.onSelectEntireLineClosure} onToggleStation={props.onToggleClosureStation}
           onToggleSegment={props.onToggleClosureSegment} onSaveDraft={props.onSaveClosureDraft}
           onCancelDraft={props.onCancelClosureDraft} onDeleteClosure={props.onDeleteClosure} />
+
+        {/* Notes ("Примечание"): on their date the camera surveys the whole system */}
+        <div className="border-b border-[var(--border)] px-3.5 py-3">
+          <SectionTitle>📝 Notes</SectionTitle>
+          <p className="mb-2 text-[10px] leading-snug text-[var(--text-2)]">
+            On a note&apos;s date the animation camera shows the whole network. New notes use the current <b>Event date</b>.
+          </p>
+          {(() => {
+            const notes = Object.values(state.notes ?? {}).sort((a, b) => (parseDate(a.date) ?? 0) - (parseDate(b.date) ?? 0));
+            return (
+              <>
+                {notes.length > 0 && (
+                  <div className="mb-2 space-y-1.5">
+                    {notes.map((n, idx) => (
+                      <div key={n.id} className="space-y-1 rounded-md border border-[var(--border)] bg-[var(--panel-2)] p-2">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[10px] font-semibold text-[var(--text-2)]">Note #{idx + 1}</span>
+                          <input type="date" aria-label={`Note ${idx + 1} date`} value={n.date}
+                            className="ml-auto rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
+                            onChange={(e) => props.onUpdateNote(n.id, { date: e.target.value })} />
+                          <button type="button" aria-label={`Remove note ${idx + 1}`} onClick={() => props.onDeleteNote(n.id)}
+                            className="px-1 text-xs font-bold text-[var(--danger)]" title="Remove note">×</button>
+                        </div>
+                        <input type="text" aria-label={`Note ${idx + 1} text`} placeholder="Note text shown in the animation" className={inputCls} value={n.text}
+                          onChange={(e) => props.onUpdateNote(n.id, { text: e.target.value })} />
+                        {n.date && <div className="text-[10px] text-[var(--text-2)]">{fmtDate(parseDate(n.date) ?? 0)}</div>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <button type="button" onClick={props.onAddNote} className={btnCls + ' w-full text-left'}>+ Add note</button>
+              </>
+            );
+          })()}
+        </div>
 
         {/* Station inspector */}
         {selStation && !props.closureDraft && (

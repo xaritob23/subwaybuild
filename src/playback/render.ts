@@ -601,9 +601,11 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       : fb.kind === 'close' ? '🚧'
       : fb.kind === 'reopen' ? '🔓'
       : fb.kind === 'transfer' ? '⇄'
+      : fb.kind === 'note' ? '📝'
       : '✨';
     const title = icon ? `${icon} ${fb.title}` : fb.title;
-    const sub = `${fb.detail} · ${fmtDate(fb.ts)}`;
+    // Closure plaques show no date/time (and no "vanishes after" text — see geo.ts).
+    const sub = fb.kind === 'close' ? fb.detail : `${fb.detail} · ${fmtDate(fb.ts)}`;
     ctx.font = '700 11px system-ui, sans-serif';
     const tw = ctx.measureText(title).width;
     ctx.font = '500 9px system-ui, sans-serif';
