@@ -1,29 +1,37 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { AppState, Appearance } from '../types';
+import type { AppState, PlayerSettings } from '../types';
 import { fmtDate, projectLL, unprojectLL } from '../geo';
 import { drawScene } from './render';
 import { buildTimeline, evaluateTimeline, type BuiltTimeline, type TimelineBeat, type View } from './timeline';
-import { recordCanvas, supportedVideoFormats, type VideoFormat, type VideoSession } from './video';
+import { recordCanvas, supportedVideoFormats, VIDEO_QUALITY_SIZES, type VideoFormat, type VideoSession } from './video';
+import { audioEngine, MUSIC_TRACKS, type SfxKind } from './audio';
 
 interface Props {
   state: AppState;
   dark: boolean;
-  appearance: Appearance;
-  onAppearanceChange: (next: Appearance) => void;
+  settings: PlayerSettings;
+  onSettingsChange: (next: PlayerSettings) => void;
   onClose: () => void;
   onAutoAssignDates: () => void;
   onHelp: () => void;
 }
 
 const KIND_ICON: Record<TimelineBeat['kind'], string> = {
-  station: '🚉', line: '🚇', transfer: '⇄', rename: '🏷️', relocate: '📍', shared: '⇉', sharedEnd: '⇉',
+  station: '🚉', line: '🚇', transfer: '⇄', rename: '🏷️', relocate: '📍',
   wpmove: '🛠️', close: '🚧', reopen: '🔓', multi: '✨',
 };
 
+/** Which sound effect plays when a stage becomes active. */
+const SFX_FOR: Record<TimelineBeat['kind'], SfxKind | null> = {
+  station: 'open', line: 'open', transfer: 'transfer', rename: 'rename', relocate: 'relocate',
+  wpmove: 'align', close: 'close', reopen: 'reopen', multi: 'open',
+};
+
 const TOOL_BTN = 'rounded-md border border-[var(--border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text)] hover:bg-[var(--panel-2)] disabled:opacity-40 disabled:cursor-not-allowed';
+const SETTINGS_KEY = 'S';
+
 const APPEARANCE_MIN = 0.5;
 const APPEARANCE_MAX = 2.5;
-const APPEARANCE_STEP = 0.1;
 const clampAppearance = (v: number) => Math.round(Math.min(APPEARANCE_MAX, Math.max(APPEARANCE_MIN, v)) * 10) / 10;
 
 function fmtDuration(ms: number): string {
@@ -31,34 +39,191 @@ function fmtDuration(ms: number): string {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 }
 
-/** Range slider for a global appearance multiplier (0.5× … 2.5×). */
-function AppearanceSlider({ label, icon, value, onChange, disabled }: {
-  label: string; icon: string; value: number; onChange: (v: number) => void; disabled?: boolean;
-}) {
-  const pct = ((value - APPEARANCE_MIN) / (APPEARANCE_MAX - APPEARANCE_MIN)) * 100;
-  const id = `appearance-${label.replace(/\s+/g, '-').toLowerCase()}`;
+/* ---------------- Settings dialog ---------------- */
+
+type Tab = 'screen' | 'video' | 'audio';
+
+function Toggle({ label, checked, onChange, hint }: { label: string; checked: boolean; onChange: (v: boolean) => void; hint?: string }) {
   return (
-    <label htmlFor={id} className="flex items-center gap-2 whitespace-nowrap text-xs text-[var(--text-2)]" title={`Adjust ${label.toLowerCase()} for the whole animation`}>
-      <span className="w-[15px] text-center" aria-hidden="true">{icon}</span>
-      <span className="w-[104px]">{label}</span>
-      <input
-        id={id}
-        type="range"
-        min={APPEARANCE_MIN}
-        max={APPEARANCE_MAX}
-        step={APPEARANCE_STEP}
-        value={value}
-        disabled={disabled}
-        onChange={(e) => onChange(clampAppearance(Number(e.target.value)))}
-        className="tl-range w-[88px]"
-        style={{ background: `linear-gradient(to right, var(--accent) ${pct}%, var(--switch-off) ${pct}%)` }}
-      />
-      <span className="w-[34px] text-right font-semibold tabular-nums text-[var(--text)]">{value.toFixed(1)}×</span>
+    <label className="flex cursor-pointer items-center justify-between gap-3 py-1.5">
+      <span className="min-w-0">
+        <span className="block text-xs font-semibold text-[var(--text)]">{label}</span>
+        {hint && <span className="block text-[10px] leading-snug text-[var(--text-2)]">{hint}</span>}
+      </span>
+      <span className="relative inline-flex h-5 w-9 flex-shrink-0">
+        <input type="checkbox" className="peer sr-only" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+        <span className="absolute inset-0 rounded-full bg-[var(--switch-off)] transition-colors peer-checked:bg-[var(--accent)]" />
+        <span className="absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform peer-checked:translate-x-4" />
+      </span>
     </label>
   );
 }
 
-export default function Playback({ state, dark, appearance, onAppearanceChange, onClose, onAutoAssignDates, onHelp }: Props) {
+function Slider({ id, label, value, min, max, step, format, onChange }: {
+  id: string; label: string; value: number; min: number; max: number; step: number;
+  format: (v: number) => string; onChange: (v: number) => void;
+}) {
+  const pct = ((value - min) / (max - min)) * 100;
+  return (
+    <label htmlFor={id} className="flex items-center gap-2 py-1 text-xs text-[var(--text-2)]">
+      <span className="w-[120px] flex-shrink-0">{label}</span>
+      <input id={id} type="range" min={min} max={max} step={step} value={value} onChange={(e) => onChange(Number(e.target.value))}
+        className="tl-range min-w-0 flex-1" style={{ background: `linear-gradient(to right, var(--accent) ${pct}%, var(--switch-off) ${pct}%)` }} />
+      <span className="w-[44px] flex-shrink-0 text-right font-semibold tabular-nums text-[var(--text)]">{format(value)}</span>
+    </label>
+  );
+}
+
+function Segmented<T extends string | number>({ options, value, onChange, disabled }: {
+  options: { value: T; label: string }[]; value: T; onChange: (v: T) => void; disabled?: boolean;
+}) {
+  return (
+    <div className="flex gap-1" role="radiogroup">
+      {options.map((o) => (
+        <button key={String(o.value)} type="button" role="radio" aria-checked={o.value === value} disabled={disabled}
+          onClick={() => onChange(o.value)}
+          className={'flex-1 rounded-md border px-2 py-1.5 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed ' +
+            (o.value === value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-2)] hover:bg-[var(--panel-2)]')}>
+          {o.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function SettingsDialog({ settings, formats, onChange, onClose }: {
+  settings: PlayerSettings;
+  formats: VideoFormat[];
+  onChange: (next: PlayerSettings) => void;
+  onClose: () => void;
+}) {
+  const [tab, setTab] = useState<Tab>('screen');
+  const [previewing, setPreviewing] = useState<string | null>(null);
+  const set = (patch: Partial<PlayerSettings>) => onChange({ ...settings, ...patch });
+  const formatsSupported = formats.length > 0;
+  const effFormat: VideoFormat = formats.includes(settings.videoFormat) ? settings.videoFormat : (formats[0] ?? 'webm');
+
+  const previewTrack = (id: typeof settings.musicTrack) => {
+    if (previewing === id) { audioEngine.stopMusic(); setPreviewing(null); return; }
+    audioEngine.unlock();
+    audioEngine.setEnabled(true);
+    audioEngine.setMusicVolume(settings.musicVolume);
+    audioEngine.startMusic(id);
+    setPreviewing(id);
+  };
+  useEffect(() => () => { if (previewing) audioEngine.stopMusic(); }, [previewing]);
+
+  const tabs: { id: Tab; label: string; icon: string }[] = [
+    { id: 'screen', label: 'Screen', icon: '🖥' },
+    { id: 'video', label: 'Video', icon: '🎥' },
+    { id: 'audio', label: 'Sound', icon: '🔊' },
+  ];
+  const size = VIDEO_QUALITY_SIZES[settings.videoQuality];
+
+  return (
+    <div className="fixed inset-0 z-[1100] flex items-center justify-center bg-black/55 p-4" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div role="dialog" aria-modal="true" aria-label="Player settings"
+        className="flex max-h-[90vh] w-full max-w-[560px] flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--panel)] shadow-2xl">
+        <div className="flex items-center gap-3 border-b border-[var(--border)] bg-[var(--panel-2)] px-5 py-3">
+          <span className="text-xl">⚙️</span>
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-sm font-bold text-[var(--text)]">Settings</div>
+            <div className="text-[10px] text-[var(--text-2)]">Press {SETTINGS_KEY} any time in the player to open this window</div>
+          </div>
+          <button onClick={onClose} className={TOOL_BTN} aria-label="Close settings">✕</button>
+        </div>
+
+        <div className="flex gap-1 border-b border-[var(--border)] px-3 pt-2">
+          {tabs.map((t) => (
+            <button key={t.id} onClick={() => setTab(t.id)}
+              className={'rounded-t-md border border-b-0 px-3 py-1.5 text-xs font-semibold ' +
+                (tab === t.id ? 'border-[var(--border)] bg-[var(--panel)] text-[var(--accent)]' : 'border-transparent text-[var(--text-2)] hover:text-[var(--text)]')}>
+              {t.icon} {t.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+          {tab === 'screen' && (
+            <div className="space-y-3">
+              <div>
+                <Toggle label="Show map background" hint="OpenStreetMap tiles; off = clean schematic grid" checked={settings.showMapBg} onChange={(v) => set({ showMapBg: v })} />
+                <Toggle label="Show station names" checked={settings.showNames} onChange={(v) => set({ showNames: v })} />
+                <Toggle label="Show line legend" hint="Compact legend in the top-right corner" checked={settings.showLegend} onChange={(v) => set({ showLegend: v })} />
+              </div>
+              <div className="border-t border-[var(--border)] pt-2">
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Appearance</div>
+                <Slider id="set-station" label="🚉 Station size" value={settings.stationScale} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1} format={(v) => `${v.toFixed(1)}×`} onChange={(v) => set({ stationScale: clampAppearance(v) })} />
+                <Slider id="set-linewidth" label="🚇 Line thickness" value={settings.lineWidth} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1} format={(v) => `${v.toFixed(1)}×`} onChange={(v) => set({ lineWidth: clampAppearance(v) })} />
+                <button onClick={() => set({ stationScale: 1, lineWidth: 1 })} disabled={settings.stationScale === 1 && settings.lineWidth === 1}
+                  className={TOOL_BTN + ' mt-1'}>↺ Reset appearance</button>
+              </div>
+            </div>
+          )}
+
+          {tab === 'video' && (
+            <div className="space-y-3">
+              {!formatsSupported && (
+                <p className="rounded-md border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-3 py-2 text-[11px] text-[var(--text)]">Video recording is not available in this browser.</p>
+              )}
+              <div>
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Format</div>
+                <Segmented options={[{ value: 'mp4', label: 'MP4 (H.264)' }, { value: 'webm', label: 'WebM' }]} value={effFormat} onChange={(v) => set({ videoFormat: v })} />
+                {!formats.includes('mp4') && <p className="mt-1 text-[10px] text-[var(--text-2)]">MP4 is not supported by this browser; WebM will be used.</p>}
+              </div>
+              <div>
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Quality</div>
+                <Segmented options={[{ value: '1080p', label: '1080p' }, { value: '720p', label: '720p' }, { value: '480p', label: '480p' }]} value={settings.videoQuality} onChange={(v) => set({ videoQuality: v })} />
+                <p className="mt-1 text-[10px] text-[var(--text-2)]">Output up to {size.w}×{size.h} px, keeping the preview's aspect ratio.</p>
+              </div>
+              <div>
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Frame rate</div>
+                <Segmented options={[{ value: 30, label: '30 fps' }, { value: 60, label: '60 fps' }]} value={settings.videoFps} onChange={(v) => set({ videoFps: v })} />
+              </div>
+              <Slider id="set-bitrate" label=" Bitrate" value={settings.videoBitrateKbps} min={1000} max={20000} step={500} format={(v) => `${(v / 1000).toFixed(1)} Mbps`} onChange={(v) => set({ videoBitrateKbps: v })} />
+              <p className="text-[10px] leading-snug text-[var(--text-2)]">
+                Higher quality, frame rate and bitrate give a sharper but larger file. Sound from the <b>Sound</b> tab is mixed into the video when the browser allows it.
+              </p>
+            </div>
+          )}
+
+          {tab === 'audio' && (
+            <div className="space-y-3">
+              <Toggle label="Sound enabled" hint="Master switch for music and effects (also mixed into the video)" checked={settings.audioEnabled} onChange={(v) => set({ audioEnabled: v })} />
+              <div className={settings.audioEnabled ? '' : 'pointer-events-none opacity-50'}>
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Background music</div>
+                <Segmented options={[{ value: 'none', label: 'None' }, ...MUSIC_TRACKS.map((t) => ({ value: t.id, label: t.name }))]} value={settings.musicTrack} onChange={(v) => { set({ musicTrack: v }); if (v === 'none') { audioEngine.stopMusic(); setPreviewing(null); } }} />
+                {settings.musicTrack !== 'none' && (
+                  <div className="mt-2 flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--panel-2)] px-3 py-2">
+                    <span className="min-w-0 flex-1 text-[10px] text-[var(--text-2)]">{MUSIC_TRACKS.find((t) => t.id === settings.musicTrack)?.hint}</span>
+                    <button onClick={() => previewTrack(settings.musicTrack)} className={TOOL_BTN}>{previewing === settings.musicTrack ? '⏹ Stop' : '▶ Preview'}</button>
+                  </div>
+                )}
+                <Slider id="set-music-vol" label="Music volume" value={settings.musicVolume} min={0} max={1} step={0.05} format={(v) => `${Math.round(v * 100)}%`}
+                  onChange={(v) => { set({ musicVolume: v }); audioEngine.setMusicVolume(v); }} />
+                <div className="mt-2 border-t border-[var(--border)] pt-2">
+                  <Toggle label="Sound effects on events" hint="Chime for openings, thud for closures, sweep for realignments…" checked={settings.sfxEnabled} onChange={(v) => set({ sfxEnabled: v })} />
+                  <Slider id="set-sfx-vol" label="Effects volume" value={settings.sfxVolume} min={0} max={1} step={0.05} format={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => { set({ sfxVolume: v }); audioEngine.setSfxVolume(v); }} />
+                </div>
+              </div>
+              <p className="text-[10px] leading-snug text-[var(--text-2)]">Music and effects are synthesised in the browser (no audio files). Browsers allow sound only after a click or key press.</p>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 border-t border-[var(--border)] bg-[var(--panel-2)] px-5 py-3">
+          <button onClick={() => { audioEngine.stopMusic(); setPreviewing(null); }} className={TOOL_BTN}>Stop preview</button>
+          <button onClick={onClose} className="ml-auto rounded-md bg-[var(--accent)] px-4 py-1.5 text-xs font-bold text-white">Done</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- Player ---------------- */
+
+export default function Playback({ state, dark, settings, onSettingsChange, onClose, onAutoAssignDates, onHelp }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -67,13 +232,11 @@ export default function Playback({ state, dark, appearance, onAppearanceChange, 
 
   const [playing, setPlaying] = useState(true);
   const [recording, setRecording] = useState(false);
+  const [recInfo, setRecInfo] = useState<string | null>(null);
   const [formats] = useState(supportedVideoFormats);
-  const [videoFormat, setVideoFormat] = useState<VideoFormat>(() => formats[0] ?? 'mp4');
   const [videoError, setVideoError] = useState<string | null>(null);
   const [videoFile, setVideoFile] = useState<{ url: string; name: string } | null>(null);
-  const [showNames, setShowNames] = useState(true);
-  const [showMapBg, setShowMapBg] = useState(true);
-  const [showLegend, setShowLegend] = useState(true);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [speedMul, setSpeedMul] = useState(1);
   const [uMs, setUMs] = useState(0);
   const [manualView, setManualView] = useState<View | null>(null);
@@ -87,12 +250,23 @@ export default function Playback({ state, dark, appearance, onAppearanceChange, 
   const lastUiRef = useRef(0);
   const sizeRef = useRef({ w: 0, h: 0 });
   const dragRef = useRef<{ startX: number; startY: number; baseView: View } | null>(null);
+  const lastBeatIdxRef = useRef(-1);
 
-  const liveRef = useRef({ state, timeline, dark, showNames, showMapBg, showLegend, speedMul, appearance });
-  liveRef.current = { state, timeline, dark, showNames, showMapBg, showLegend, speedMul, appearance };
+  const liveRef = useRef({ state, timeline, dark, speedMul, settings });
+  liveRef.current = { state, timeline, dark, speedMul, settings };
   manualViewRef.current = manualView;
 
+  const effFormat: VideoFormat = formats.includes(settings.videoFormat) ? settings.videoFormat : (formats[0] ?? 'webm');
+
   const stopRecording = () => recRef.current?.stop();
+
+  // keep the audio engine in sync with settings
+  useEffect(() => {
+    audioEngine.setEnabled(settings.audioEnabled);
+    audioEngine.setMusicVolume(settings.musicVolume);
+    audioEngine.setSfxVolume(settings.sfxVolume);
+    audioEngine.setSfxEnabled(settings.sfxEnabled);
+  }, [settings.audioEnabled, settings.musicVolume, settings.sfxVolume, settings.sfxEnabled]);
 
   useEffect(() => {
     const wrap = wrapRef.current;
@@ -149,14 +323,25 @@ export default function Playback({ state, dark, appearance, onAppearanceChange, 
       lastAutoViewRef.current = sample.view;
       const activeView = manualViewRef.current ?? sample.view;
 
+      // sound effect when a new stage becomes active (only while playing forward)
+      if (sample.activeBeatIdx !== lastBeatIdxRef.current) {
+        const forward = sample.activeBeatIdx > lastBeatIdxRef.current;
+        lastBeatIdxRef.current = sample.activeBeatIdx;
+        const beat = tl.beats[sample.activeBeatIdx];
+        if (forward && beat && playingRef.current) {
+          const sfx = SFX_FOR[beat.kind];
+          if (sfx) audioEngine.playSfx(sfx);
+        }
+      }
+
       const ctx = canvas.getContext('2d');
       if (ctx) {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         drawScene(ctx, {
-          w, h, dark: p.dark, showMapBg: p.showMapBg, showLegend: p.showLegend,
+          w, h, dark: p.dark, showMapBg: p.settings.showMapBg, showLegend: p.settings.showLegend,
           simT: sample.simT, view: activeView, focusBeat: sample.focusBeat, focusAlpha: sample.focusAlpha,
-          actionProgress: sample.actionProgress, actionTs: sample.actionTs, showNames: p.showNames, nowMs,
-          stationScale: p.appearance.stationScale, lineWidth: p.appearance.lineWidth,
+          actionProgress: sample.actionProgress, actionTs: sample.actionTs, showNames: p.settings.showNames, nowMs,
+          stationScale: p.settings.stationScale, lineWidth: p.settings.lineWidth,
         }, p.state);
       }
 
@@ -177,6 +362,7 @@ export default function Playback({ state, dark, appearance, onAppearanceChange, 
       recRef.current?.cancel();
       recRef.current = null;
       if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
+      audioEngine.stopMusic();
     };
   }, []);
 
@@ -188,9 +374,10 @@ export default function Playback({ state, dark, appearance, onAppearanceChange, 
   };
   const togglePlay = () => {
     if (!timeline.totalDurationMs || recRef.current) return;
+    audioEngine.unlock();
     if (!playingRef.current) {
       setManualView(null);
-      if (uRef.current >= timeline.totalDurationMs - 20) { uRef.current = 0; setUMs(0); }
+      if (uRef.current >= timeline.totalDurationMs - 20) { uRef.current = 0; setUMs(0); lastBeatIdxRef.current = -1; }
     }
     playingRef.current = !playingRef.current;
     setPlaying(playingRef.current);
@@ -214,14 +401,22 @@ export default function Playback({ state, dark, appearance, onAppearanceChange, 
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inText = Boolean(target && target.closest('input[type=text], input[type=number], textarea, select'));
       if (e.key === 'Escape') {
+        if (settingsOpen) { setSettingsOpen(false); return; }
         if (recRef.current) stopRecording();
         else onClose();
         return;
       }
-      const target = e.target as HTMLElement | null;
+      if ((e.key === SETTINGS_KEY || e.key === SETTINGS_KEY.toLowerCase()) && !inText && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        audioEngine.unlock();
+        setSettingsOpen((v) => !v);
+        return;
+      }
       const inField = Boolean(target && target.closest('input, select, textarea, button, a'));
-      // A focused range input keeps its own arrow-key semantics.
+      if (settingsOpen) return;
       if (e.key === ' ' && !inField) { e.preventDefault(); togglePlay(); }
       if (e.key === 'ArrowRight' && !inField) { e.preventDefault(); stepBeat(1); }
       if (e.key === 'ArrowLeft' && !inField) { e.preventDefault(); stepBeat(-1); }
@@ -229,7 +424,7 @@ export default function Playback({ state, dark, appearance, onAppearanceChange, 
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [timeline]);
+  }, [timeline, settingsOpen]);
 
   const pauseForInspect = () => {
     if (recRef.current) return;
@@ -278,14 +473,28 @@ export default function Playback({ state, dark, appearance, onAppearanceChange, 
     if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
     videoUrlRef.current = null;
     setVideoFile(null);
+
+    // Optional audio: route the engine's master into a MediaStreamDestination for the recorder.
+    let audioStream: MediaStream | null = null;
+    if (settings.audioEnabled) {
+      try {
+        audioEngine.unlock();
+        audioStream = audioEngine.createRecordingStream();
+      } catch { audioStream = null; }
+    }
+
     try {
-      recRef.current = recordCanvas(canvas, videoFormat, (result) => {
+      recRef.current = recordCanvas(canvas, {
+        format: effFormat, quality: settings.videoQuality, fps: settings.videoFps, bitrateKbps: settings.videoBitrateKbps, audioStream,
+      }, (result) => {
         recRef.current = null;
         setRecording(false);
+        audioEngine.stopMusic();
+        audioEngine.releaseRecordingStream();
         if ('error' in result) { setVideoError(result.error); return; }
         const url = URL.createObjectURL(result.file);
         videoUrlRef.current = url;
-        const name = `subway-timeline.${videoFormat}`;
+        const name = `subway-timeline.${effFormat}`;
         setVideoFile({ url, name });
         const link = document.createElement('a');
         link.href = url;
@@ -295,16 +504,23 @@ export default function Playback({ state, dark, appearance, onAppearanceChange, 
         link.remove();
       });
     } catch (error) {
+      audioEngine.releaseRecordingStream();
       setVideoError(error instanceof Error ? error.message : 'Could not start video recording.');
       return;
     }
+    const sz = recRef.current.size();
+    setRecInfo(`${sz.w}×${sz.h} · ${settings.videoFps} fps · ${(settings.videoBitrateKbps / 1000).toFixed(1)} Mbps${audioStream ? ' · sound' : ''}`);
     setRecording(true);
+    setSettingsOpen(false);
     manualViewRef.current = null;
     dragRef.current = null;
     uRef.current = 0;
     setUMs(0);
+    lastBeatIdxRef.current = -1;
     playingRef.current = true;
     setPlaying(true);
+    // background music starts with the recording
+    if (settings.audioEnabled) audioEngine.startMusic(settings.musicTrack);
   };
 
   const stationCount = Object.keys(state.stations).length;
@@ -341,13 +557,14 @@ export default function Playback({ state, dark, appearance, onAppearanceChange, 
 
   return (
     <div className="fixed inset-0 z-[1000] flex flex-col bg-[var(--bg)]">
-      {/* Top toolbar */}
+      {/* Top toolbar — compact: transport is below, everything else lives in Settings */}
       <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--panel)] px-4 py-2">
         <span className="text-lg">🎬</span>
         <div className="min-w-0 flex-1">
           <div className="truncate text-sm font-bold text-[var(--text)]">Development Animation</div>
           <div className="text-[11px] text-[var(--text-2)]">
             {fmtDate(uiSample.simT)} · stage {Math.max(1, uiSample.activeBeatIdx + 1)}/{timeline.beats.length}
+            {recording && recInfo && <span className="ml-2 font-semibold text-red-500">● REC {recInfo}</span>}
           </div>
         </div>
         {manualView && (
@@ -355,54 +572,25 @@ export default function Playback({ state, dark, appearance, onAppearanceChange, 
             🎯 Auto camera
           </button>
         )}
-        <button onClick={() => setShowMapBg((v) => !v)} disabled={recording} className={TOOL_BTN} title="Toggle OpenStreetMap background" aria-pressed={showMapBg}>
-          {showMapBg ? '🗺️ Map on' : '📐 Grid'}
-        </button>
-        <button onClick={() => setShowNames((v) => !v)} disabled={recording} className={TOOL_BTN} title="Toggle station names">
-          {showNames ? '🏷️ Names on' : '🏷️ Names off'}
-        </button>
-        <button onClick={() => setShowLegend((v) => !v)} disabled={recording} className={TOOL_BTN} title="Toggle line legend (name, description, station stats)">
-          {showLegend ? '📊 Legend on' : '📊 Legend off'}
-        </button>
         <button onClick={onHelp} className={TOOL_BTN} title="Tutorial">❓</button>
-        <button onClick={snapshotPng} className={TOOL_BTN}>📸 PNG</button>
-        <div className="flex items-center gap-1.5">
-          <select aria-label="Video format" value={videoFormat} disabled={recording || !formats.length}
-            className="rounded-md border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-xs text-[var(--text)] disabled:opacity-60"
-            onChange={(e) => { setVideoFormat(e.target.value as VideoFormat); setVideoError(null); }}>
-            <option value="mp4" disabled={!formats.includes('mp4')}>MP4</option>
-            <option value="webm" disabled={!formats.includes('webm')}>WebM</option>
-          </select>
-          <button onClick={recording ? stopRecording : startRecording} disabled={!formats.length}
-            className={'rounded-md px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap text-white disabled:opacity-50 ' +
-              (recording ? 'bg-red-600 hover:bg-red-700' : 'bg-[var(--accent)] hover:opacity-90')}>
-            {recording ? 'Stop and save' : videoFormat === 'mp4' ? 'Record MP4' : 'Record WebM'}
-          </button>
-        </div>
+        <button onClick={snapshotPng} className={TOOL_BTN} title="Save the current frame as PNG">📸 PNG</button>
+        <button onClick={recording ? stopRecording : startRecording} disabled={!formats.length}
+          className={'rounded-md px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap text-white disabled:opacity-50 ' +
+            (recording ? 'bg-red-600 hover:bg-red-700' : 'bg-[var(--accent)] hover:opacity-90')}
+          title={`Record ${settings.videoQuality} · ${settings.videoFps} fps · ${effFormat.toUpperCase()}${settings.audioEnabled && settings.musicTrack !== 'none' ? ' · music' : ''}`}>
+          {recording ? '⏹ Stop and save' : `⏺ Record ${effFormat.toUpperCase()}`}
+        </button>
+        <button onClick={() => { audioEngine.unlock(); setSettingsOpen(true); }} className={TOOL_BTN} title={`Settings (${SETTINGS_KEY})`}>⚙️ Settings</button>
         <button onClick={onClose} disabled={recording} className={TOOL_BTN}>✕ Close</button>
       </div>
 
-      {/* Appearance: global station size & line thickness */}
-      <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-[var(--border)] bg-[var(--panel-2)] px-4 py-2">
-        <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Appearance</span>
-        <AppearanceSlider label="Station size" icon="🚉" value={appearance.stationScale}
-          onChange={(v) => onAppearanceChange({ ...appearance, stationScale: v })} />
-        <AppearanceSlider label="Line thickness" icon="🚇" value={appearance.lineWidth}
-          onChange={(v) => onAppearanceChange({ ...appearance, lineWidth: v })} />
-        <button onClick={() => onAppearanceChange({ stationScale: 1, lineWidth: 1 })}
-          disabled={(appearance.stationScale === 1 && appearance.lineWidth === 1)}
-          className={TOOL_BTN + ' ml-auto'} title="Reset both to default">
-          ↺ Reset
-        </button>
-      </div>
-
-      {(videoError || videoFile || !formats.includes('mp4')) && (
+      {(videoError || videoFile) && (
         <p role="status" className="border-b border-[var(--border)] bg-[var(--panel)] px-4 py-1.5 text-xs text-[var(--text-2)]">
           {videoError ?? (videoFile ? (
             <a href={videoFile.url} download={videoFile.name} className="font-semibold text-[var(--accent)] underline">
               Download {videoFile.name}
             </a>
-          ) : formats.length ? 'This browser does not support MP4 recording. WebM is available.' : 'Video recording is not available in this browser.')}
+          ) : '')}
         </p>
       )}
 
@@ -468,10 +656,14 @@ export default function Playback({ state, dark, appearance, onAppearanceChange, 
         </div>
         <div className="mt-1 flex justify-between text-[10px] text-[var(--text-2)]">
           <span>{fmtDate(timeline.beats[0].ts)}</span>
-          <span>Space = play/pause · ←/→ = prev/next stage · drag/wheel = inspect</span>
+          <span>Space = play/pause · ←/→ = prev/next stage · {SETTINGS_KEY} = settings · drag/wheel = inspect</span>
           <span>{fmtDate(timeline.endSimT)}</span>
         </div>
       </div>
+
+      {settingsOpen && (
+        <SettingsDialog settings={settings} formats={formats} onChange={onSettingsChange} onClose={() => setSettingsOpen(false)} />
+      )}
     </div>
   );
 }

@@ -1,6 +1,6 @@
 import type {
   AppState, ClosureDates, ClosureSegment, DisappearDelayMonths, LatLng, Line, LineNode,
-  LineRename, MapEvent, NetworkClosure, SectionClosure, SharedStretchNode, Station,
+  LineRename, MapEvent, NetworkClosure, SectionClosure, Station,
   StationClosureScope, StationMove, StationRename, StationStop, Transfer, WaypointNode, WPEvent,
 } from './types';
 
@@ -291,171 +291,19 @@ export function nodePos(n: LineNode, state: AppState, t?: number): LatLng | null
     if (!st) return null;
     return t === undefined ? st.latlng : stationPositionAt(st, t);
   }
-  if (n.type === 'shared') return null; // shared stretches borrow the host's geometry
   return t === undefined ? n.latlng : wpPositionAt(n, t);
 }
 
-// ---------- shared stretches (a line running along another line) ----------
-export interface SharedMember {
-  kind: 'station' | 'waypoint';
-  /** id of the host station / waypoint */
-  refId: string;
-  /** index inside the host line's node list */
-  hostIndex: number;
-}
-
-export interface ResolvedStretch {
-  node: SharedStretchNode;
-  hostLine: Line;
-  /** host nodes between fromNode and toNode inclusive, in host order */
-  members: SharedMember[];
-  /** true when the guest travels the stretch against the host's order */
-  reversed: boolean;
-  fromTs: number | null;
-  toTs: number | null;
-}
-
-/** Positions of a resolved stretch's host nodes, in the owner's travel order. */
-export function stretchPositions(r: ResolvedStretch, state: AppState, time?: number): LatLng[] {
-  const out: LatLng[] = [];
-  r.hostLine.nodes.slice(0).forEach((n, i) => {
-    if (i < r.members[0].hostIndex || i > r.members[r.members.length - 1].hostIndex) return;
-    if (n.type === 'shared') return;
-    const p = nodePos(n, state, time);
-    if (p) out.push(p);
-  });
-  return r.reversed ? out.reverse() : out;
-}
-
-const refIdOf = (n: LineNode): string | null => (n.type === 'shared' ? null : n.id);
-
-/** Resolve a shared-stretch node against the host line; null when host/endpoints are missing. */
-export function resolveSharedStretch(node: LineNode, state: AppState): ResolvedStretch | null {
-  if (node.type !== 'shared') return null;
-  const host = state.lines[node.lineId];
-  if (!host || host.id === undefined) return null;
-  if (host.nodes.some((n) => n.type === 'shared')) return null; // nested sharing is not supported
-  const idx = new Map<string, number>();
-  host.nodes.forEach((n, i) => {
-    const id = refIdOf(n);
-    if (id !== null && !idx.has(id)) idx.set(id, i);
-  });
-  const a = idx.get(node.fromNode);
-  const b = idx.get(node.toNode);
-  if (a === undefined || b === undefined || a === b) return null;
-  const lo = Math.min(a, b);
-  const hi = Math.max(a, b);
-  const members: SharedMember[] = [];
-  for (let i = lo; i <= hi; i++) {
-    const n = host.nodes[i];
-    if (n.type === 'station') members.push({ kind: 'station', refId: n.id, hostIndex: i });
-    else if (n.type === 'waypoint') members.push({ kind: 'waypoint', refId: n.id, hostIndex: i });
-  }
-  if (!members.some((m) => m.kind === 'station')) return null;
-  return {
-    node,
-    hostLine: host,
-    members,
-    reversed: refIdOf(host.nodes[lo]) !== node.fromNode,
-    fromTs: parseDate(node.fromDate),
-    toTs: node.toDate ? parseDate(node.toDate) : null,
-  };
-}
-
-/** Is the shared stretch in service for its owner at `time`? */
-export function stretchActiveAt(node: SharedStretchNode, state: AppState, time: number): boolean {
-  const r = resolveSharedStretch(node, state);
-  if (!r) return false;
-  if (r.fromTs !== null && time < r.fromTs) return false;
-  if (r.toTs !== null && time >= r.toTs) return false;
-  return true;
-}
-
-/** Lines that lend their tracks to `lineId` at `time`. */
-export function hostLinesOfAt(state: AppState, lineId: string, time: number): string[] {
-  const line = state.lines[lineId];
-  if (!line) return [];
-  return line.nodes.filter((n): n is SharedStretchNode => n.type === 'shared' && stretchActiveAt(n, state, time)).map((n) => n.lineId);
-}
-
-/** Lines that run over `hostId`'s tracks at `time`. */
-export function guestLinesOfAt(state: AppState, hostId: string, time: number): string[] {
-  return Object.values(state.lines)
-    .filter((l) => l.id !== hostId && l.nodes.some((n) => n.type === 'shared' && n.lineId === hostId && stretchActiveAt(n, state, time)))
-    .map((l) => l.id);
-}
-
-/**
- * For every elementary station-to-station link of `host` (key "a>b" in host order),
- * the guest lines running side by side with it at `time`.
- */
-export function coRunnersByLink(state: AppState, host: Line, time: number): Map<string, { line: Line; stretch: ResolvedStretch }[]> {
-  const out = new Map<string, { line: Line; stretch: ResolvedStretch }[]>();
-  Object.values(state.lines).forEach((guest) => {
-    if (guest.id === host.id) return;
-    guest.nodes.forEach((n) => {
-      if (n.type !== 'shared' || n.lineId !== host.id) return;
-      const r = resolveSharedStretch(n, state);
-      if (!r) return;
-      if (r.fromTs !== null && r.fromTs > time) return;
-      if (r.toTs !== null && r.toTs <= time) return;
-      const st = r.members.filter((m) => m.kind === 'station').map((m) => m.refId);
-      for (let i = 0; i < st.length - 1; i++) {
-        const key = `${st[i]}>${st[i + 1]}`;
-        const list = out.get(key);
-        if (list) {
-          if (!list.some((x) => x.line.id === guest.id)) list.push({ line: guest, stretch: r });
-        } else out.set(key, [{ line: guest, stretch: r }]);
-      }
-    });
-  });
-  return out;
-}
-
-/** All lines a station is served by at `time`; `shared` = only via a shared stretch (no interchange). */
-export function stationLinesAt(state: AppState, sid: string, time: number): { line: Line; shared: boolean }[] {
-  const out: { line: Line; shared: boolean }[] = [];
-  linesOfStation(state, sid, time).forEach((id) => {
-    const line = state.lines[id];
-    if (line) out.push({ line, shared: false });
-  });
-  sharedPassThroughLines(state, sid, time).forEach((id) => {
-    const line = state.lines[id];
-    if (line && !out.some((x) => x.line.id === id)) out.push({ line, shared: true });
-  });
-  return out;
-}
-
-/** Drawn path for a line in the editor (shared stretches borrow the host's geometry). */
+/** Drawn path for a line in the editor. */
 export function linePath(line: Line, state: AppState): LatLng[] {
   const pts: LatLng[] = [];
   line.nodes.forEach((n) => {
-    if (n.type === 'shared') {
-      const r = resolveSharedStretch(n, state);
-      if (r) stretchPositions(r, state).forEach((p) => pts.push(p));
-      return;
-    }
     const p = nodePos(n, state);
     if (p) pts.push(p);
   });
   if (pts.length < 2) return pts;
   const closed = line.circular && pts.length > 2;
   return line.smooth ? catmullRom(pts, closed) : closed ? [...pts, pts[0]] : pts;
-}
-
-/** Control points of a line at `time` with shared stretches expanded (for the animation). */
-export function lineControlPoints(line: Line, state: AppState, time?: number): LatLng[] {
-  const pts: LatLng[] = [];
-  line.nodes.forEach((n) => {
-    if (n.type === 'shared') {
-      const r = resolveSharedStretch(n, state);
-      if (r && (time === undefined || stretchActiveAt(n, state, time))) stretchPositions(r, state, time).forEach((p) => pts.push(p));
-      return;
-    }
-    const p = nodePos(n, state, time);
-    if (p) pts.push(p);
-  });
-  return pts;
 }
 
 // ---------- service schedule ----------
@@ -467,8 +315,6 @@ interface ServiceSchedule {
   naturalStops: Map<string, Map<string, Opening>>;
   stops: Map<string, Map<string, Opening>>;
   interchanges: Map<string, Opening>;
-  /** stations a line only passes through via a shared stretch (never an interchange) */
-  sharedStops: Map<string, Map<string, [Opening, Opening | null]>>;
 }
 
 const latestOpening = (...dates: Opening[]): Opening => {
@@ -488,7 +334,6 @@ function scheduleFor(state: AppState): ServiceSchedule {
   if (cached) return cached;
   const lines = new Map<string, Opening>();
   const naturalStops = new Map<string, Map<string, Opening>>();
-  const sharedStops = new Map<string, Map<string, [Opening, Opening | null]>>();
   const stations = new Map(Object.values(state.stations).map((st) => [st.id, parseDate(st.openDate)] as const));
 
   for (const line of Object.values(state.lines)) {
@@ -503,23 +348,6 @@ function scheduleFor(state: AppState): ServiceSchedule {
       const existing = entries.get(line.id);
       entries.set(line.id, existing === undefined ? service : existing === null || service === null ? null : Math.min(existing, service));
       naturalStops.set(node.id, entries);
-    });
-    // Shared stretches: every host station of the stretch is served from the date
-    // the line starts running over the stretch (and until it leaves it).
-    line.nodes.forEach((n) => {
-      if (n.type !== 'shared') return;
-      const r = resolveSharedStretch(n, state);
-      if (!r) return;
-      const from = latestOpening(opening, r.fromTs);
-      r.members.forEach((m) => {
-        if (m.kind !== 'station') return;
-        const entries = sharedStops.get(m.refId) ?? new Map<string, [Opening, Opening | null]>();
-        const existing = entries.get(line.id);
-        // keep the widest window if the line shares this station through several stretches
-        if (!existing) entries.set(line.id, [from, r.toTs]);
-        else entries.set(line.id, [existing[0] === null ? null : from === null ? existing[0] : Math.min(existing[0], from), existing[1] ?? r.toTs]);
-        sharedStops.set(m.refId, entries);
-      });
     });
   }
   for (const [id, opening] of stations) {
@@ -545,7 +373,7 @@ function scheduleFor(state: AppState): ServiceSchedule {
     }
     stops.set(id, effective);
   }
-  const schedule = { lines, stations, naturalStops, stops, interchanges, sharedStops };
+  const schedule = { lines, stations, naturalStops, stops, interchanges };
   schedules.set(state, schedule);
   return schedule;
 }
@@ -557,30 +385,9 @@ export function stationVisibleAt(sid: string, state: AppState, time: number): bo
   const date = scheduleFor(state).stations.get(sid);
   return date !== undefined && (date === null || date <= time);
 }
-/** Is `lineId` running over `sid` through a shared stretch at `time`? */
-export function stopSharedAt(lineId: string, sid: string, state: AppState, time: number): boolean {
-  const w = scheduleFor(state).sharedStops.get(sid)?.get(lineId);
-  if (!w) return false;
-  const [from, to] = w;
-  if (from !== null && time < from) return false;
-  if (to !== null && time >= to) return false;
-  return true;
-}
-
-/** Lines that pass through `sid` on a shared stretch at `time` (not stopping on their own). */
-export function sharedLinesAt(sid: string, state: AppState, time: number): string[] {
-  const out: string[] = [];
-  scheduleFor(state).sharedStops.get(sid)?.forEach((w, lineId) => {
-    const [from, to] = w;
-    if ((from === null || from <= time) && (to === null || time < to)) out.push(lineId);
-  });
-  return out;
-}
-
 export function stopStartedAt(lineId: string, sid: string, state: AppState, time: number): boolean {
   const start = scheduleFor(state).stops.get(sid)?.get(lineId);
-  if (start !== undefined) return start === null || start <= time;
-  return stopSharedAt(lineId, sid, state, time);
+  return start !== undefined && (start === null || start <= time);
 }
 export function stopNaturalStart(lineId: string, sid: string, state: AppState): Opening {
   return scheduleFor(state).naturalStops.get(sid)?.get(lineId) ?? null;
@@ -606,10 +413,6 @@ export function linesOfStation(state: AppState, sid: string, time?: number): str
   return own;
 }
 
-/** Lines that only PASS THROUGH the station on a shared stretch (no stop of their own) — never an interchange. */
-export function sharedPassThroughLines(state: AppState, sid: string, time: number): string[] {
-  return sharedLinesAt(sid, state, time).filter((id) => !linesOfStation(state, sid, time).includes(id));
-}
 export function lineEffectiveDate(line: Line, state: AppState): Opening {
   return scheduleFor(state).lines.get(line.id) ?? null;
 }
@@ -701,22 +504,9 @@ export function stationIdsOfLine(line: Line, state: AppState): string[] {
   return expandedNodes(line, state).filter((n): n is StationStop => n.type === 'station').map((n) => n.id);
 }
 
-/** A line's nodes with every shared stretch expanded into the host's stations & waypoints. */
-export function expandedNodes(line: Line, state: AppState, time?: number): LineNode[] {
-  const out: LineNode[] = [];
-  line.nodes.forEach((n) => {
-    if (n.type === 'shared') {
-      const r = resolveSharedStretch(n, state);
-      if (r && (time === undefined || stretchActiveAt(n, state, time))) {
-        const slice = r.hostLine.nodes.slice(r.members[0].hostIndex, r.members[r.members.length - 1].hostIndex + 1).filter((x) => x.type !== 'shared');
-        (r.reversed ? slice.reverse() : slice).forEach((x) => out.push(x));
-      }
-      return;
-    }
-    if (n.type === 'station' && !state.stations[n.id]) return;
-    out.push(n);
-  });
-  return out;
+/** A line's own nodes (stations with a known station record, and waypoints). */
+export function expandedNodes(line: Line, state: AppState): LineNode[] {
+  return line.nodes.filter((n) => (n.type === 'station' ? Boolean(state.stations[n.id]) : true));
 }
 
 /** Elementary station-to-station curves of `line` (matching `linePath`). */
@@ -775,7 +565,6 @@ export function expandSectionToElementarySegments(line: Line, section: Pick<Sect
 /** Nodes of `line` from the first to the last station of the section (wraps on a loop when needed). */
 /**
  * Nodes of `line` from the first to the last station of a section, in travel order.
- * Shared stretches are expanded first, so a section may start/end on host stations.
  * On a loop the shorter arc is used unless the section wraps past the last station.
  */
 export function nodesInSection(line: Line, section: Pick<SectionClosure, 'fromStationId' | 'toStationId'>, state: AppState): LineNode[] {
@@ -998,35 +787,6 @@ export function deriveEvents(state: AppState): MapEvent[] {
           latlng: centroid(pts), focusPoints: pts, highlightPts: stationPtsOf(route), lineId: l.id, color: l.bg });
       }
     }
-
-    // Shared stretches: this line starts running along another line / leaves it again
-    l.nodes.forEach((n) => {
-      if (n.type !== 'shared') return;
-      const r = resolveSharedStretch(n, state);
-      if (!r) return;
-      const startTs = latestOpening(d, r.fromTs);
-      const hostStations = r.members.filter((m) => m.kind === 'station').map((m) => state.stations[m.refId]).filter(Boolean);
-      if (startTs !== null && hostStations.length) {
-        const pts = stretchPositions(r, state, startTs);
-        evs.push({
-          id: `ev_shared_${l.id}_${n.id}`, date: isoDate(startTs), ts: startTs, kind: 'shared',
-          title: `${lineIdentityAt(l, startTs).displayName} runs along ${lineIdentityAt(r.hostLine, startTs).displayName}`,
-          detail: `${hostStations[0].name} – ${hostStations[hostStations.length - 1].name} | Shared tracks, not an interchange`,
-          latlng: centroid(pts), focusPoints: pts, highlightPts: pts,
-          lineId: l.id, otherLineId: r.hostLine.id, color: l.bg,
-        });
-      }
-      if (r.toTs !== null && (startTs === null || r.toTs > startTs)) {
-        const pts = stretchPositions(r, state, r.toTs);
-        evs.push({
-          id: `ev_sharedend_${l.id}_${n.id}`, date: isoDate(r.toTs), ts: r.toTs, kind: 'sharedEnd',
-          title: `${lineIdentityAt(l, r.toTs).displayName} leaves ${lineIdentityAt(r.hostLine, r.toTs).displayName}`,
-          detail: `${hostStations[0]?.name ?? ''} – ${hostStations[hostStations.length - 1]?.name ?? ''} | Shared tracks ended`,
-          latlng: centroid(pts), focusPoints: pts, highlightPts: pts,
-          lineId: l.id, otherLineId: r.hostLine.id, color: l.bg,
-        });
-      }
-    });
 
     // Line renames
     let prevLabel = l.label;

@@ -1,13 +1,11 @@
-import type { AppState, LatLng, Line, StationStop, WaypointNode } from '../types';
+import type { AppState, LatLng, Line } from '../types';
 import {
   catmullRom, closureActiveAt, fmtDate, interchangeStartedAt, lineClosureState, lineEffectiveDate,
   lineIdentityAt, linesOfStation, parseDate, projectLL, slicePolyline, stationClosedAt,
   stationClosureOpacity, stationEffectiveDate, stationNameAt, stationPositionAt,
   stationRelocatedAt, stationRenamedAt, stationVanishedAt, stationVisibleAt, stopStartedAt,
-  transferStartedAt, wpPositionAt, STEPS, resolveSharedStretch, stretchActiveAt,
-  type ResolvedStretch, coRunnersByLink, stationLinesAt, stretchPositions,
+  transferStartedAt, wpPositionAt, STEPS,
 } from '../geo';
-import { offsetPolylinePx, parallelSlots } from '../shared';
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
 import type { TimelineBeat, View } from './timeline';
 
@@ -56,6 +54,36 @@ function truncate(ctx: CanvasRenderingContext2D, text: string, maxW: number): st
   let t = text;
   while (t.length > 1 && ctx.measureText(t + '…').width > maxW) t = t.slice(0, -1);
   return t + '…';
+}
+
+function slicePxByArc(pts: { x: number; y: number }[], f0: number, f1: number): { x: number; y: number }[] {
+  if (pts.length < 2) return [];
+  const a = Math.max(0, Math.min(1, f0));
+  const b = Math.max(0, Math.min(1, f1));
+  if (b <= a + 1e-4) return [];
+  const cum: number[] = [0];
+  for (let i = 1; i < pts.length; i++) {
+    cum.push(cum[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y));
+  }
+  const total = cum[cum.length - 1];
+  if (total <= 1e-3) return [];
+  const d0 = a * total;
+  const d1 = b * total;
+  const out: { x: number; y: number }[] = [];
+  const interp = (i: number, d: number) => {
+    const segLen = cum[i + 1] - cum[i];
+    const t = segLen > 1e-6 ? (d - cum[i]) / segLen : 0;
+    return { x: pts[i].x + (pts[i + 1].x - pts[i].x) * t, y: pts[i].y + (pts[i + 1].y - pts[i].y) * t };
+  };
+  for (let i = 0; i < pts.length - 1; i++) {
+    const s0 = cum[i], s1 = cum[i + 1];
+    if (s1 <= d0) continue;
+    if (s0 >= d1) break;
+    if (!out.length) out.push(d0 > s0 ? interp(i, d0) : pts[i]);
+    if (s1 <= d1) out.push(pts[i + 1]);
+    else out.push(interp(i, d1));
+  }
+  return out;
 }
 
 // ---------- OSM tiles (browser HTTP cache handles expiry; this reuses decoded tiles between frames) ----------
@@ -155,69 +183,6 @@ interface LegendRow {
   closedCount: number;
   lineClosed: boolean;
   closedTracks: number;
-  sharedTracks: number;
-}
-
-/** A node of a line as drawn: own node, or a host node borrowed through a shared stretch. */
-interface DrawNode {
-  node: StationStop | WaypointNode;
-  /** shared stretch this node was borrowed through (null for own nodes) */
-  via: ResolvedStretch | null;
-}
-
-/**
- * Expand a line into drawable nodes. Shared stretches contribute the host's
- * stations and waypoints in travel order, tagged with the stretch they came from.
- * A host station where the line stops on its own right next to the stretch is kept once.
- */
-function drawNodesOf(line: Line, state: AppState, time: number): DrawNode[] {
-  const out: DrawNode[] = [];
-  line.nodes.forEach((n) => {
-    if (n.type === 'shared') {
-      if (!stretchActiveAt(n, state, time)) return;
-      const r = resolveSharedStretch(n, state);
-      if (!r) return;
-      const slice = r.hostLine.nodes
-        .slice(r.members[0].hostIndex, r.members[r.members.length - 1].hostIndex + 1)
-        .filter((x): x is StationStop | WaypointNode => x.type === 'station' || x.type === 'waypoint');
-      (r.reversed ? slice.reverse() : slice).forEach((x) => {
-        if (x.type === 'station' && !state.stations[x.id]) return;
-        out.push({ node: x, via: r });
-      });
-      return;
-    }
-    if (n.type === 'station' && !state.stations[n.id]) return;
-    out.push({ node: n, via: null });
-  });
-  // collapse duplicates (same station twice in a row, e.g. own stop + borrowed one)
-  const dedup: DrawNode[] = [];
-  out.forEach((d: DrawNode) => {
-    const prev: DrawNode | undefined = dedup[dedup.length - 1];
-    if (prev && prev.node.type === 'station' && d.node.type === 'station' && prev.node.id === d.node.id) {
-      if (!prev.via) return; // keep the own-stop version
-      dedup[dedup.length - 1] = { node: d.node, via: d.via };
-      return;
-    }
-    dedup.push(d);
-  });
-  return dedup;
-}
-
-/** The shared stretch two consecutive draw nodes both belong to (null when the link is the line's own). */
-function viaBetween(nodes: DrawNode[], i: number, j: number): ResolvedStretch | null {
-  const a = nodes[i];
-  const b = nodes[j];
-  if (!a?.via || !b.via || a.via.node.id !== b.via.node.id) return null;
-  return a.via;
-}
-
-/** Position of a draw node at `time` (stations glide during relocation beats). */
-function drawNodePos(d: DrawNode, state: AppState, time: number, actionTs: number | null, progress: number): LatLng {
-  if (d.node.type === 'station') {
-    const st = state.stations[d.node.id];
-    return st ? stationPositionAt(st, time, actionTs, progress) : d.via ? stretchPositions(d.via, state, time)[0] ?? [0, 0] : [0, 0];
-  }
-  return wpPositionAt(d.node, time, actionTs, progress);
 }
 
 type Px = { x: number; y: number };
@@ -266,34 +231,22 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     ctx.globalAlpha = 1;
   };
 
-  // ---- 2. Lines: plain stroke (no glow / highlight halo), shared stretches drawn side by side ----
+  // ---- 2. Lines: plain stroke (no glow / highlight halo) ----
   const midBadges: { line: Line; pt: Px; closed: boolean; traceOpacity: number }[] = [];
   const legendRows: LegendRow[] = [];
   let activeLineCount = 0;
 
-  // Which guest lines run over each host link at simT → parallel slot per link
-  const coRunnersCache = new Map<string, Map<string, { line: Line; stretch: ResolvedStretch }[]>>();
-  const coRunnersFor = (host: Line) => {
-    let m = coRunnersCache.get(host.id);
-    if (!m) {
-      m = coRunnersByLink(state, host, simT);
-      coRunnersCache.set(host.id, m);
-    }
-    return m;
-  };
-
   Object.values(state.lines).forEach((line) => {
     const opening = lineEffectiveDate(line, state);
     if (opening !== null && simT < opening) return;
-    const nodes = drawNodesOf(line, state, simT);
+    const validNodes = line.nodes.filter((n) => n.type === 'waypoint' || Boolean(state.stations[n.id]));
     const allStIdx: number[] = [];
     const visStIdx: number[] = []; // stations already in service (incl. closed later)
-    nodes.forEach((d, idx) => {
-      if (d.node.type !== 'station') return;
-      allStIdx.push(idx);
-      const sid = d.node.id;
-      const started = d.via ? true : stopStartedAt(line.id, sid, state, simT);
-      if (started) visStIdx.push(idx);
+    validNodes.forEach((n, idx) => {
+      if (n.type === 'station') {
+        allStIdx.push(idx);
+        if (stopStartedAt(line.id, n.id, state, simT)) visStIdx.push(idx);
+      }
     });
     if (visStIdx.length < 2) return;
 
@@ -301,7 +254,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     if (closures.wholeLineVanished) return;
     const previousClosures = inAction ? lineClosureState(line, state, actionTs - 1) : null;
     const lineClosed = closures.wholeLine;
-    const sidAt = (idx: number) => (nodes[idx].node as StationStop).id;
+    const sidAt = (idx: number) => (validNodes[idx] as { id: string }).id;
     let openCount = 0;
     let closedCount = 0;
     visStIdx.forEach((idx) => {
@@ -314,15 +267,16 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const endIdx = visStIdx[visStIdx.length - 1];
     const allEndsVisible = allStIdx.length >= 3 && startIdx === allStIdx[0] && endIdx === allStIdx[allStIdx.length - 1];
     const closedLoop = Boolean(line.circular && visStIdx.length >= 3 && allEndsVisible);
-    const subNodes = closedLoop ? [...nodes.slice(startIdx), ...nodes.slice(0, startIdx)] : nodes.slice(startIdx, endIdx + 1);
+    const subNodes = closedLoop ? [...validNodes.slice(startIdx), ...validNodes.slice(0, startIdx)] : validNodes.slice(startIdx, endIdx + 1);
     const stepMul = line.smooth ? STEPS : 1;
-    const prevVisible = inAction ? allStIdx.filter((idx) => (nodes[idx].via ? true : stopStartedAt(line.id, sidAt(idx), state, actionTs - 1))) : visStIdx;
+    const prevVisible = inAction ? allStIdx.filter((idx) => stopStartedAt(line.id, sidAt(idx), state, actionTs - 1)) : visStIdx;
 
-    const posOf = (d: DrawNode, time: number) => drawNodePos(d, state, time, actionTs, actionProgress);
+    const posOf = (n: (typeof subNodes)[number], time: number) =>
+      n.type === 'station' ? stationPositionAt(state.stations[n.id], time) : wpPositionAt(n, time);
 
     // Fading dashed ghost of the previous alignment during a waypoint realignment
     if (inAction && actionTs !== null && prevVisible.length >= 2) {
-      const moved = subNodes.some((d) => d.node.type === 'waypoint' && d.node.events.some((ev, i) => i > 0 && parseDate(ev.date) === actionTs));
+      const moved = subNodes.some((d) => d.type === 'waypoint' && d.events.some((ev, i) => i > 0 && parseDate(ev.date) === actionTs));
       if (moved) {
         const oldPx = catmullRom(subNodes.map((d) => posOf(d, actionTs - 1)), closedLoop).map((p) => sx(projectLL(p, view.zoom)));
         if (oldPx.some((p) => onScreen(p))) {
@@ -341,7 +295,9 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       }
     }
 
-    const curPts = subNodes.map((d) => posOf(d, simT));
+    const curPts = subNodes.map((d) =>
+      d.type === 'station' ? stationPositionAt(state.stations[d.id], simT, actionTs, actionProgress) : wpPositionAt(d, simT, actionTs, actionProgress),
+    );
     const fullPath = line.smooth ? catmullRom(curPts, closedLoop) : closedLoop ? [...curPts, curPts[0]] : curPts;
     const maxVert = fullPath.length - 1;
     let drawFrom = 0;
@@ -356,63 +312,96 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       drawTo = oldEnd + (maxVert - oldEnd) * easedAction;
     }
 
-    // Segments between consecutive stations, tagged with the stretch they belong to
-    const segs: { v0: number; v1: number; a: string; b: string; via: ResolvedStretch | null }[] = [];
+    const segs: { v0: number; v1: number; a: string; b: string }[] = [];
     for (let i = 0; i < visStIdx.length - 1; i++) {
-      segs.push({ v0: (visStIdx[i] - startIdx) * stepMul, v1: (visStIdx[i + 1] - startIdx) * stepMul, a: sidAt(visStIdx[i]), b: sidAt(visStIdx[i + 1]), via: viaBetween(subNodes, visStIdx[i], visStIdx[i + 1]) });
+      segs.push({ v0: (visStIdx[i] - startIdx) * stepMul, v1: (visStIdx[i + 1] - startIdx) * stepMul, a: sidAt(visStIdx[i]), b: sidAt(visStIdx[i + 1]) });
     }
-    if (closedLoop) segs.push({ v0: (endIdx - startIdx) * stepMul, v1: maxVert, a: sidAt(endIdx), b: sidAt(startIdx), via: subNodes[endIdx]?.via ?? null });
+    if (closedLoop) segs.push({ v0: (endIdx - startIdx) * stepMul, v1: maxVert, a: sidAt(endIdx), b: sidAt(startIdx) });
+
+    // On any beat where a segment closes or reopens, the coloured stripe TRAVELS along
+    // the contiguous changed chain toward the open station (closure) or away from it
+    // in the opposite direction (reopening) while the grey trace underneath stays put.
+    const travelT = inAction && actionTs !== null ? easedAction : -1;
 
     const tracks = segs.map((seg) => {
       const closed = closures.trackClosed(seg.a, seg.b);
-      return { ...seg, closed, traceOpacity: closed ? closures.trackClosureOpacity(seg.a, seg.b) : 1 };
+      const wasClosed = previousClosures?.trackClosed(seg.a, seg.b) ?? closed;
+      const changed = travelT >= 0 && wasClosed !== closed;
+      return { ...seg, closed, wasClosed, changed, traceOpacity: closed ? closures.trackClosureOpacity(seg.a, seg.b) : 1 };
     });
     const closedTracks = tracks.filter((seg) => seg.closed && seg.traceOpacity > 0).length;
     if (!tracks.some((seg) => !seg.closed || seg.traceOpacity > 0) && openCount === 0 && closedCount === 0) return;
     const hasOpenTrack = tracks.some((seg) => !seg.closed);
-    const sharedLinks = tracks.filter((seg) => seg.via).length;
-    legendRows.push({ line, openCount, closedCount, lineClosed: !hasOpenTrack, closedTracks, sharedTracks: sharedLinks });
+    legendRows.push({ line, openCount, closedCount, lineClosed: !hasOpenTrack, closedTracks });
     if (hasOpenTrack && openCount >= 2) activeLineCount++;
     if (!fullPxOnScreen(fullPath)) return;
 
     const openPaths: Px[][] = [];
     const closedPaths: Px[][] = [];
     const transitions: { px: Px[]; closeMix: number; traceOpacity: number }[] = [];
+    // Travelling stripes: the grey trace is always drawn first, unchanged
+    const travelGrey: Px[][] = [];
+    const travelColor: Px[][] = [];
 
-    tracks.forEach((seg) => {
-      if (seg.closed && seg.traceOpacity <= 0) return;
-      const sliced = slicePolyline(fullPath, Math.max(seg.v0, drawFrom), Math.min(seg.v1, drawTo));
-      if (sliced.length < 2) return;
-      let px = sliced.map((p) => sx(projectLL(p, view.zoom)));
+    for (let i = 0; i < tracks.length; ) {
+      const seg = tracks[i];
+      if (seg.changed) {
+        // Group consecutive changed links with the same closed/open transition into one chain
+        let j = i;
+        while (j + 1 < tracks.length && tracks[j + 1].changed && tracks[j + 1].closed === seg.closed) j++;
+        // Check which end was ALREADY in service during the closure
+        const checkTime = seg.closed ? simT : (actionTs! - 1);
+        const checkClosures = seg.closed ? closures : previousClosures!;
+        const startStOpen = !stationClosedAt(tracks[i].a, state, checkTime);
+        const endStOpen = !stationClosedAt(tracks[j].b, state, checkTime);
+        const startAdjOpen = i > 0 && !checkClosures.trackClosed(tracks[i - 1].a, tracks[i - 1].b);
+        const endAdjOpen = j < tracks.length - 1 && !checkClosures.trackClosed(tracks[j + 1].a, tracks[j + 1].b);
+        let anchor: 'start' | 'end' = 'start';
+        if (endAdjOpen && !startAdjOpen) anchor = 'end';
+        else if (startAdjOpen && !endAdjOpen) anchor = 'start';
+        else if (endStOpen && !startStOpen) anchor = 'end';
+        else anchor = 'start';
 
-      // Shared link: spread this line and its co-runners across parallel slots
-      if (seg.via) {
-        const host = seg.via.hostLine;
-        const hostA = seg.via.reversed ? seg.b : seg.a;
-        const hostB = seg.via.reversed ? seg.a : seg.b;
-        const linkKey = `${hostA}>${hostB}`;
-        const revKey = `${hostB}>${hostA}`;
-        const runners = coRunnersFor(host).get(linkKey) ?? coRunnersFor(host).get(revKey) ?? [];
-        const others = runners.filter((r) => r.line.id !== line.id);
-        if (others.length) {
-          const slots = parallelSlots(others.length, trackWidth);
-          const isHost = line.id === host.id;
-          const idx = isHost ? 0 : others.findIndex((o) => o.line.id === line.id) + 1;
-          const dist = slots[Math.max(0, idx)] ?? 0;
-          // A guest that travels the link against the host's order sits on the mirrored side.
-          const dir = isHost ? 1 : seg.via.reversed ? -1 : 1;
-          px = offsetPolylinePx(px, dist * dir, 26 * zoomScale);
+        const chainLo = Math.max(tracks[i].v0, drawFrom);
+        const chainHi = Math.min(tracks[j].v1, drawTo);
+        const chainSliced = slicePolyline(fullPath, chainLo, chainHi);
+        if (chainSliced.length >= 2) {
+          const chainPx = chainSliced.map((p) => sx(projectLL(p, view.zoom)));
+          let cFrom: number;
+          let cTo: number;
+          if (seg.closed) {
+            if (anchor === 'start') { cFrom = 0; cTo = 1 - travelT; }
+            else { cFrom = travelT; cTo = 1; }
+          } else {
+            if (anchor === 'start') { cFrom = 0; cTo = travelT; }
+            else { cFrom = 1 - travelT; cTo = 1; }
+          }
+          travelGrey.push(chainPx);
+          const band = slicePxByArc(chainPx, cFrom, cTo);
+          if (band.length >= 2) travelColor.push(band);
         }
+        i = j + 1;
+        continue;
       }
 
-      const wasClosed = previousClosures?.trackClosed(seg.a, seg.b) ?? seg.closed;
-      const closeMix = wasClosed === seg.closed ? Number(seg.closed) : seg.closed ? easedAction : 1 - easedAction;
+      i++;
+      if (seg.closed && seg.traceOpacity <= 0) continue;
+      const lo = Math.max(seg.v0, drawFrom);
+      const hi = Math.min(seg.v1, drawTo);
+      const sliced = slicePolyline(fullPath, lo, hi);
+      if (sliced.length < 2) continue;
+      const px = sliced.map((p) => sx(projectLL(p, view.zoom)));
+
+      const closeMix = seg.wasClosed === seg.closed ? Number(seg.closed) : seg.closed ? easedAction : 1 - easedAction;
       if (closeMix <= 0) openPaths.push(px);
       else if (closeMix >= 1 && seg.traceOpacity >= 0.999) closedPaths.push(px);
       else transitions.push({ px, closeMix, traceOpacity: seg.traceOpacity });
-    });
+    }
 
     strokePaths(closedPaths, CLOSED_GREY, 0.42, trackWidth);
+    // grey under the travelling stripe, then the stripe itself
+    strokePaths(travelGrey, CLOSED_GREY, 0.42, trackWidth);
+    strokePaths(travelColor, line.bg, 1, trackWidth);
     transitions.forEach(({ px, closeMix, traceOpacity }) => {
       if (closeMix < 1) strokePaths([px], line.bg, 1 - closeMix, trackWidth);
       strokePaths([px], CLOSED_GREY, 0.42 * closeMix * traceOpacity, trackWidth);
@@ -420,7 +409,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     strokePaths(openPaths, line.bg, 1, trackWidth);
 
     if (drawTo - drawFrom >= maxVert * 0.45) {
-      const paths = openPaths.length ? openPaths : closedPaths.length ? closedPaths : transitions.map(({ px }) => px);
+      const paths = openPaths.length ? openPaths : travelColor.length ? travelColor : closedPaths.length ? closedPaths : travelGrey.length ? travelGrey : transitions.map(({ px }) => px);
       const path = paths[Math.floor(paths.length / 2)];
       if (path && path.length) {
         const mid = (path.length - 1) / 2;
@@ -488,10 +477,6 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     isEvent: boolean;
     closed: boolean;
     traceOpacity: number;
-    /** lines that pass through this station at simT, with their colours */
-    members: { line: Line; color: string; shared: boolean }[];
-    /** true when at least two DIFFERENT lines share the station via a shared stretch */
-    isSharedStretchStation: boolean;
   }[] = [];
   let openStationCount = 0;
   Object.values(state.stations).forEach((st) => {
@@ -507,16 +492,13 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const isRenamed = stationRenamedAt(st, actionTs);
     const isRelocated = stationRelocatedAt(st, actionTs);
     const scale = isNew && actionProgress < 1 ? Math.max(0.05, easeOutBack(actionProgress)) : 1;
-    const members = stationLinesAt(state, st.id, simT).map((m) => ({ line: m.line, color: m.line.bg, shared: m.shared }));
-    // Lines meet here ONLY because one runs along the other's tracks → gradient, not an interchange.
-    const isSharedStretchStation = members.length >= 2 && members.some((m) => m.shared);
-    drawn.push({ st, pt, scale, isEvent: isNew || isRenamed || isRelocated, closed, traceOpacity, members, isSharedStretchStation });
+    drawn.push({ st, pt, scale, isEvent: isNew || isRenamed || isRelocated, closed, traceOpacity });
   });
 
   const labelOffset = stationRadius * 2.05 + 6;
-  drawn.forEach(({ st, pt, scale, isEvent, closed, traceOpacity, members, isSharedStretchStation }) => {
+  drawn.forEach(({ st, pt, scale, isEvent, closed, traceOpacity }) => {
     const lids = linesOfStation(state, st.id, simT).filter((id) => !closureActiveAt(state.lines[id], simT));
-    const hasTransfer = !isSharedStretchStation && ((lids.length > 1 && interchangeStartedAt(st.id, state, simT)) || linkedStations.has(st.id));
+    const hasTransfer = (lids.length > 1 && interchangeStartedAt(st.id, state, simT)) || linkedStations.has(st.id);
     const r = stationRadius * scale;
 
     if (isEvent && actionProgress < 1) {
@@ -547,29 +529,6 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       ctx.globalAlpha = 1;
       return;
     }
-    // Station shared by several lines through a shared stretch: gradient ring in the lines' colours,
-    // drawn as a regular station (not an interchange).
-    if (isSharedStretchStation) {
-      const ring = 3.4 * zoomScale * stationScale * scale;
-      const colors = members.map((m) => m.color);
-      const grad = ctx.createConicGradient
-        ? ctx.createConicGradient(-Math.PI / 2, pt.x, pt.y)
-        : ctx.createLinearGradient(pt.x - r, pt.y - r, pt.x + r, pt.y + r);
-      const n = colors.length;
-      colors.forEach((c, i) => {
-        if (grad instanceof CanvasGradient && 'createConicGradient' in ctx) {
-          grad.addColorStop(i / n, c);
-          grad.addColorStop((i + 1) / n, c);
-        } else {
-          grad.addColorStop(n === 1 ? 1 : i / (n - 1), c);
-        }
-      });
-      ctx.lineWidth = ring;
-      ctx.strokeStyle = grad;
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-      return;
-    }
     if (hasTransfer) {
       const ring = 2.8 * zoomScale * stationScale * scale;
       ctx.lineWidth = ring;
@@ -582,7 +541,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       ctx.stroke();
     } else {
       ctx.lineWidth = 3.4 * zoomScale * stationScale * scale;
-      ctx.strokeStyle = lids.length ? state.lines[lids[0]]?.bg ?? '#888' : members[0]?.color ?? '#888';
+      ctx.strokeStyle = lids.length ? state.lines[lids[0]]?.bg ?? '#888' : '#888';
       ctx.stroke();
     }
     ctx.globalAlpha = 1;
@@ -643,36 +602,36 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       : fb.kind === 'reopen' ? '🔓'
       : fb.kind === 'transfer' ? '⇄'
       : '✨';
-    const title = icon ? `${icon}  ${fb.title}` : fb.title;
+    const title = icon ? `${icon} ${fb.title}` : fb.title;
     const sub = `${fb.detail} · ${fmtDate(fb.ts)}`;
-    ctx.font = '700 16px system-ui, sans-serif';
+    ctx.font = '700 11px system-ui, sans-serif';
     const tw = ctx.measureText(title).width;
-    ctx.font = '500 12.5px system-ui, sans-serif';
+    ctx.font = '500 9px system-ui, sans-serif';
     const sw = ctx.measureText(sub).width;
-    const cw = Math.min(w - 32, Math.max(tw, sw) + 56);
-    const ch = 62;
+    const cw = Math.min(w - 24, Math.max(tw, sw) + 32);
+    const ch = 36;
     const cx = w / 2 - cw / 2;
-    const cy = h - ch - 22;
+    const cy = h - ch - 12;
     ctx.save();
     ctx.globalAlpha = o.focusAlpha;
-    roundRect(ctx, cx, cy, cw, ch, 12);
-    ctx.fillStyle = dark ? 'rgba(22, 25, 30, 0.93)' : 'rgba(255, 255, 255, 0.95)';
+    roundRect(ctx, cx, cy, cw, ch, 8);
+    ctx.fillStyle = dark ? 'rgba(22, 25, 30, 0.9)' : 'rgba(255, 255, 255, 0.92)';
     ctx.fill();
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 1;
     ctx.strokeStyle = fb.color;
     ctx.stroke();
     ctx.fillStyle = fb.color;
     ctx.beginPath();
-    ctx.arc(cx + 22, cy + ch / 2, 5.5, 0, Math.PI * 2);
+    ctx.arc(cx + 12, cy + ch / 2, 3.5, 0, Math.PI * 2);
     ctx.fill();
     ctx.textAlign = 'left';
     ctx.textBaseline = 'alphabetic';
-    ctx.font = '700 16px system-ui, sans-serif';
+    ctx.font = '700 11px system-ui, sans-serif';
     ctx.fillStyle = text;
-    ctx.fillText(title, cx + 38, cy + 25, cw - 52);
-    ctx.font = '500 12.5px system-ui, sans-serif';
+    ctx.fillText(title, cx + 22, cy + 14.5, cw - 30);
+    ctx.font = '500 9px system-ui, sans-serif';
     ctx.fillStyle = textSub;
-    ctx.fillText(sub, cx + 38, cy + 45, cw - 52);
+    ctx.fillText(sub, cx + 22, cy + 27, cw - 30);
     ctx.restore();
   }
 
@@ -696,63 +655,62 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   ctx.fillText(counters, 25, 64);
   ctx.restore();
 
-  // ---- 9. Line legend ----
+  // ---- 9. Line legend (compact) ----
   if (o.showLegend && legendRows.length) {
-    const rows = legendRows.slice(0, 9);
-    const pad = 12;
-    const rowH = 40;
-    const width = Math.max(200, Math.min(300, Math.round(w * 0.3)));
-    const height = pad * 2 + 20 + rows.length * rowH;
-    const x = w - width - 16;
-    const y = 16;
+    const rows = legendRows.slice(0, 8);
+    const pad = 8;
+    const rowH = 22;
+    const width = Math.max(150, Math.min(196, Math.round(w * 0.2)));
+    const height = pad * 2 + 12 + rows.length * rowH;
+    const x = w - width - 12;
+    const y = 10;
     ctx.save();
-    roundRect(ctx, x, y, width, height, 12);
-    ctx.fillStyle = dark ? 'rgba(22, 25, 30, 0.9)' : 'rgba(255, 255, 255, 0.93)';
+    roundRect(ctx, x, y, width, height, 8);
+    ctx.fillStyle = dark ? 'rgba(22, 25, 30, 0.86)' : 'rgba(255, 255, 255, 0.9)';
     ctx.fill();
     ctx.lineWidth = 1;
     ctx.strokeStyle = dark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.1)';
     ctx.stroke();
     ctx.textAlign = 'left';
     ctx.textBaseline = 'alphabetic';
-    ctx.font = '700 10px system-ui, sans-serif';
+    ctx.font = '700 8px system-ui, sans-serif';
     ctx.fillStyle = textSub;
-    ctx.fillText('LINES IN THE NETWORK', x + pad, y + pad + 8);
+    ctx.fillText('LINES', x + pad, y + pad + 6);
     rows.forEach((row, i) => {
       const id = lineIdentityAt(row.line, simT);
-      const ry = y + pad + 20 + i * rowH;
-      const bx = x + pad + 12;
-      const by = ry + 16;
+      const ry = y + pad + 12 + i * rowH;
+      const bx = x + pad + 6;
+      const by = ry + 9;
       ctx.globalAlpha = row.lineClosed ? 0.55 : 1;
       ctx.beginPath();
-      ctx.arc(bx, by, 11, 0, Math.PI * 2);
+      ctx.arc(bx, by, 6.5, 0, Math.PI * 2);
       ctx.fillStyle = row.lineClosed ? CLOSED_GREY : row.line.bg;
       ctx.fill();
-      ctx.font = '700 10px system-ui, sans-serif';
+      ctx.font = '700 7px system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = row.lineClosed ? '#fff' : row.line.fg;
       ctx.fillText(id.label, bx, by + 0.5);
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
-      const tx = x + pad + 32;
-      const maxW = width - pad * 2 - 34;
-      ctx.font = '700 12.5px system-ui, sans-serif';
+      const tx = x + pad + 18;
+      const maxW = width - pad * 2 - 20;
+      ctx.font = '700 9.5px system-ui, sans-serif';
       ctx.fillStyle = row.lineClosed ? CLOSED_GREY : text;
-      ctx.fillText(truncate(ctx, id.displayName, maxW), tx, ry + 12);
-      ctx.font = '500 10.5px system-ui, sans-serif';
+      ctx.fillText(truncate(ctx, id.displayName, maxW), tx, ry + 7);
+      ctx.font = '500 8px system-ui, sans-serif';
       ctx.fillStyle = textSub;
-      const closedTrackText = row.closedTracks ? ` | ${row.closedTracks} track ${row.closedTracks === 1 ? 'link' : 'links'} closed` : '';
+      const closedTrackText = row.closedTracks ? ` | ${row.closedTracks} closed` : '';
       const stats = row.lineClosed
-        ? `closed · ${row.openCount + row.closedCount} stations`
-        : `${row.openCount} station${row.openCount === 1 ? '' : 's'}${row.closedCount ? ` · ${row.closedCount} closed` : ''}${closedTrackText}`;
-      const desc = row.line.description?.trim();
-      ctx.fillText(truncate(ctx, desc ? `${desc} · ${stats}` : stats, maxW), tx, ry + 26);
+        ? `closed · ${row.openCount + row.closedCount} st.`
+        : `${row.openCount} st.${row.closedCount ? ` · ${row.closedCount} closed` : ''}${closedTrackText}`;
+      ctx.fillText(truncate(ctx, stats, maxW), tx, ry + 17);
       ctx.globalAlpha = 1;
     });
     if (legendRows.length > rows.length) {
-      ctx.font = '500 10px system-ui, sans-serif';
+      ctx.font = '500 8px system-ui, sans-serif';
       ctx.fillStyle = textSub;
-      ctx.fillText(`+${legendRows.length - rows.length} more`, x + pad, y + height - 4);
+      ctx.fillText(`+${legendRows.length - rows.length} more`, x + pad, y + height - 3);
     }
     ctx.restore();
   }

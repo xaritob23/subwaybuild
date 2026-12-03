@@ -21,13 +21,14 @@ const STEPS: Step[] = [
   },
   {
     emoji: '🎨',
-    title: 'Appearance: station size & line thickness',
+    title: 'Player settings (press S)',
     points: [
-      <>In <b>🎨 Appearance</b> (side panel) or in the player toolbar, use the two sliders: <b>Station size</b> and <b>Line thickness</b>.</>,
-      <>Both apply to <b>every</b> station and line in the animation at once (0.5× to 2.5×) and are used by the on-screen preview, <b>PNG</b> snapshots and recorded <b>MP4/WebM</b> videos.</>,
-      <>The settings are saved inside the project JSON. <b>↺ Reset</b> returns both to 1.0×.</>,
+      <>In the player press <b>S</b> (or the <b>⚙️ Settings</b> button) to open the settings window with three tabs.</>,
+      <><b>Screen</b>: show/hide the <b>map background</b>, <b>station names</b> and the compact <b>legend</b>; global <b>station size</b> and <b>line thickness</b> (0.5×–2.5×). Everything is saved inside the project JSON.</>,
+      <><b>Video</b>: format (<b>MP4</b>/<b>WebM</b>), quality (<b>1080p / 720p / 480p</b>), frame rate (<b>30/60 fps</b>) and bitrate. Higher settings give a sharper but larger file.</>,
+      <><b>Sound</b>: enable sound, pick generated background music (<b>Ambient / Pulse / Curious</b>) with its own volume, and switch on <b>sound effects</b> for events (openings chime, closures thud, realignments sweep). The soundtrack is mixed into the recorded video.</>,
     ],
-    tip: 'Lines are drawn as a clean single stroke — there is no glow or highlight halo around them.',
+    tip: 'Browsers allow sound only after a click or key press — open the player and press Play.',
   },
   {
     emoji: '🛤️',
@@ -44,7 +45,7 @@ const STEPS: Step[] = [
     title: 'Step 2 — Event date, renames & transfers',
     points: [
       <>The <b>Event date</b> field is the “current year” of your editing. Every new station receives it as its opening date. Use <b>+1m / +6m / +1y / +5y</b> to move forward in time.</>,
-      <>A shared station only becomes an interchange when the second line reaches it. Open <b>⇄ Service and transfer</b> in the station inspector and set the <b>Transfer opening date</b>: until then the other lines do not go to the station. Each line's own service start can be set there too.</>,
+      <>A station becomes an interchange only when the second line reaches it. Open <b>⇄ Service and transfer</b> in the station inspector and set the <b>Transfer opening date</b>: until then the other lines do not go to the station. Each line's own service start can be set there too.</>,
       <>In <b>🏷️ Name history</b> (stations) or <b>Edit line settings → Line name history</b> (lines) add dated renames — the animation updates labels, badges and the legend right on schedule.</>,
     ],
   },
@@ -54,7 +55,6 @@ const STEPS: Step[] = [
     points: [
       <>Switch to <b>+ Waypoint</b> and click the map to add invisible curve-control points between stations. Set an <b>Event date</b> and drag the waypoint: the track morphs to the new alignment on that date.</>,
       <>To move a station, set an <b>Event date</b> and drag the station on the map. <b>📍 Location history</b> keeps every dated position; the animation glides the station (and its lines) there on that date.</>,
-      <>To extend a line <b>along another line</b>, select it and press <b>⇉ Along line</b>, then click two nodes (stations or waypoints) of the other line. Both lines run literally side by side over that stretch and follow the same waypoints; the stations in between get a <b>gradient</b> of both line colours and do <b>not</b> become interchanges. The stretch starts on the <b>Event date</b>; change it or add an end date in <b>⇉ Run along another line</b>.</>,
       <>Turn off <b>Record moves (waypoints &amp; stations)</b> to drag things in the editor without changing any recorded keyframe or the animation.</>,
     ],
   },
@@ -64,7 +64,7 @@ const STEPS: Step[] = [
     points: [
       <>Press <b>🚧 Select for closure</b> in the panel, then <b>click directly on the map</b> on any track sections and/or stations you want to close.</>,
       <>A station-only closure keeps trains passing through; a track-only closure closes the tunnel between stations; selecting both retires a branch with its stations.</>,
-      <>Set a <b>Closing date</b> and an optional <b>Reopening date</b>. For permanent closures choose <b>Disappear from map after</b> (never, 6 months, 1, 5, or 10 years) to remove even the grey trace. Click <b>Edit on map</b> any time to adjust the selection.</>,
+      <>Set a <b>Closing date</b> and an optional <b>Reopening date</b>. In the animation the coloured stripe travels along the track to the station that stays open, leaving the grey line behind it; on reopening the colour travels back. For permanent closures choose <b>Disappear from map after</b> to remove even the grey trace.</>,
     ],
   },
   {

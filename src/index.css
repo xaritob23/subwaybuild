@@ -161,16 +161,3 @@ path.closure-seg-hit { cursor: pointer; pointer-events: stroke !important; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
-
-/* ---------- shared-stretch stations (gradient ring, not an interchange) ---------- */
-.sdot.shared-ring {
-  width: 18px;
-  height: 18px;
-  padding: 3px;
-  background-clip: content-box !important;
-  -webkit-background-clip: content-box !important;
-  background-color: var(--panel) !important;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
-}
-/* ---------- shared-stretch picker ---------- */
-path.shared-pick-node { cursor: pointer; }

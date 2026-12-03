@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type L from 'leaflet';
+import { DEFAULT_PLAYER_SETTINGS, type PlayerSettings } from './types';
 import type {
-  Appearance, AppState, ClosureSegment, LatLng, Line, LineNode, LineRename, MapEvent,
+  AppState, ClosureSegment, LatLng, Line, LineNode, LineRename, MapEvent,
   NetworkClosure, Station, StationMove, Transfer, WPEvent,
 } from './types';
 import {
-  deriveEvents, expandSectionToElementarySegments, genId, lineElementarySegments, lineIdentityAt,
+  deriveEvents, expandSectionToElementarySegments, genId, lineElementarySegments,
   normalizeDisappearDelay, parseDate, readClosurePeriod, recordStationPosition,
   recordWaypointPosition, sameClosureSegment, segmentKey, sortLineRenames, sortStationMoves,
   sortStationRenames, sortWPEvents, stationClosureScope, stepIsoDate, validStationMoves, wrapLatLng,
@@ -18,13 +19,39 @@ import Tutorial, { TUTORIAL_SEEN_KEY } from './Tutorial';
 
 const today = () => new Date().toISOString().slice(0, 10);
 
-const DEFAULT_APPEARANCE: Appearance = { stationScale: 1, lineWidth: 1 };
-
 /** Clamp & round a loaded appearance value to the supported 0.5–2.5 range. */
 function cleanAppearance(v: unknown, fallback: number): number {
   const n = typeof v === 'number' ? v : Number(v);
   if (!Number.isFinite(n)) return fallback;
   return Math.round(Math.min(2.5, Math.max(0.5, n)) * 10) / 10;
+}
+function cleanUnit(v: unknown, fallback: number): number {
+  const n = typeof v === 'number' ? v : Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(1, Math.max(0, n));
+}
+/** Merge a loaded (possibly partial / legacy) settings object onto defaults. */
+function cleanSettings(raw: unknown, legacyAppearance?: unknown): PlayerSettings {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const ap = (legacyAppearance && typeof legacyAppearance === 'object' ? legacyAppearance : {}) as Record<string, unknown>;
+  const oneOf = <T extends string>(v: unknown, allowed: readonly T[], fb: T): T => (typeof v === 'string' && (allowed as readonly string[]).includes(v) ? (v as T) : fb);
+  const bitrate = Number(r.videoBitrateKbps);
+  return {
+    stationScale: cleanAppearance(r.stationScale ?? ap.stationScale, 1),
+    lineWidth: cleanAppearance(r.lineWidth ?? ap.lineWidth, 1),
+    showMapBg: typeof r.showMapBg === 'boolean' ? r.showMapBg : DEFAULT_PLAYER_SETTINGS.showMapBg,
+    showNames: typeof r.showNames === 'boolean' ? r.showNames : DEFAULT_PLAYER_SETTINGS.showNames,
+    showLegend: typeof r.showLegend === 'boolean' ? r.showLegend : DEFAULT_PLAYER_SETTINGS.showLegend,
+    videoFormat: oneOf(r.videoFormat, ['mp4', 'webm'] as const, DEFAULT_PLAYER_SETTINGS.videoFormat),
+    videoQuality: oneOf(r.videoQuality, ['1080p', '720p', '480p'] as const, DEFAULT_PLAYER_SETTINGS.videoQuality),
+    videoFps: r.videoFps === 60 ? 60 : 30,
+    videoBitrateKbps: Number.isFinite(bitrate) && bitrate > 0 ? Math.round(Math.min(40_000, Math.max(500, bitrate))) : DEFAULT_PLAYER_SETTINGS.videoBitrateKbps,
+    audioEnabled: typeof r.audioEnabled === 'boolean' ? r.audioEnabled : DEFAULT_PLAYER_SETTINGS.audioEnabled,
+    musicTrack: oneOf(r.musicTrack, ['none', 'ambient', 'pulse', 'curious'] as const, DEFAULT_PLAYER_SETTINGS.musicTrack),
+    musicVolume: cleanUnit(r.musicVolume, DEFAULT_PLAYER_SETTINGS.musicVolume),
+    sfxEnabled: typeof r.sfxEnabled === 'boolean' ? r.sfxEnabled : DEFAULT_PLAYER_SETTINGS.sfxEnabled,
+    sfxVolume: cleanUnit(r.sfxVolume, DEFAULT_PLAYER_SETTINGS.sfxVolume),
+  };
 }
 
 function tutorialSeen(): boolean {
@@ -98,9 +125,6 @@ function buildDemoState(): AppState {
       nodes: [
         { type: 'station', id: 's_bel' }, { type: 'station', id: 's_may' }, { type: 'station', id: 's_tver' },
         { type: 'station', id: 's_nov' }, { type: 'station', id: 's_pav' }, { type: 'station', id: 's_zat' },
-        // From 1966 line 2 also runs along line 1 between Lubyanka and Park Kultury
-        // (side by side, gradient stations, no interchange).
-        { type: 'shared', id: 'sh_l2_on_l1', lineId: 'L1', fromNode: 's_lub', toNode: 's_pk', fromDate: '1966-03-01', toDate: null },
       ],
     },
     L5: {
@@ -129,12 +153,11 @@ export default function App() {
   const [selectedStationId, setSelectedStationId] = useState<string | null>(null);
   const [selectedWaypointId, setSelectedWaypointId] = useState<string | null>(null);
   const [closureDraft, setClosureDraft] = useState<ClosureDraft | null>(null);
-  const [editMode, setEditMode] = useState<'station' | 'waypoint' | 'shared'>('station');
-  const [sharedDraft, setSharedDraft] = useState<{ hostLineId: string | null; fromNode: string | null } | null>(null);
+  const [editMode, setEditMode] = useState<'station' | 'waypoint'>('station');
   const [editorDate, setEditorDate] = useState<string>(today());
   const [recordMoves, setRecordMoves] = useState(true);
   const [autoStepMonths, setAutoStepMonths] = useState<number>(0);
-  const [appearance, setAppearance] = useState<Appearance>(DEFAULT_APPEARANCE);
+  const [settings, setSettings] = useState<PlayerSettings>(DEFAULT_PLAYER_SETTINGS);
   const [dark, setDark] = useState(false);
   const [tilesKey, setTilesKey] = useState<TilesKey>('osm');
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -211,10 +234,6 @@ export default function App() {
       Object.values(p.stations).forEach((s) => { if (used.has(s.id)) stations[s.id] = s; });
       const transfers: Record<string, Transfer> = {};
       Object.values(p.transfers ?? {}).forEach((t) => { if (stations[t.a] && stations[t.b]) transfers[t.id] = t; });
-      // lines that borrowed this line's tracks lose that stretch
-      Object.values(lines).forEach((l) => {
-        l.nodes = l.nodes.filter((n) => !(n.type === 'shared' && n.lineId === id));
-      });
       const closures: Record<string, NetworkClosure> = {};
       Object.values(p.closures ?? {}).forEach((cl) => {
         const stationIds = cl.stationIds.filter((sid) => Boolean(stations[sid]));
@@ -427,81 +446,6 @@ export default function App() {
     showToast('Waypoint deleted');
   };
 
-  // ---------- Shared stretches (run along another line) ----------
-  const startSharedPick = () => {
-    if (!activeLineId) return;
-    const line = state.lines[activeLineId];
-    if (!line || line.nodes.some((n) => n.type === 'shared')) {
-      showToast('This line already runs along another line — remove that stretch first');
-      setEditMode(line ? 'station' : editMode);
-      return;
-    }
-    setSelectedStationId(null);
-    setSelectedWaypointId(null);
-    setSharedDraft({ hostLineId: null, fromNode: null });
-    setEditMode('shared');
-    showToast('Click the START node (station or waypoint) on another line');
-  };
-  const cancelSharedPick = () => {
-    setSharedDraft(null);
-    if (editMode === 'shared') setEditMode('station');
-  };
-  const pickSharedNode = (hostLineId: string, nodeId: string) => {
-    if (!sharedDraft || !sharedDraft.hostLineId) {
-      setSharedDraft({ hostLineId, fromNode: nodeId });
-      showToast('Now click the END node on the same line');
-      return;
-    }
-    if (sharedDraft.hostLineId !== hostLineId) {
-      setSharedDraft({ hostLineId, fromNode: nodeId });
-      showToast('Both ends must be on the same line — picked a new start');
-      return;
-    }
-    const fromNode = sharedDraft.fromNode;
-    if (!fromNode) {
-      setSharedDraft({ hostLineId, fromNode: nodeId });
-      return;
-    }
-    if (fromNode === nodeId) {
-      showToast('Pick a different end node');
-      return;
-    }
-    addSharedStretch(hostLineId, fromNode, nodeId);
-  };
-  const addSharedStretch = (hostLineId: string, fromNode: string, toNode: string) => {
-    if (!activeLineId) return;
-    setState((p) => {
-      const line = p.lines[activeLineId];
-      const host = p.lines[hostLineId];
-      if (!line || !host) return p;
-      const node: LineNode = { type: 'shared', id: genId(), lineId: hostLineId, fromNode, toNode, fromDate: editorDate || null, toDate: null };
-      // append at the end of the line (or before a trailing own waypoint so the path stays continuous)
-      const nodes = [...line.nodes];
-      nodes.push(node);
-      return { ...p, lines: { ...p.lines, [activeLineId]: { ...line, nodes } } };
-    });
-    setSharedDraft(null);
-    setEditMode('station');
-    const host = state.lines[hostLineId];
-    showToast(`Now runs along ${host ? lineIdentityAt(host).displayName : 'the other line'} — stations get a gradient, no interchange`);
-  };
-  const updateSharedStretch = (lineId: string, nodeId: string, patch: { fromDate?: string | null; toDate?: string | null }) => {
-    setState((p) => {
-      const line = p.lines[lineId];
-      if (!line) return p;
-      const nodes = line.nodes.map((n): LineNode => (n.type === 'shared' && n.id === nodeId ? { ...n, ...patch } : n));
-      return { ...p, lines: { ...p.lines, [lineId]: { ...line, nodes } } };
-    });
-  };
-  const deleteSharedStretch = (lineId: string, nodeId: string) => {
-    setState((p) => {
-      const line = p.lines[lineId];
-      if (!line) return p;
-      return { ...p, lines: { ...p.lines, [lineId]: { ...line, nodes: line.nodes.filter((n) => !(n.type === 'shared' && n.id === nodeId)) } } };
-    });
-    showToast('Shared stretch removed');
-  };
-
   // ---------- Interactive closures ----------
   const expandSegmentsForState = (segments: ClosureSegment[], st: AppState): ClosureSegment[] => {
     const seen = new Set<string>();
@@ -639,10 +583,10 @@ export default function App() {
 
   const saveToFile = () => {
     const data = {
-      version: 28,
+      version: 29,
       savedAt: new Date().toISOString(),
       stations: state.stations, lines: state.lines, transfers: state.transfers ?? {}, closures: state.closures ?? {},
-      appearance,
+      playerSettings: settings,
       settings: { dark, tilesKey, editorDate, recordMoves },
     };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
@@ -713,9 +657,6 @@ export default function App() {
         const lines: Record<string, Line> = {};
         const normalizeNode = (raw: Record<string, unknown>): LineNode | null => {
           if (!raw || typeof raw !== 'object') return null;
-          if (raw.type === 'shared' && typeof raw.lineId === 'string' && typeof raw.fromNode === 'string' && typeof raw.toNode === 'string') {
-            return { type: 'shared', id: typeof raw.id === 'string' && raw.id ? raw.id : genId(), lineId: raw.lineId, fromNode: raw.fromNode, toNode: raw.toNode, fromDate: typeof raw.fromDate === 'string' && raw.fromDate ? raw.fromDate : null, toDate: typeof raw.toDate === 'string' && raw.toDate ? raw.toDate : null };
-          }
           if (raw.type === 'station' && typeof raw.id === 'string' && stations[raw.id]) {
             return { type: 'station', id: raw.id, openDate: typeof raw.openDate === 'string' && raw.openDate ? raw.openDate : undefined };
           }
@@ -849,8 +790,7 @@ export default function App() {
         if (s.tilesKey === 'osm' || s.tilesKey === 'carto-dark' || s.tilesKey === 'esri') setTilesKey(s.tilesKey);
         if (typeof s.editorDate === 'string') setEditorDate(s.editorDate);
         setRecordMoves(s.recordMoves !== false && s.recordWaypointMoves !== false);
-        const ap = (data.appearance ?? {}) as Record<string, unknown>;
-        setAppearance({ stationScale: cleanAppearance(ap.stationScale, 1), lineWidth: cleanAppearance(ap.lineWidth, 1) });
+        setSettings(cleanSettings(data.playerSettings, data.appearance));
 
         const pts = Object.values(stations).map((st) => st.latlng);
         if (pts.length && mapRef.current) {
@@ -882,9 +822,7 @@ export default function App() {
     ? '🚧 Closure selection — click track sections and stations on the map to toggle them (Esc = cancel)'
     : !activeLine
       ? 'Select or create a line, then click the map'
-      : editMode === 'shared'
-        ? `Line ${activeLine.label} — ⇉ click two nodes of another line to run along it`
-        : `Line ${activeLine.label} — click to add ${editMode === 'waypoint' ? 'waypoints' : 'stations'} · drag markers to move`;
+      : `Line ${activeLine.label} — click to add ${editMode === 'waypoint' ? 'waypoints' : 'stations'} · drag markers to move`;
 
   return (
     <div className="flex h-dvh w-screen overflow-hidden bg-[var(--bg)] text-[var(--text)]">
@@ -896,8 +834,6 @@ export default function App() {
           onSelectStation={setSelectedStationId} onSelectWaypoint={setSelectedWaypointId}
           onToggleClosureStation={toggleClosureStation} onToggleClosureSegment={toggleClosureSegment}
           onAddStation={addStation} onAddWaypoint={addWaypoint}
-          sharedDraft={sharedDraft}
-          onPickSharedNode={pickSharedNode}
           onDragStation={dragStation} onMoveWaypoint={moveWaypoint}
         />
 
@@ -930,18 +866,11 @@ export default function App() {
         state={state} events={events} activeLineId={activeLineId}
         selectedStationId={selectedStationId} selectedWaypointId={selectedWaypointId}
         closureDraft={closureDraft} editMode={editMode} dark={dark} editorDate={editorDate}
-        recordMoves={recordMoves} autoStepMonths={autoStepMonths} appearance={appearance} mobileOpen={mobileOpen}
+        recordMoves={recordMoves} autoStepMonths={autoStepMonths} mobileOpen={mobileOpen}
         setActiveLineId={(id) => { setActiveLineId(id); setSelectedWaypointId(null); }}
         setEditMode={setEditMode}
-        sharedDraft={sharedDraft}
-        onStartSharedPick={startSharedPick}
-        onCancelSharedPick={cancelSharedPick}
-        onAddSharedStretch={addSharedStretch}
-        onUpdateSharedStretch={updateSharedStretch}
-        onDeleteSharedStretch={deleteSharedStretch}
         setSelectedStationId={setSelectedStationId} setSelectedWaypointId={setSelectedWaypointId}
         setEditorDate={setEditorDate} setRecordMoves={setRecordMoves} setAutoStepMonths={setAutoStepMonths}
-        setAppearance={setAppearance}
         onToggleDark={toggleDark} onToggleMobile={() => setMobileOpen(false)}
         onSearch={searchCity}
         onAddLine={addLine} onUpdateLine={updateLine}
@@ -963,7 +892,7 @@ export default function App() {
       />
 
       {showPlayback && (
-        <Playback state={state} dark={dark} appearance={appearance} onAppearanceChange={setAppearance}
+        <Playback state={state} dark={dark} settings={settings} onSettingsChange={setSettings}
           onClose={() => setShowPlayback(false)} onAutoAssignDates={autoAssignDates} onHelp={() => openTutorial(6)} />
       )}
 
