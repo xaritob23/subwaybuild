@@ -5,6 +5,7 @@ import type { AppState, ClosureSegment, LatLng, Line } from '../types';
 import {
   HEAD_ID, lineEffectiveDate, lineElementarySegments, lineLinksAt, lineStyleAt, sameClosureSegment, stationClosedAt, TAIL_ID,
   stationNameAt, stationPositionAt, stationVisibleAt, transferClosedAt, transferStartedAt, validStationMoves, waypointVisibleAt, wrapLatLng,
+  retiredTracesAt, waypointRetiredAt, waypointRetireTs, isRetiredId,
 } from '../geo';
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
 
@@ -77,7 +78,8 @@ function rawProjectT(map: L.Map, A: LatLng, B: LatLng, P: LatLng): number {
 export function findInsertion(map: L.Map, state: AppState, line: Line, P: LatLng): number {
   const valid: { idx: number; pt: LatLng }[] = [];
   line.nodes.forEach((n, i) => {
-    const pt = n.type === 'station' ? state.stations[n.id]?.latlng ?? null : n.latlng;
+    // retired waypoints (a closed-for-good open end) are no longer part of the line
+    const pt = n.type === 'station' ? state.stations[n.id]?.latlng ?? null : waypointRetireTs(n, state) === null ? n.latlng : null;
     if (pt) valid.push({ idx: i, pt });
   });
   if (!valid.length) return -1;
@@ -161,7 +163,7 @@ export default function MapView(props: MapViewProps) {
       const P = toLL(e.latlng);
       const valid: { idx: number; pt: LatLng }[] = [];
       line.nodes.forEach((n, i) => {
-        const pt = n.type === 'station' ? p.state.stations[n.id]?.latlng ?? null : n.latlng;
+        const pt = n.type === 'station' ? p.state.stations[n.id]?.latlng ?? null : waypointRetireTs(n, p.state) === null ? n.latlng : null;
         if (pt) valid.push({ idx: i, pt });
       });
       const idx = findInsertion(map, p.state, line, P);
@@ -233,6 +235,10 @@ export default function MapView(props: MapViewProps) {
       if (opening !== null && opening > t) return;
       const line = { ...base, ...lineStyleAt(base, t) };
       const active = line.id === props.activeLineId;
+      // grey trace of an open end that was closed for good and continued from the last open station
+      retiredTracesAt(base, props.state, t).forEach((tr) => {
+        L.polyline(tr.pts, { color: '#8a8f98', weight: active ? 5 : 4, opacity: 0.7 * tr.opacity, dashArray: '2 7', lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
+      });
       lineLinksAt(base, props.state, t).forEach((link) => {
         if (link.pts.length < 2) return;
         if (link.closed) {
@@ -285,7 +291,7 @@ export default function MapView(props: MapViewProps) {
         const hit = L.polyline(seg.pts, { color: '#f97316', weight: 20, opacity: 0.01, className: 'closure-seg-hit', interactive: true, bubblingMouseEvents: false }).addTo(group);
         const a = props.state.stations[seg.fromStationId];
         const b = props.state.stations[seg.toStationId];
-        const endName = (id: string, st: { name: string } | undefined) => id === HEAD_ID ? 'start of line' : id === TAIL_ID ? 'end of line' : st ? stationNameAt(st as Parameters<typeof stationNameAt>[0]) : id;
+        const endName = (id: string, st: { name: string } | undefined) => id === HEAD_ID ? 'start of line' : id === TAIL_ID || isRetiredId(id) ? 'end of line' : st ? stationNameAt(st as Parameters<typeof stationNameAt>[0]) : id;
         hit.bindTooltip(`${endName(seg.fromStationId, a)} – ${endName(seg.toStationId, b)} (Line ${line.label}) · ${isSelected ? 'Selected (click to unselect)' : 'Click to select for closure'}`, { sticky: true, direction: 'top', offset: [0, -8], opacity: 0.94 });
         hit.on('mouseover', () => { if (!isSelected) hover.setStyle({ opacity: 0.65 }); });
         hit.on('mouseout', () => hover.setStyle({ opacity: 0 }));
@@ -415,7 +421,7 @@ export default function MapView(props: MapViewProps) {
           m.addTo(map);
           wpMarkers.current.set(n.id, m);
         }
-        const present = waypointVisibleAt(n, props.simT);
+        const present = waypointVisibleAt(n, props.simT) && !waypointRetiredAt(n, props.state, props.simT);
         const appears = n.events[0]?.date;
         const dot = m.getElement()?.firstElementChild as HTMLElement | undefined;
         if (dot) {

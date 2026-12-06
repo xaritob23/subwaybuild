@@ -1,7 +1,7 @@
 import { useId } from 'react';
 import {
   DISAPPEAR_DELAY_OPTIONS, fmtDate, formatDisappearDelay, lineIdentityAt, parseDate, readClosurePeriod,
-  HEAD_ID, segmentKey, stationNameAt, summarizeNetworkClosure, TAIL_ID,
+  HEAD_ID, isRetiredId, segmentKey, stationNameAt, summarizeNetworkClosure, TAIL_ID,
 } from '../geo';
 import type { AppState, ClosureDates, ClosureSegment, DisappearDelayMonths, Line, NetworkClosure } from '../types';
 
@@ -112,14 +112,14 @@ interface ClosurePickerProps {
   onDeleteClosure: (id: string) => void;
   /** Continue a line past a permanently closed section, starting from `fromStationId`. */
   onContinueLine?: (segment: ClosureSegment, fromStationId: string) => void;
-  continuation?: { lineId: string; afterStationId: string } | null;
+  continuation?: { lineId: string; afterStationId: string; originStationId?: string } | null;
   onStopContinuation?: () => void;
 }
 
 /** Closure editor: pick any track sections and stations directly on the map. */
 export function ClosurePickerSection({ state, activeLine, draft, onStartPick, onEditClosure, onUpdateDraft, onSelectEntireLine, onToggleStation, onToggleSegment, onSaveDraft, onCancelDraft, onDeleteClosure, onContinueLine, continuation, onStopContinuation }: ClosurePickerProps) {
   const contLine = continuation ? state.lines[continuation.lineId] : undefined;
-  const contStation = continuation ? state.stations[continuation.afterStationId] : undefined;
+  const contStation = continuation ? state.stations[continuation.originStationId ?? continuation.afterStationId] : undefined;
   const stationCount = Object.keys(state.stations).length;
   const saved = Object.values(state.closures ?? {}).sort((a, b) => (parseDate(a.closeDate) ?? 0) - (parseDate(b.closeDate) ?? 0));
   const selectedCount = draft ? draft.stationIds.length + draft.segments.length : 0;
@@ -130,7 +130,7 @@ export function ClosurePickerSection({ state, activeLine, draft, onStartPick, on
       {contLine && contStation && onStopContinuation && (
         <div className="mb-2.5 flex items-start gap-2 rounded-md border border-[var(--accent)] bg-[var(--accent-soft)] px-2.5 py-2 text-[11px] text-[var(--text)]">
           <span className="min-w-0 flex-1">
-            ↪ Continuing Line {lineIdentityAt(contLine).label} from <b>{stationNameAt(contStation)}</b>. Click the map to add new stations; they continue from the last one added.
+            ↪ Continuing Line {lineIdentityAt(contLine).label} from <b>{stationNameAt(contStation)}</b>. Click the map to add stations or waypoints (+ Waypoint mode); each continues from the last one added.
           </span>
           <button type="button" onClick={onStopContinuation} className="font-bold text-[var(--text-2)] hover:text-[var(--text)]" aria-label="Stop continuing line">✕</button>
         </div>
@@ -181,7 +181,7 @@ export function ClosurePickerSection({ state, activeLine, draft, onStartPick, on
                   const a = state.stations[seg.fromStationId];
                   const b = seg.toStationId === TAIL_ID || seg.toStationId === HEAD_ID ? undefined : state.stations[seg.toStationId];
                   if (!line || (seg.fromStationId !== HEAD_ID && !a) || (seg.toStationId !== TAIL_ID && seg.toStationId !== HEAD_ID && !b)) return null;
-                  const endLabel = (id: string) => id === HEAD_ID ? 'start of line' : id === TAIL_ID ? 'end of line' : state.stations[id] ? stationNameAt(state.stations[id]) : id;
+                  const endLabel = (id: string) => id === HEAD_ID ? 'start of line' : id === TAIL_ID || isRetiredId(id) ? 'end of line' : state.stations[id] ? stationNameAt(state.stations[id]) : id;
                   const title = `${endLabel(seg.fromStationId)} – ${endLabel(seg.toStationId)}`;
                   return (
                     <div key={segmentKey(seg.lineId, seg.fromStationId, seg.toStationId)} className="flex items-center justify-between gap-1.5 rounded bg-[var(--panel-2)] px-2 py-1 text-[11px]">
@@ -229,9 +229,32 @@ export function ClosurePickerSection({ state, activeLine, draft, onStartPick, on
                   <div className="mt-1.5 space-y-1">
                     {cl.segments.map((seg) => {
                       const line = state.lines[seg.lineId];
+                      if (!line) return null;
+                      // Open end (no station at the far end): continue from its station.
+                      const openFar = seg.toStationId === TAIL_ID || seg.toStationId === HEAD_ID ? seg.toStationId
+                        : seg.fromStationId === TAIL_ID || seg.fromStationId === HEAD_ID ? seg.fromStationId : null;
+                      if (openFar) {
+                        const sid = openFar === seg.toStationId ? seg.fromStationId : seg.toStationId;
+                        const s = state.stations[sid];
+                        if (!s) return null;
+                        return (
+                          <div key={segmentKey(seg.lineId, seg.fromStationId, seg.toStationId)} className="flex flex-wrap gap-1.5 text-[10px]">
+                            <span className="text-[var(--text-2)]">Line {lineIdentityAt(line).label}:</span>
+                            <button type="button" onClick={() => onContinueLine(seg, sid)} className="rounded border border-[var(--border)] bg-[var(--panel)] px-1.5 py-0.5 font-semibold text-[var(--accent)] hover:border-[var(--accent)]"
+                              title="The closed track becomes a grey trace; new waypoints and stations start from this station">↪ continue from {stationNameAt(s)}</button>
+                          </div>
+                        );
+                      }
+                      if (isRetiredId(seg.fromStationId) || isRetiredId(seg.toStationId)) {
+                        return (
+                          <div key={segmentKey(seg.lineId, seg.fromStationId, seg.toStationId)} className="text-[10px] text-[var(--text-2)]">
+                            Line {lineIdentityAt(line).label}: continued from its last open station
+                          </div>
+                        );
+                      }
                       const a = state.stations[seg.fromStationId];
                       const b = state.stations[seg.toStationId];
-                      if (!line || !a || !b) return null;
+                      if (!a || !b) return null;
                       return (
                         <div key={segmentKey(seg.lineId, seg.fromStationId, seg.toStationId)} className="flex flex-wrap gap-1.5 text-[10px]">
                           <span className="text-[var(--text-2)]">Line {lineIdentityAt(line).label}:</span>

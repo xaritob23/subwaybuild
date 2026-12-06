@@ -5,7 +5,7 @@ import type {
 import {
   countWaypointMoves, fmtDate, interchangeEffectiveDate, interchangeNaturalDate, lineEffectiveDate,
   lineIdentityAt, parseDate, readClosurePeriod, sortStationMoves, stationEffectiveDate,
-  stationNameAt, stopEffectiveStart, stopNaturalStart,
+  stationNameAt, stopEffectiveStart, stopNaturalStart, lineStyleAt,
 } from '../geo';
 import { ClosureDateFields, ClosurePickerSection, type ClosureDraft } from './ClosureEditor';
 import Collapsible from './Collapsible';
@@ -98,6 +98,8 @@ export default function Panel(props: PanelProps) {
   const [routeOpen, setRouteOpen] = useState(true);
 
   const activeLine = activeLineId ? state.lines[activeLineId] ?? null : null;
+  /** Timeline date: line badges/colours in the panel match what the map shows on this day. */
+  const editorT = parseDate(editorDate) ?? Date.now();
   const selStation = selectedStationId ? state.stations[selectedStationId] ?? null : null;
 
   let selWaypoint: { line: Line; wp: WaypointNode } | null = null;
@@ -189,13 +191,16 @@ export default function Panel(props: PanelProps) {
             {Object.values(state.lines).map((l) => {
               const latest = lineIdentityAt(l);
               const init = l.title || l.label;
+              // badge and colour as of the Timeline date (renames can change both)
+              const nowId = lineIdentityAt(l, editorT);
+              const nowStyle = lineStyleAt(l, editorT);
               return (
                 <button key={l.id} onClick={() => props.setActiveLineId(activeLineId === l.id ? null : l.id)}
                   title={latest.displayName !== init ? `${init} → ${latest.displayName}` : latest.displayName}
                   className={'flex h-9 w-9 items-center justify-center rounded-full border-2 text-[13px] font-bold transition-transform hover:scale-110 ' +
                     (activeLineId === l.id ? 'scale-110 border-[var(--text)] shadow-[0_0_0_3px_var(--accent-soft)]' : 'border-transparent')}
-                  style={{ background: l.bg, color: l.fg }}>
-                  {latest.label}
+                  style={{ background: nowStyle.bg, color: nowStyle.fg }}>
+                  {nowId.label}
                 </button>
               );
             })}
@@ -232,7 +237,7 @@ export default function Panel(props: PanelProps) {
           {activeLine && (
             <div className="mt-2 space-y-2 rounded-md border border-[var(--border)] bg-[var(--panel-2)] p-2.5">
               <div className="flex items-center gap-2">
-                <span className="h-3.5 w-3.5 rounded-full" style={{ background: activeLine.bg }} />
+                <span className="h-3.5 w-3.5 rounded-full" style={{ background: lineStyleAt(activeLine, editorT).bg }} />
                 <span className="min-w-0 flex-1 truncate text-xs font-bold text-[var(--text)]">
                   {(() => {
                     const latest = lineIdentityAt(activeLine);
@@ -483,7 +488,7 @@ export default function Panel(props: PanelProps) {
 
               <div className="flex flex-wrap items-center gap-1">
                 {stationLines.map((l) => (
-                  <span key={l.id} className="flex h-5 w-5 items-center justify-center rounded-full text-[9px] font-bold" style={{ background: l.bg, color: l.fg }}>{lineIdentityAt(l).label}</span>
+                  <span key={l.id} className="flex h-5 w-5 items-center justify-center rounded-full text-[9px] font-bold" style={{ background: lineStyleAt(l, editorT).bg, color: lineStyleAt(l, editorT).fg }}>{lineIdentityAt(l, editorT).label}</span>
                 ))}
               </div>
 
@@ -499,7 +504,7 @@ export default function Panel(props: PanelProps) {
                       return (
                         <div key={line.id}>
                           <label className="block text-[10px] text-[var(--text-2)]">
-                            <span className="mr-1 inline-flex h-4 w-4 items-center justify-center rounded-full align-middle text-[9px] font-bold" style={{ background: line.bg, color: line.fg }}>{id.label}</span>
+                            <span className="mr-1 inline-flex h-4 w-4 items-center justify-center rounded-full align-middle text-[9px] font-bold" style={{ background: lineStyleAt(line, editorT).bg, color: lineStyleAt(line, editorT).fg }}>{id.label}</span>
                             {id.displayName} — serves this station from
                             <input type="date" aria-label={`Service start on line ${idx + 1} of ${stationLines.length}`} className={inputCls + ' mt-0.5'} value={stop?.openDate ?? ''}
                               onChange={(e) => props.onUpdateStopDate(line.id, selStation.id, e.target.value || null)} />
@@ -626,9 +631,9 @@ export default function Panel(props: PanelProps) {
                     const latest = stationNameAt(st);
                     return (
                       <div key={n.id + '_' + i}>
-                        {i > 0 && <div className="ml-[5px] h-3 w-[3px] rounded" style={{ background: activeLine.bg }} />}
+                        {i > 0 && <div className="ml-[5px] h-3 w-[3px] rounded" style={{ background: lineStyleAt(activeLine, editorT).bg }} />}
                         <button onClick={() => props.onFocusStation(st.id)} className="flex w-full items-center gap-2 rounded px-1 py-0.5 text-left hover:bg-[var(--panel-2)]">
-                          <span className="h-3 w-3 flex-shrink-0 rounded-full border-2 bg-[var(--panel)]" style={{ borderColor: activeLine.bg }} />
+                          <span className="h-3 w-3 flex-shrink-0 rounded-full border-2 bg-[var(--panel)]" style={{ borderColor: lineStyleAt(activeLine, editorT).bg }} />
                           <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--text)]">
                             {latest !== st.name ? `${st.name} → ${latest}` : st.name}
                             {closure && (

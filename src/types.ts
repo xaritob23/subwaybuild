@@ -11,6 +11,12 @@ export interface WaypointNode {
   id: string;
   latlng: LatLng; // current (editing) position
   events: WPEvent[]; // sorted by date; events[0] is creation
+  /**
+   * Id of the permanent closure that retired this waypoint: from that closure's date it is no
+   * longer part of the line (only a grey trace until it vanishes), and the line continues from
+   * its last open station instead.
+   */
+  retiredBy?: string;
 }
 
 export interface StationStop {

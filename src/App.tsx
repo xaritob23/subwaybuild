@@ -6,6 +6,7 @@ import type {
   NetworkClosure, Station, StationMove, TimelineNote, Transfer, WPEvent,
 } from './types';
 import {
+  HEAD_ID, RETIRED_PREFIX, TAIL_ID, isOpenEndId,
   deriveEvents, expandSectionToElementarySegments, genId, lineElementarySegments,
   normalizeDisappearDelay, parseDate, readClosurePeriod, recordStationPosition,
   recordWaypointPosition, sameClosureSegment, segmentKey, sortLineRenames, sortStationMoves,
@@ -183,7 +184,22 @@ export default function App() {
   const [editMode, setEditMode] = useState<'station' | 'waypoint'>('station');
   const [editorDate, setEditorDate] = useState<string>(today());
   /** Active continuation of a line past a permanently closed section (new stations attach after `afterStationId`). */
-  const [continuation, setContinuation] = useState<{ lineId: string; afterStationId: string; from: string | null } | null>(null);
+  const [continuation, setContinuation] = useState<{
+    lineId: string;
+    /** node (station or waypoint) the next added node attaches to */
+    afterStationId: string;
+    /** station the continuation started from (shown in the panel) */
+    originStationId: string;
+    from: string | null;
+    /** 'after' = grow toward the end of the line, 'before' = grow toward its start */
+    dir: 'after' | 'before';
+  } | null>(null);
+  /** Index to pass to insertNode so a new node attaches to the continuation anchor, or null when not continuing. */
+  const continuationInsertIndex = (line: Line, cont: NonNullable<typeof continuation>): number | null => {
+    const i = line.nodes.findIndex((n) => n.id === cont.afterStationId);
+    if (i < 0) return null;
+    return cont.dir === 'after' ? i : i - 1;
+  };
   const [recordMoves, setRecordMoves] = useState(true);
   const [autoStepMonths, setAutoStepMonths] = useState<number>(0);
   const [settings, setSettings] = useState<PlayerSettings>(DEFAULT_PLAYER_SETTINGS);
@@ -290,8 +306,8 @@ export default function App() {
       if (!line) return p;
       let after = insertAfter;
       if (cont) {
-        const i = line.nodes.findIndex((n) => n.type === 'station' && n.id === cont.afterStationId);
-        if (i >= 0) after = i;
+        const i = continuationInsertIndex(line, cont);
+        if (i !== null) after = i;
       }
       const st: Station = { id: sid, name: nextName('Station', p.stations), latlng: wrapLatLng(latlng), openDate };
       return { ...p, stations: { ...p.stations, [sid]: st }, lines: { ...p.lines, [line.id]: { ...line, nodes: insertNode(line.nodes, { type: 'station', id: sid } as LineNode, after) } } };
@@ -428,12 +444,22 @@ export default function App() {
   const addWaypoint = (latlng: LatLng, insertAfter: number) => {
     const wpId = genId();
     const clean = wrapLatLng(latlng);
+    // While continuing a line, waypoints grow from the last open station (never before the cut date).
+    const cont = continuation && continuation.lineId === activeLineId ? continuation : null;
+    let date = editorDate || null;
+    if (cont?.from && (!date || date < cont.from)) date = cont.from;
     setState((p) => {
       const line = activeLineId ? p.lines[activeLineId] : null;
       if (!line) return p;
-      const node: LineNode = { type: 'waypoint', id: wpId, latlng: clean, events: [{ date: editorDate || null, latlng: clean }] };
-      return { ...p, lines: { ...p.lines, [line.id]: { ...line, nodes: insertNode(line.nodes, node, insertAfter) } } };
+      let after = insertAfter;
+      if (cont) {
+        const i = continuationInsertIndex(line, cont);
+        if (i !== null) after = i;
+      }
+      const node: LineNode = { type: 'waypoint', id: wpId, latlng: clean, events: [{ date, latlng: clean }] };
+      return { ...p, lines: { ...p.lines, [line.id]: { ...line, nodes: insertNode(line.nodes, node, after) } } };
     });
+    if (cont) setContinuation({ ...cont, afterStationId: wpId });
     setSelectedStationId(null);
     setSelectedWaypointId(wpId);
     showToast(recordMoves ? 'Waypoint added. Set an event date to record a route shift.' : 'Waypoint added. Move recording is off.');
@@ -499,7 +525,9 @@ export default function App() {
     segments.forEach((seg) => {
       const line = st.lines[seg.lineId];
       if (!line) return;
-      expandSectionToElementarySegments(line, seg, st).forEach((el) => {
+      // open ends (start/end of line, retired track) are already elementary
+      const parts = isOpenEndId(seg.fromStationId) || isOpenEndId(seg.toStationId) ? [seg] : expandSectionToElementarySegments(line, seg, st);
+      parts.forEach((el) => {
         const k = segmentKey(el.lineId, el.fromStationId, el.toStationId);
         if (!seen.has(k)) { seen.add(k); out.push(el); }
       });
@@ -578,6 +606,45 @@ export default function App() {
     const otherId = seg.fromStationId === fromStationId ? seg.toStationId : seg.fromStationId;
     const closure = Object.values(state.closures ?? {}).find((cl) => !cl.reopenDate && cl.segments.some((s) => sameClosureSegment(s, seg, Boolean(line.circular))));
     const cutFrom = closure?.closeDate ?? editorDate ?? today();
+
+    // Open end (waypoints with no station at the far end): retire those waypoints — from the closing
+    // date they are only a grey trace — and grow the line again from its last open station.
+    if (otherId === TAIL_ID || otherId === HEAD_ID) {
+      if (!closure) return;
+      const tail = otherId === TAIL_ID;
+      const rid = RETIRED_PREFIX + closure.id;
+      setState((p) => {
+        const l = p.lines[seg.lineId];
+        if (!l) return p;
+        const at = l.nodes.findIndex((n) => n.type === 'station' && n.id === fromStationId);
+        if (at < 0) return p;
+        const step = tail ? 1 : -1;
+        const nodes = [...l.nodes];
+        for (let i = at + step; i >= 0 && i < nodes.length; i += step) {
+          const n = nodes[i];
+          if (n.type === 'station') break;
+          if (!n.retiredBy) nodes[i] = { ...n, retiredBy: closure.id };
+        }
+        const cl = p.closures?.[closure.id];
+        const closures = cl ? {
+          ...p.closures,
+          [cl.id]: {
+            ...cl,
+            segments: cl.segments.map((s) => (sameClosureSegment(s, seg, false)
+              ? (tail ? { lineId: s.lineId, fromStationId, toStationId: rid } : { lineId: s.lineId, fromStationId: rid, toStationId: fromStationId })
+              : s)),
+          },
+        } : p.closures;
+        return { ...p, lines: { ...p.lines, [l.id]: { ...l, nodes } }, closures };
+      });
+      setActiveLineId(seg.lineId);
+      setSelectedStationId(null);
+      setSelectedWaypointId(null);
+      setContinuation({ lineId: seg.lineId, afterStationId: fromStationId, originStationId: fromStationId, from: cutFrom, dir: tail ? 'after' : 'before' });
+      if (editorDate < cutFrom) setEditorDate(cutFrom);
+      showToast(`Line continues from ${state.stations[fromStationId]?.name ?? 'station'} — add waypoints or stations on the map`);
+      return;
+    }
     const stationIdx = (id: string) => line.nodes.findIndex((n) => n.type === 'station' && n.id === id);
     const fromIdx = stationIdx(fromStationId);
     const otherIdx = stationIdx(otherId);
@@ -595,7 +662,7 @@ export default function App() {
     setSelectedStationId(null);
     setSelectedWaypointId(null);
     setEditMode('station');
-    setContinuation({ lineId: seg.lineId, afterStationId: fromStationId, from: cutFrom });
+    setContinuation({ lineId: seg.lineId, afterStationId: fromStationId, originStationId: fromStationId, from: cutFrom, dir: otherIdx > fromIdx ? 'after' : 'before' });
     if (editorDate < cutFrom) setEditorDate(cutFrom);
     showToast(`Line continues from ${state.stations[fromStationId]?.name ?? 'station'} — click the map to add stations`);
   };
@@ -605,7 +672,13 @@ export default function App() {
     setState((p) => {
       const closures = { ...(p.closures ?? {}) };
       delete closures[id];
-      return { ...p, closures };
+      // waypoints that this closure retired become part of the line again
+      const lines: Record<string, Line> = {};
+      Object.values(p.lines).forEach((l) => {
+        const touched = l.nodes.some((n) => n.type === 'waypoint' && n.retiredBy === id);
+        lines[l.id] = touched ? { ...l, nodes: l.nodes.map((n) => (n.type === 'waypoint' && n.retiredBy === id ? { ...n, retiredBy: undefined } : n)) } : l;
+      });
+      return { ...p, lines, closures };
     });
     if (closureDraft?.id === id) setClosureDraft(null);
     showToast('Closure removed');
@@ -777,7 +850,10 @@ export default function App() {
               })
               .filter((x): x is WPEvent => x !== null);
             const sorted = evs.length ? sortWPEvents(evs) : [{ date: null, latlng: clean }];
-            return { type: 'waypoint', id: typeof raw.id === 'string' && raw.id ? raw.id : genId(), latlng: clean, events: sorted };
+            return {
+              type: 'waypoint', id: typeof raw.id === 'string' && raw.id ? raw.id : genId(), latlng: clean, events: sorted,
+              retiredBy: typeof raw.retiredBy === 'string' && raw.retiredBy ? raw.retiredBy : undefined,
+            };
           }
           return null;
         };
@@ -858,6 +934,10 @@ export default function App() {
           const stationIds = Array.isArray(cl.stationIds) ? cl.stationIds.filter((sid): sid is string => typeof sid === 'string' && Boolean(stations[sid])) : [];
           const validSegs: ClosureSegment[] = ((Array.isArray(cl.segments) ? cl.segments : []) as (Record<string, unknown> | null)[]).flatMap((sg) => {
             if (!sg || typeof sg.lineId !== 'string' || typeof sg.fromStationId !== 'string' || typeof sg.toStationId !== 'string' || !lines[sg.lineId]) return [];
+            // open ends (start/end of line, retired track) are kept as they are
+            if (isOpenEndId(sg.fromStationId) || isOpenEndId(sg.toStationId)) {
+              return [{ lineId: sg.lineId, fromStationId: sg.fromStationId, toStationId: sg.toStationId }];
+            }
             return expandSectionToElementarySegments(lines[sg.lineId], { fromStationId: sg.fromStationId, toStationId: sg.toStationId }, { stations, lines, transfers });
           });
           if (stationIds.length || validSegs.length) {

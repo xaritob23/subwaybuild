@@ -4,7 +4,7 @@ import {
   lineIdentityAt, linesOfStation, parseDate, projectLL, slicePolyline, stationClosedAt, styledLineAt,
   stationClosureOpacity, stationEffectiveDate, stationNameAt, stationPositionAt,
   stationRelocatedAt, stationRenamedAt, stationVanishedAt, stationVisibleAt, stopStartedAt,
-  hangingRange, transferClosedAt, transferStartedAt, wpPositionAt, STEPS,
+  hangingRange, lineNodesAt, lineStyleAt, retiredTracesAt, transferClosedAt, transferStartedAt, wpPositionAt, STEPS,
 } from '../geo';
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
 import type { TimelineBeat, View } from './timeline';
@@ -248,7 +248,9 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const line = styledLineAt(baseLine, simT);
     const opening = lineEffectiveDate(line, state);
     if (opening !== null && simT < opening) return;
-    const validNodes = line.nodes.filter((n) => n.type === 'waypoint' || Boolean(state.stations[n.id]));
+    // Retired waypoints (an open end closed for good after the line was continued) are not part
+    // of the line any more; not-yet-appeared hanging waypoints are not built yet.
+    const validNodes = lineNodesAt(line, state, simT);
     const allStIdx: number[] = [];
     const visStIdx: number[] = []; // stations already in service (incl. closed later)
     validNodes.forEach((n, idx) => {
@@ -490,6 +492,21 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     }
   });
 
+  // ---- 2b. Grey traces of retired open ends (the line continues from its last open station) ----
+  Object.values(state.lines).forEach((baseLine) => {
+    const line = styledLineAt(baseLine, simT);
+    retiredTracesAt(baseLine, state, simT).forEach((tr) => {
+      const px = tr.pts.map((p) => sx(projectLL(p, view.zoom)));
+      if (!px.some((p) => onScreen(p))) return;
+      strokePaths([px], CLOSED_GREY, 0.42 * tr.opacity, trackWidth);
+      // On the closing beat the coloured stripe retreats toward the open station.
+      if (inAction && actionTs === tr.start) {
+        const band = slicePxByArc(px, 0, 1 - easedAction);
+        if (band.length >= 2) strokePaths([band], line.bg, 1, trackWidth);
+      }
+    });
+  });
+
   // ---- 3. Transfer passages ----
   const linkedStations = new Set<string>();
   Object.values(state.transfers ?? {}).forEach((tr) => {
@@ -577,7 +594,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     if (isEvent && actionProgress < 1) {
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, r + 28 * actionProgress * zoomScale, 0, Math.PI * 2);
-      ctx.strokeStyle = lids.length ? state.lines[lids[0]]?.bg ?? '#0b5fd1' : '#0b5fd1';
+      ctx.strokeStyle = lids.length && state.lines[lids[0]] ? lineStyleAt(state.lines[lids[0]], simT).bg : '#0b5fd1';
       ctx.globalAlpha = (1 - actionProgress) * 0.75;
       ctx.lineWidth = 2.8;
       ctx.stroke();
@@ -614,7 +631,8 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       ctx.stroke();
     } else {
       ctx.lineWidth = 3.4 * zoomScale * stationScale * scale;
-      ctx.strokeStyle = lids.length ? state.lines[lids[0]]?.bg ?? '#888' : '#888';
+      // station ring takes the line's colour at this date (renames can change it)
+      ctx.strokeStyle = lids.length && state.lines[lids[0]] ? lineStyleAt(state.lines[lids[0]], simT).bg : '#888';
       ctx.stroke();
     }
     ctx.globalAlpha = 1;

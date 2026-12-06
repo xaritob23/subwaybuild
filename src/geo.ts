@@ -592,9 +592,73 @@ export function stationIdsOfLine(line: Line, state: AppState): string[] {
   return expandedNodes(line, state).filter((n): n is StationStop => n.type === 'station').map((n) => n.id);
 }
 
-/** A line's own nodes (stations with a known station record, and waypoints). */
+/** Closure id marker used as the far end of a section whose waypoints were retired (line continued elsewhere). */
+export const RETIRED_PREFIX = '__retired__:';
+export const isRetiredId = (id: string) => id.startsWith(RETIRED_PREFIX);
+export const isOpenEndId = (id: string) => id === TAIL_ID || id === HEAD_ID || isRetiredId(id);
+
+/** Start date of the closure that retired a waypoint, or null if it is not retired (or the closure is gone). */
+export function waypointRetireTs(wp: WaypointNode, state: AppState): number | null {
+  if (!wp.retiredBy) return null;
+  const cl = state.closures?.[wp.retiredBy];
+  return cl ? parseDate(cl.closeDate) : null;
+}
+/** Retired waypoints are no longer part of the line from their closure's date. */
+export function waypointRetiredAt(wp: WaypointNode, state: AppState, t: number): boolean {
+  const r = waypointRetireTs(wp, state);
+  return r !== null && r <= t;
+}
+
+/** A line's own nodes (stations with a known station record, and waypoints that are not retired). */
 export function expandedNodes(line: Line, state: AppState): LineNode[] {
-  return line.nodes.filter((n) => (n.type === 'station' ? Boolean(state.stations[n.id]) : true));
+  return line.nodes.filter((n) => (n.type === 'station' ? Boolean(state.stations[n.id]) : waypointRetireTs(n, state) === null));
+}
+
+/**
+ * Nodes of a line in their order as of date `t`: every known station (open or not), waypoints that
+ * are not retired yet, and — outside the span of in-service stations — only waypoints that have
+ * already appeared. Index math in the renderer works on this list.
+ */
+export function lineNodesAt(line: Line, state: AppState, t: number): LineNode[] {
+  const base = line.nodes.filter((n) => (n.type === 'station' ? Boolean(state.stations[n.id]) : !waypointRetiredAt(n, state, t)));
+  if (line.circular) return base;
+  const open = base.flatMap((n, i) => (n.type === 'station' && stopStartedAt(line.id, n.id, state, t) ? [i] : []));
+  if (!open.length) return base.filter((n) => n.type === 'station' || waypointVisibleAt(n, t));
+  const first = open[0];
+  const last = open[open.length - 1];
+  return base.filter((n, i) => n.type === 'station' || (i > first && i < last) || waypointVisibleAt(n, t));
+}
+
+/**
+ * Grey traces of retired waypoint runs (a permanently closed open end after the line was continued
+ * from its last open station). Points are ordered from the anchor station outward.
+ */
+export function retiredTracesAt(line: Line, state: AppState, t: number): { closureId: string; pts: LatLng[]; opacity: number; start: number }[] {
+  const out: { closureId: string; pts: LatLng[]; opacity: number; start: number }[] = [];
+  const groups = new Map<string, number[]>();
+  line.nodes.forEach((n, i) => {
+    if (n.type !== 'waypoint' || !n.retiredBy || !waypointRetiredAt(n, state, t)) return;
+    const arr = groups.get(n.retiredBy) ?? [];
+    arr.push(i);
+    groups.set(n.retiredBy, arr);
+  });
+  for (const [clId, idxs] of groups) {
+    const cl = state.closures?.[clId];
+    const p = cl ? readClosurePeriod(cl) : null;
+    if (!cl || !p || !closureActiveAt(cl, t)) continue;
+    const opacity = closureTraceOpacity(cl, t);
+    if (opacity <= 0) continue;
+    const seg = cl.segments.find((s) => s.lineId === line.id && (isRetiredId(s.fromStationId) || isRetiredId(s.toStationId)));
+    const anchorId = seg ? (isRetiredId(seg.toStationId) ? seg.fromStationId : seg.toStationId) : null;
+    const anchorIdx = anchorId ? line.nodes.findIndex((n) => n.type === 'station' && n.id === anchorId) : -1;
+    const wpPts = idxs.map((i) => wpPositionAt(line.nodes[i] as WaypointNode, t));
+    const anchorPt = anchorId && state.stations[anchorId] ? stationPositionAt(state.stations[anchorId], t) : null;
+    const tail = anchorIdx < 0 || idxs[0] > anchorIdx;
+    let pts = anchorPt ? (tail ? [anchorPt, ...wpPts] : [...wpPts, anchorPt].reverse()) : wpPts;
+    if (line.smooth && pts.length >= 3) pts = catmullRom(pts, false);
+    if (pts.length >= 2) out.push({ closureId: clId, pts, opacity, start: p.start });
+  }
+  return out;
 }
 
 /** Elementary station-to-station curves of `line` (matching `linePath`). */
@@ -649,7 +713,7 @@ export function lineElementarySegments(line: Line, state: AppState): DrawableSeg
  * hanging waypoint runs that have already appeared (each waypoint has its own appearance date).
  */
 export function linePresentNodes(line: Line, state: AppState, t: number): LineNode[] {
-  const all = expandedNodes(line, state);
+  const all = lineNodesAt(line, state, t);
   const started = (n: LineNode) => n.type === 'station' && stopStartedAt(line.id, n.id, state, t);
   const openIdx = all.flatMap((n, i) => (started(n) ? [i] : []));
   if (!openIdx.length) {
@@ -740,6 +804,13 @@ export function expandSectionToElementarySegments(line: Line, section: Pick<Sect
  * On a loop the shorter arc is used unless the section wraps past the last station.
  */
 export function nodesInSection(line: Line, section: Pick<SectionClosure, 'fromStationId' | 'toStationId'>, state: AppState): LineNode[] {
+  // Retired open end: the anchor station plus the waypoints that closure retired.
+  if (isRetiredId(section.fromStationId) || isRetiredId(section.toStationId)) {
+    const rid = isRetiredId(section.toStationId) ? section.toStationId : section.fromStationId;
+    const clId = rid.slice(RETIRED_PREFIX.length);
+    const sid = rid === section.toStationId ? section.fromStationId : section.toStationId;
+    return line.nodes.filter((n) => (n.type === 'station' ? n.id === sid && Boolean(state.stations[sid]) : n.retiredBy === clId));
+  }
   const nodes = expandedNodes(line, state);
   if (section.fromStationId === HEAD_ID || section.toStationId === HEAD_ID) {
     const sid = section.fromStationId === HEAD_ID ? section.toStationId : section.fromStationId;
@@ -898,8 +969,9 @@ export function summarizeNetworkClosure(cl: NetworkClosure, state: AppState, tim
   title: string; detail: string; color: string; lineId?: string; stationId?: string; points: LatLng[]; highlightPts: LatLng[];
 } {
   const stationIds = Array.from(new Set(cl.stationIds.filter((id) => Boolean(state.stations[id]))));
-  const segments = cl.segments.filter((s) => state.lines[s.lineId] && state.stations[s.fromStationId] && (s.toStationId === TAIL_ID || state.stations[s.toStationId]));
-  const nameOf = (id: string) => (id === TAIL_ID ? 'end of line' : stationNameAt(state.stations[id], time));
+  const endOk = (id: string) => isOpenEndId(id) || Boolean(state.stations[id]);
+  const segments = cl.segments.filter((s) => state.lines[s.lineId] && endOk(s.fromStationId) && endOk(s.toStationId));
+  const nameOf = (id: string) => (id === HEAD_ID ? 'start of line' : id === TAIL_ID || isRetiredId(id) ? 'end of line' : stationNameAt(state.stations[id], time));
   const lineIdSet = new Set<string>(segments.map((s) => s.lineId));
   if (!lineIdSet.size) stationIds.forEach((sid) => linesOfStation(state, sid, time).forEach((lid) => lineIdSet.add(lid)));
   const involved = [...lineIdSet].map((id) => state.lines[id]).filter(Boolean);
@@ -1204,6 +1276,12 @@ export function deriveEvents(state: AppState): MapEvent[] {
     if (!text || ts === null) continue;
     evs.push({ id: `ev_note_${note.id}`, date: isoDate(ts), ts, kind: 'note', title: text,
       detail: 'Note', latlng: noteCenter, highlightPts: [], color: '#0b5fd1' });
+  }
+
+  // Event colours follow the line's colour at the event date (a rename can change the colour).
+  for (const ev of evs) {
+    const l = ev.lineId ? state.lines[ev.lineId] : undefined;
+    if (l && ev.color.toLowerCase() === l.bg.toLowerCase()) ev.color = lineStyleAt(l, ev.ts).bg;
   }
 
   evs.sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
