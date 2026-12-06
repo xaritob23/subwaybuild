@@ -98,15 +98,17 @@ export function stationRenamedAt(st: Station, actionTs: number | null): boolean 
   return false;
 }
 
-export function validLineRenames(line: Line): { id: string; date: string; ts: number; title: string; label?: string }[] {
-  const out: { id: string; date: string; ts: number; title: string; label?: string }[] = [];
+export function validLineRenames(line: Line): { id: string; date: string; ts: number; title: string; label?: string; bg?: string; fg?: string }[] {
+  const out: { id: string; date: string; ts: number; title: string; label?: string; bg?: string; fg?: string }[] = [];
   for (const r of line.renames ?? []) {
     if (!r) continue;
     const title = typeof r.title === 'string' ? r.title.trim() : '';
     const label = typeof r.label === 'string' && r.label.trim() ? r.label.trim().slice(0, 4) : undefined;
+    const bg = typeof r.bg === 'string' && /^#[0-9a-fA-F]{6}$/.test(r.bg) ? r.bg : undefined;
+    const fg = typeof r.fg === 'string' && /^#[0-9a-fA-F]{6}$/.test(r.fg) ? r.fg : undefined;
     const ts = parseDate(r.date);
-    if (ts === null || (!title && !label)) continue;
-    out.push({ id: r.id, date: isoDate(ts), ts, title, label });
+    if (ts === null || (!title && !label && !bg && !fg)) continue;
+    out.push({ id: r.id, date: isoDate(ts), ts, title, label, bg, fg });
   }
   out.sort((a, b) => a.ts - b.ts);
   return out;
@@ -123,6 +125,26 @@ export function lineIdentityAt(line: Line, time?: number): { label: string; titl
     } else break;
   }
   return { label, title, displayName: title || `Line ${label}` };
+}
+
+/** Line colours at `time`: a rename may change the colour together with the name/number. */
+export function lineStyleAt(line: Line, time?: number): { bg: string; fg: string } {
+  let bg = line.bg;
+  let fg = line.fg;
+  for (const r of validLineRenames(line)) {
+    if (time === undefined || r.ts <= time) {
+      if (r.bg) bg = r.bg;
+      if (r.fg) fg = r.fg;
+    } else break;
+  }
+  return { bg, fg };
+}
+
+/** A copy of the line carrying its colours at `time` (lets drawing code keep using `line.bg`). */
+export function styledLineAt(line: Line, time: number): Line {
+  if (!line.renames?.length) return line;
+  const { bg, fg } = lineStyleAt(line, time);
+  return bg === line.bg && fg === line.fg ? line : { ...line, bg, fg };
 }
 
 // ---------- station location history ----------
@@ -448,11 +470,16 @@ export function readClosurePeriod(dates: ClosureDates): { start: number; end: nu
   const end = parseDate(dates.reopenDate);
   if (start === null || (dates.reopenDate && (end === null || end <= start))) return null;
   const delay = normalizeDisappearDelay(dates.disappearAfterMonths);
-  // delay === 0: vanish right after the closing beat (grey trace only during the
-  // closing animation itself, gone by the next beat) instead of lingering for months.
-  const vanish = end === null && dates.closeDate && delay !== null
-    ? (delay === 0 ? start + DAY : parseDate(stepIsoDate(dates.closeDate, delay)))
-    : null;
+  const exact = parseDate(dates.disappearDate);
+  let vanish: number | null = null;
+  if (end === null && dates.closeDate) {
+    if (exact !== null) vanish = Math.max(exact, start + DAY); // exact date chosen by the user
+    else if (delay !== null) {
+      // delay === 0: vanish right after the closing beat (grey trace only during the
+      // closing animation itself, gone by the next beat) instead of lingering for months.
+      vanish = delay === 0 ? start + DAY : parseDate(stepIsoDate(dates.closeDate, delay));
+    }
+  }
   return { start, end, vanish };
 }
 
@@ -543,6 +570,36 @@ export function lineElementarySegments(line: Line, state: AppState): DrawableSeg
   return out;
 }
 
+/**
+ * Track links of a line as they exist on date `t` (editor view): only stations already in service,
+ * positions at `t`, cut links skipped. `closed` marks links inside a closure active at `t`.
+ */
+export function lineLinksAt(line: Line, state: AppState, t: number): { key: string; pts: LatLng[]; closed: boolean }[] {
+  const nodes = expandedNodes(line, state).filter((n) => n.type === 'waypoint' || stopStartedAt(line.id, n.id, state, t));
+  const stIdx: number[] = [];
+  nodes.forEach((n, i) => { if (n.type === 'station') stIdx.push(i); });
+  if (stIdx.length < 2) return [];
+  const pos: LatLng[] = nodes.map((n) => (n.type === 'station' ? stationPositionAt(state.stations[n.id], t) : wpPositionAt(n, t)));
+  const closedLoop = Boolean(line.circular && stIdx.length >= 3);
+  const stepMul = line.smooth ? STEPS : 1;
+  const fullPath = line.smooth ? catmullRom(pos, closedLoop) : closedLoop ? [...pos, pos[0]] : pos;
+  const closures = lineClosureState(line, state, t);
+  const broken = brokenLinks(line, state, t);
+  const out: { key: string; pts: LatLng[]; closed: boolean }[] = [];
+  const idAt = (i: number) => (nodes[i] as StationStop).id;
+  // Links are indexed like brokenLinks: link k joins station k and k+1 of the visible line.
+  const stopIds = stIdx.map(idAt);
+  for (let i = 0; i < stIdx.length - 1; i++) {
+    const a = stopIds[i];
+    const b = stopIds[i + 1];
+    if (broken.has(stationIdsOfLine(line, state).indexOf(b) - 1)) continue;
+    if (closures.trackVanished(a, b)) continue;
+    const pts = fullPath.slice(stIdx[i] * stepMul, stIdx[i + 1] * stepMul + 1);
+    if (pts.length >= 2) out.push({ key: segmentKey(line.id, a, b), pts, closed: closures.trackClosed(a, b) });
+  }
+  return out;
+}
+
 function linkIndicesBetween(stIds: string[], closedLoop: boolean, fromId: string, toId: string): number[] {
   const from = stIds.indexOf(fromId);
   const to = stIds.indexOf(toId);
@@ -618,11 +675,31 @@ export function stationVanishedAt(sid: string, state: AppState, simT: number): b
   return stationClosedAt(sid, state, simT) && stationClosureOpacity(sid, state, simT) <= 0;
 }
 
+/**
+ * Link indices (link i joins stations i and i+1 of the line) that are cut at `t`
+ * by a continuation break. A cut link no longer exists for the line.
+ */
+export function brokenLinks(line: Line, state: AppState, t: number): Set<number> {
+  const out = new Set<number>();
+  const stops = expandedNodes(line, state).filter((n): n is StationStop => n.type === 'station');
+  stops.forEach((n, i) => {
+    const b = parseDate(n.breakFrom);
+    if (i > 0 && b !== null && b <= t) out.add(i - 1);
+  });
+  return out;
+}
+
 export function lineClosureState(line: Line, state: AppState, time: number) {
   const wholeLine = closureActiveAt(line, time);
   const wholeLineOpacity = wholeLine ? closureTraceOpacity(line, time) : 1;
   const stIds = stationIdsOfLine(line, state);
   const closedLoop = Boolean(line.circular && stIds.length >= 3);
+  const broken = brokenLinks(line, state, time);
+  /** A closed section is only drawn while it is still one piece of the line (no cut inside it). */
+  const closureLinks = (from: string, to: string): number[] => {
+    const base = linkIndicesBetween(stIds, closedLoop, from, to);
+    return base.some((i) => broken.has(i)) ? [] : base;
+  };
   const linkOpacity = new Map<number, number>();
   const mark = (idx: number, op: number) => {
     const prev = linkOpacity.get(idx);
@@ -641,17 +718,17 @@ export function lineClosureState(line: Line, state: AppState, time: number) {
   for (const section of line.sectionClosures ?? []) {
     if (!closureActiveAt(section, time)) continue;
     const op = closureTraceOpacity(section, time);
-    for (const idx of linkIndicesBetween(stIds, closedLoop, section.fromStationId, section.toStationId)) mark(idx, op);
+    for (const idx of closureLinks(section.fromStationId, section.toStationId)) mark(idx, op);
   }
   for (const cl of Object.values(state.closures ?? {})) {
     if (!closureActiveAt(cl, time)) continue;
     const op = closureTraceOpacity(cl, time);
     for (const seg of cl.segments) {
       if (seg.lineId !== line.id) continue;
-      for (const idx of linkIndicesBetween(stIds, closedLoop, seg.fromStationId, seg.toStationId)) mark(idx, op);
+      for (const idx of closureLinks(seg.fromStationId, seg.toStationId)) mark(idx, op);
     }
   }
-  const linksOf = (from: string, to: string) => linkIndicesBetween(stIds, closedLoop, from, to);
+  const linksOf = (from: string, to: string) => closureLinks(from, to);
   const trackClosed = (from: string, to: string) => {
     if (wholeLine) return true;
     if (!linkOpacity.size) return false;

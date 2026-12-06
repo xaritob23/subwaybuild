@@ -1,7 +1,7 @@
 import type { AppState, LatLng, Line } from '../types';
 import {
   catmullRom, closureActiveAt, fmtDate, interchangeStartedAt, lineClosureState, lineEffectiveDate,
-  lineIdentityAt, linesOfStation, parseDate, projectLL, slicePolyline, stationClosedAt,
+  lineIdentityAt, linesOfStation, parseDate, projectLL, slicePolyline, stationClosedAt, styledLineAt,
   stationClosureOpacity, stationEffectiveDate, stationNameAt, stationPositionAt,
   stationRelocatedAt, stationRenamedAt, stationVanishedAt, stationVisibleAt, stopStartedAt,
   transferStartedAt, wpPositionAt, STEPS,
@@ -236,7 +236,9 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   const legendRows: LegendRow[] = [];
   let activeLineCount = 0;
 
-  Object.values(state.lines).forEach((line) => {
+  Object.values(state.lines).forEach((baseLine) => {
+    // colours (and badge/title below) follow the rename history at this moment
+    const line = styledLineAt(baseLine, simT);
     const opening = lineEffectiveDate(line, state);
     if (opening !== null && simT < opening) return;
     const validNodes = line.nodes.filter((n) => n.type === 'waypoint' || Boolean(state.stations[n.id]));
@@ -312,11 +314,17 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       drawTo = oldEnd + (maxVert - oldEnd) * easedAction;
     }
 
-    const segs: { v0: number; v1: number; a: string; b: string }[] = [];
+    const segs: { v0: number; v1: number; a: string; b: string; cut: boolean }[] = [];
+    // a link cut by a continuation break (after a permanent closure) is not part of the line
+    const cutAt = (idx: number) => {
+      const node = validNodes[idx];
+      const b = node?.type === 'station' ? parseDate(node.breakFrom) : null;
+      return b !== null && b <= simT;
+    };
     for (let i = 0; i < visStIdx.length - 1; i++) {
-      segs.push({ v0: (visStIdx[i] - startIdx) * stepMul, v1: (visStIdx[i + 1] - startIdx) * stepMul, a: sidAt(visStIdx[i]), b: sidAt(visStIdx[i + 1]) });
+      segs.push({ v0: (visStIdx[i] - startIdx) * stepMul, v1: (visStIdx[i + 1] - startIdx) * stepMul, a: sidAt(visStIdx[i]), b: sidAt(visStIdx[i + 1]), cut: cutAt(visStIdx[i + 1]) });
     }
-    if (closedLoop) segs.push({ v0: (endIdx - startIdx) * stepMul, v1: maxVert, a: sidAt(endIdx), b: sidAt(startIdx) });
+    if (closedLoop) segs.push({ v0: (endIdx - startIdx) * stepMul, v1: maxVert, a: sidAt(endIdx), b: sidAt(startIdx), cut: false });
 
     // On any beat where a segment closes or reopens, the coloured stripe TRAVELS along
     // the contiguous changed chain toward the open station (closure) or away from it
@@ -324,6 +332,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const travelT = inAction && actionTs !== null ? easedAction : -1;
 
     const tracks = segs.map((seg) => {
+      if (seg.cut) return { ...seg, closed: false, wasClosed: false, changed: false, traceOpacity: 1 };
       const closed = closures.trackClosed(seg.a, seg.b);
       const wasClosed = previousClosures?.trackClosed(seg.a, seg.b) ?? closed;
       const changed = travelT >= 0 && wasClosed !== closed;
@@ -385,6 +394,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       }
 
       i++;
+      if (seg.cut) continue;
       if (seg.closed && seg.traceOpacity <= 0) continue;
       const lo = Math.max(seg.v0, drawFrom);
       const hi = Math.min(seg.v1, drawTo);

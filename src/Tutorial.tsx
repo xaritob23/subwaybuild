@@ -42,9 +42,9 @@ const STEPS: Step[] = [
   },
   {
     emoji: '📅',
-    title: 'Step 2 — Event date, renames & transfers',
+    title: 'Step 2 — Timeline, renames & transfers',
     points: [
-      <>The <b>Event date</b> field is the “current year” of your editing. Every new station receives it as its opening date. Use <b>+1m / +6m / +1y / +5y</b> to move forward in time.</>,
+      <>The <b>Timeline</b> under the map is the “current date” of your editing: the map shows the network as it is on that day (closed sections appear grey and dashed). Every new station receives it as its opening date. Ticks mark days with planned events — click one to jump there; the bold tick is today.</>,
       <>A station becomes an interchange only when the second line reaches it. Open <b>⇄ Service and transfer</b> in the station inspector and set the <b>Transfer opening date</b>: until then the other lines do not go to the station. Each line's own service start can be set there too.</>,
       <>In <b>🏷️ Name history</b> (stations) or <b>Edit line settings → Line name history</b> (lines) add dated renames — the animation updates labels, badges and the legend right on schedule.</>,
     ],

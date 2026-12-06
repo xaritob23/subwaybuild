@@ -17,6 +17,11 @@ export interface StationStop {
   type: 'station';
   id: string;
   openDate?: string | null; // start of service on this line
+  /**
+   * Continuation after a permanent closure: from this date the link between the previous
+   * station of the line and this one no longer exists (the closed section is not part of the line).
+   */
+  breakFrom?: string | null;
 }
 
 export type LineNode = StationStop | WaypointNode;
@@ -28,6 +33,8 @@ export interface ClosureDates {
   reopenDate?: string | null;
   /** For permanent closures: months after closeDate when even the grey trace disappears */
   disappearAfterMonths?: DisappearDelayMonths | null;
+  /** For permanent closures: an exact date when the grey trace disappears (overrides months). */
+  disappearDate?: string | null;
 }
 
 export interface SectionClosure extends ClosureDates {
@@ -48,6 +55,9 @@ export interface LineRename {
   date: string;
   title: string;
   label?: string;
+  /** Optional colours that take effect together with the new name/number. */
+  bg?: string;
+  fg?: string;
 }
 
 export interface StationMove {

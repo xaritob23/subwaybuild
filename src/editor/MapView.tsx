@@ -3,7 +3,8 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import type { AppState, ClosureSegment, LatLng, Line } from '../types';
 import {
-  lineElementarySegments, linePath, sameClosureSegment, stationNameAt, validStationMoves, wrapLatLng,
+  lineEffectiveDate, lineElementarySegments, lineLinksAt, lineStyleAt, sameClosureSegment, stationClosedAt,
+  stationNameAt, stationPositionAt, stationVisibleAt, transferStartedAt, validStationMoves, wrapLatLng,
 } from '../geo';
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
 
@@ -33,6 +34,8 @@ export interface MapViewProps {
   editMode: 'station' | 'waypoint';
   tilesKey: TilesKey;
   dark: boolean;
+  /** Timeline date (ms): the network is drawn as it exists on this day. */
+  simT: number;
   onMapReady: (map: L.Map) => void;
   onSelectStation: (id: string | null) => void;
   onSelectWaypoint: (id: string | null) => void;
@@ -94,7 +97,7 @@ export default function MapView(props: MapViewProps) {
   const divRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
   const tileRef = useRef<L.TileLayer | null>(null);
-  const lineLayers = useRef(new Map<string, L.Polyline>());
+  const linesGroup = useRef<L.LayerGroup | null>(null);
   const transferLayers = useRef<L.Polyline[]>([]);
   const wpHistoryLayer = useRef<L.Polyline | null>(null);
   const stHistoryLayer = useRef<L.LayerGroup | null>(null);
@@ -171,7 +174,7 @@ export default function MapView(props: MapViewProps) {
       map.remove();
       mapRef.current = null;
       tileRef.current = null;
-      lineLayers.current.clear();
+      linesGroup.current = null;
       closureSegGroup.current = null;
       transferLayers.current = [];
       wpHistoryLayer.current = null;
@@ -203,33 +206,36 @@ export default function MapView(props: MapViewProps) {
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    const seen = new Set<string>();
-    Object.values(props.state.lines).forEach((line) => {
-      seen.add(line.id);
-      const pts = linePath(line, props.state);
+    // Rebuilt on every change: cheap, and it keeps the drawing in step with the Timeline date.
+    const t = props.simT;
+    const group = linesGroup.current ?? (linesGroup.current = L.layerGroup().addTo(map));
+    group.clearLayers();
+    Object.values(props.state.lines).forEach((base) => {
+      if (base.nodes.length < 2) return;
+      const opening = lineEffectiveDate(base, props.state);
+      if (opening !== null && opening > t) return; // line not opened yet on this date
+      const line = { ...base, ...lineStyleAt(base, t) };
       const active = line.id === props.activeLineId;
-      let pl = lineLayers.current.get(line.id);
-      if (pts.length < 2) {
-        if (pl) { map.removeLayer(pl); lineLayers.current.delete(line.id); }
-        return;
-      }
-      const style: L.PolylineOptions = { color: line.bg, weight: active ? 7 : 5, opacity: active ? 1 : 0.85, lineJoin: 'round', lineCap: 'round', interactive: false };
-      if (!pl) lineLayers.current.set(line.id, L.polyline(pts, style).addTo(map));
-      else { pl.setLatLngs(pts); pl.setStyle(style); }
-    });
-    Array.from(lineLayers.current.entries()).forEach(([id, pl]) => {
-      if (!seen.has(id)) { map.removeLayer(pl); lineLayers.current.delete(id); }
+      lineLinksAt(base, props.state, t).forEach((link) => {
+        if (link.closed) {
+          // closed section: grey, dashed (it is still there on this date)
+          L.polyline(link.pts, { color: '#8a8f98', weight: active ? 5 : 4, opacity: 0.7, dashArray: '2 7', lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
+        } else {
+          L.polyline(link.pts, { color: line.bg, weight: active ? 7 : 5, opacity: active ? 1 : 0.85, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
+        }
+      });
     });
     transferLayers.current.forEach((pl) => map.removeLayer(pl));
     transferLayers.current = [];
     const col = props.dark ? '#ffffff' : '#111111';
-    Object.values(props.state.transfers ?? {}).forEach((t) => {
-      const s1 = props.state.stations[t.a];
-      const s2 = props.state.stations[t.b];
+    Object.values(props.state.transfers ?? {}).forEach((tr) => {
+      if (!transferStartedAt(tr, props.state, t)) return;
+      const s1 = props.state.stations[tr.a];
+      const s2 = props.state.stations[tr.b];
       if (!s1 || !s2) return;
-      transferLayers.current.push(L.polyline([s1.latlng, s2.latlng], { color: col, weight: 4, opacity: 0.9, lineCap: 'round', interactive: false }).addTo(map));
+      transferLayers.current.push(L.polyline([stationPositionAt(s1, t), stationPositionAt(s2, t)], { color: col, weight: 4, opacity: 0.9, lineCap: 'round', interactive: false }).addTo(map));
     });
-  }, [props.state, props.activeLineId, props.dark]);
+  }, [props.state, props.activeLineId, props.dark, props.simT]);
 
   // ---- clickable track segments for the closure picker ----
   useEffect(() => {
@@ -271,15 +277,19 @@ export default function MapView(props: MapViewProps) {
     const map = mapRef.current;
     if (!map) return;
     const { stations, lines, transfers } = props.state;
+    const t = props.simT;
     if (stHistoryLayer.current) { map.removeLayer(stHistoryLayer.current); stHistoryLayer.current = null; }
     const lineOf: Record<string, string[]> = {};
     Object.values(lines).forEach((l) => l.nodes.forEach((n) => { if (n.type === 'station') (lineOf[n.id] ||= []).push(l.id); }));
     const picking = Boolean(props.closureSelection);
     const seen = new Set<string>();
     Object.values(stations).forEach((st) => {
+      if (!stationVisibleAt(st.id, props.state, t)) return; // not built yet on this date
       seen.add(st.id);
+      const pos = stationPositionAt(st, t);
+      const closed = stationClosedAt(st.id, props.state, t);
       const lids = lineOf[st.id] || [];
-      const hasXfer = lids.length > 1 || Boolean(transfers && Object.values(transfers).some((t) => t.a === st.id || t.b === st.id));
+      const hasXfer = lids.length > 1 || Boolean(transfers && Object.values(transfers).some((tr) => tr.a === st.id || tr.b === st.id));
       const sel = !picking && st.id === props.selectedStationId;
       const inClosure = Boolean(props.closureSelection?.stationIds.includes(st.id));
       let m = stMarkers.current.get(st.id);
@@ -287,7 +297,7 @@ export default function MapView(props: MapViewProps) {
         const el = document.createElement('div');
         el.className = 'sdot';
         el.dataset.stationId = st.id;
-        m = L.marker(st.latlng, { icon: L.divIcon({ html: el, className: '', iconSize: [18, 18], iconAnchor: [9, 9] }), draggable: true, zIndexOffset: 200 });
+        m = L.marker(pos, { icon: L.divIcon({ html: el, className: '', iconSize: [18, 18], iconAnchor: [9, 9] }), draggable: true, zIndexOffset: 200 });
         trackDrag(m);
         m.on('dragstart', () => { stationDragOrigin.current = { id: st.id, latlng: propsRef.current.state.stations[st.id]?.latlng ?? st.latlng }; });
         m.on('click', (ev) => {
@@ -315,10 +325,11 @@ export default function MapView(props: MapViewProps) {
       const dot = m.getElement()?.firstElementChild as HTMLElement | undefined;
       if (dot) {
         dot.className = 'sdot' + (hasXfer ? ' xfer' : '') + (sel ? ' sel' : '') + (inClosure ? ' closure-sel' : picking ? ' closure-pick' : '');
-        dot.style.borderColor = inClosure || hasXfer ? '' : lines[lids[0]]?.bg || '#888';
+        dot.style.borderColor = closed ? '#8a8f98' : inClosure || hasXfer ? '' : lineStyleAt(lines[lids[0]] ?? { bg: '#888' } as Line, t).bg;
+        dot.style.opacity = closed && !inClosure ? '0.55' : '';
       }
       if (draggedMarker.current !== m) {
-        if (!m.getLatLng().equals(st.latlng)) m.setLatLng(st.latlng);
+        if (!m.getLatLng().equals(pos)) m.setLatLng(pos);
         const offset = inClosure ? 700 : sel ? 600 : 200;
         if (m.options.zIndexOffset !== offset) m.setZIndexOffset(offset);
       }
@@ -341,7 +352,7 @@ export default function MapView(props: MapViewProps) {
     Array.from(stMarkers.current.entries()).forEach(([id, m]) => {
       if (!seen.has(id)) { map.removeLayer(m); stMarkers.current.delete(id); }
     });
-  }, [props.state, props.selectedStationId, props.closureSelection]);
+  }, [props.state, props.selectedStationId, props.closureSelection, props.simT]);
 
   // ---- waypoint markers (active line only) ----
   useEffect(() => {

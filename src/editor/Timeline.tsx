@@ -1,0 +1,117 @@
+import { useMemo } from 'react';
+import type { AppState } from '../types';
+import { DAY, deriveEvents, fmtDate, parseDate } from '../geo';
+
+/**
+ * Editor timeline: the map shows the network as it is on the selected date.
+ * Dates that have planned events are marked with ticks (click = jump to that date);
+ * today has a taller, accent tick.
+ */
+
+const pad = (n: number) => String(n).padStart(2, '0');
+const isoOfDate = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const startOfDay = (ts: number) => {
+  const d = new Date(ts);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+};
+const shiftDays = (base: Date, days: number) => new Date(base.getFullYear(), base.getMonth(), base.getDate() + days);
+
+interface Mark { ts: number; color: string; titles: string[]; count: number }
+
+export interface TimelineProps {
+  state: AppState;
+  /** 'YYYY-MM-DD' */
+  value: string;
+  onChange: (iso: string) => void;
+}
+
+export default function Timeline({ state, value, onChange }: TimelineProps) {
+  const todayDate = startOfDay(Date.now());
+  const todayTs = todayDate.getTime();
+  const curDate = startOfDay(parseDate(value) ?? todayTs);
+  const curTs = curDate.getTime();
+
+  const marks = useMemo<Mark[]>(() => {
+    const map = new Map<number, Mark>();
+    deriveEvents(state).forEach((ev) => {
+      const ts = startOfDay(ev.ts).getTime();
+      const m = map.get(ts) ?? { ts, color: ev.color, titles: [], count: 0 };
+      m.count++;
+      if (m.titles.length < 4) m.titles.push(ev.title);
+      map.set(ts, m);
+    });
+    return [...map.values()].sort((a, b) => a.ts - b.ts);
+  }, [state]);
+
+  // Range: all planned dates + today + the current date, padded on both sides.
+  const { startDate, days } = useMemo(() => {
+    const all = [...marks.map((m) => m.ts), todayTs, curTs];
+    const minTs = Math.min(...all) - 90 * DAY;
+    const maxTs = Math.max(...all) + 90 * DAY;
+    const span = Math.max(365 * 2, Math.round((maxTs - minTs) / DAY));
+    return { startDate: startOfDay(minTs), days: span };
+  }, [marks, todayTs, curTs]);
+
+  const dayOf = (ts: number) => Math.round((startOfDay(ts).getTime() - startDate.getTime()) / DAY);
+  const pct = (ts: number) => Math.max(0, Math.min(100, (dayOf(ts) / days) * 100));
+  const curIdx = Math.max(0, Math.min(days, dayOf(curTs)));
+
+  const prevMark = [...marks].reverse().find((m) => m.ts < curTs);
+  const nextMark = marks.find((m) => m.ts > curTs);
+  const onCurrentDay = marks.find((m) => m.ts === curTs);
+
+  const go = (ts: number) => onChange(isoOfDate(new Date(ts)));
+
+  return (
+    <div className="rounded-lg border border-[var(--border)] bg-[var(--panel)]/95 px-3 py-2 shadow-lg backdrop-blur" aria-label="Editor timeline">
+      <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+        <span className="text-[10px] font-bold uppercase tracking-widest text-[var(--text-2)]">🕒 Timeline</span>
+        <span className="text-xs font-bold text-[var(--text)]">{fmtDate(curTs)}</span>
+        {onCurrentDay && (
+          <span className="truncate text-[10px] text-[var(--text-2)]" title={onCurrentDay.titles.join(' · ')}>
+            · {onCurrentDay.count} event{onCurrentDay.count === 1 ? '' : 's'}
+          </span>
+        )}
+        <div className="ml-auto flex gap-1">
+          <button type="button" onClick={() => prevMark && go(prevMark.ts)} disabled={!prevMark}
+            className="rounded border border-[var(--border)] bg-[var(--panel-2)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text)] hover:border-[var(--accent)] disabled:opacity-40"
+            title="Previous planned event date">◀ event</button>
+          <button type="button" onClick={() => go(todayTs)} disabled={curTs === todayTs}
+            className="rounded border border-[var(--accent)] bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)] disabled:opacity-40"
+            title="Jump to today">Today</button>
+          <button type="button" onClick={() => nextMark && go(nextMark.ts)} disabled={!nextMark}
+            className="rounded border border-[var(--border)] bg-[var(--panel-2)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text)] hover:border-[var(--accent)] disabled:opacity-40"
+            title="Next planned event date">event ▶</button>
+        </div>
+      </div>
+
+      {/* Ticks: planned dates (click to jump) and today (taller, accent) */}
+      <div className="relative h-4">
+        {marks.map((m) => (
+          <button key={m.ts} type="button" onClick={() => go(m.ts)} title={`${fmtDate(m.ts)} — ${m.titles.join(' · ')}`}
+            aria-label={`Go to ${fmtDate(m.ts)}: ${m.titles.join(', ')}`}
+            className="absolute top-0 h-3 w-[3px] -translate-x-1/2 rounded-sm opacity-90 hover:scale-y-125"
+            style={{ left: `${pct(m.ts)}%`, background: m.color }} />
+        ))}
+        <button type="button" onClick={() => go(todayTs)} title="Today"
+          aria-label="Today"
+          className="absolute -top-0.5 h-4 w-[5px] -translate-x-1/2 rounded bg-[var(--accent)] ring-2 ring-[var(--accent-soft)]"
+          style={{ left: `${pct(todayTs)}%` }} />
+      </div>
+
+      <input type="range" aria-label="Timeline date" min={0} max={days} step={1} value={curIdx}
+        onChange={(e) => {
+          const d = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate() + Number(e.target.value));
+          onChange(isoOfDate(shiftDays(d, 0)));
+        }}
+        className="tl-range w-full"
+        style={{ background: `linear-gradient(to right, var(--accent) ${(curIdx / days) * 100}%, var(--switch-off) ${(curIdx / days) * 100}%)` }} />
+
+      <div className="mt-0.5 flex justify-between text-[10px] text-[var(--text-2)]">
+        <span>{fmtDate(startDate.getTime())}</span>
+        <span>{marks.length} planned date{marks.length === 1 ? '' : 's'}</span>
+        <span>{fmtDate(startDate.getTime() + days * DAY)}</span>
+      </div>
+    </div>
+  );
+}

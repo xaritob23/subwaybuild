@@ -16,9 +16,13 @@ export interface ClosureDraft {
   closeDate: string;
   reopenDate?: string | null;
   disappearAfterMonths?: DisappearDelayMonths | null;
+  disappearDate?: string | null;
   stationIds: string[];
   segments: ClosureSegment[];
 }
+
+/** Which "disappear" option the select shows for a set of closure dates. */
+const DISAPPEAR_DATE_OPTION = 'date';
 
 export function ClosureDateFields({ dates, onChange, prefix = '', required }: {
   dates: ClosureDates;
@@ -36,7 +40,11 @@ export function ClosureDateFields({ dates, onChange, prefix = '', required }: {
           <input type="date" className={fieldClass} required={required} value={dates.closeDate ?? ''}
             onChange={(e) => {
               const closeDate = e.target.value || null;
-              onChange({ closeDate, reopenDate: closeDate ? dates.reopenDate : null, disappearAfterMonths: closeDate ? dates.disappearAfterMonths ?? null : null });
+              onChange({
+                closeDate, reopenDate: closeDate ? dates.reopenDate : null,
+                disappearAfterMonths: closeDate ? dates.disappearAfterMonths ?? null : null,
+                disappearDate: closeDate ? dates.disappearDate ?? null : null,
+              });
             }} />
         </label>
         <label className="min-w-0 text-[10px] text-[var(--text-2)]">
@@ -45,7 +53,11 @@ export function ClosureDateFields({ dates, onChange, prefix = '', required }: {
             value={dates.reopenDate ?? ''}
             onChange={(e) => {
               const reopenDate = e.target.value || null;
-              onChange({ closeDate: dates.closeDate, reopenDate, disappearAfterMonths: reopenDate ? null : dates.disappearAfterMonths ?? null });
+              onChange({
+                closeDate: dates.closeDate, reopenDate,
+                disappearAfterMonths: reopenDate ? null : dates.disappearAfterMonths ?? null,
+                disappearDate: reopenDate ? null : dates.disappearDate ?? null,
+              });
             }} />
         </label>
       </div>
@@ -53,15 +65,33 @@ export function ClosureDateFields({ dates, onChange, prefix = '', required }: {
         {invalid ? 'Reopening must be after closing.' : 'Leave reopening blank for a permanent closure.'}
       </p>
       {!dates.reopenDate && (
-        <label className="mt-2 block text-[10px] text-[var(--text-2)]">
-          {prefix ? `${prefix}disappears from map after` : 'Disappear from map after'}
-          <select aria-label="Disappear from map after" className={fieldClass} disabled={!dates.closeDate}
-            value={dates.disappearAfterMonths ?? ''}
-            onChange={(e) => onChange({ closeDate: dates.closeDate, reopenDate: dates.reopenDate, disappearAfterMonths: (e.target.value ? Number(e.target.value) : null) as DisappearDelayMonths | null })}>
-            <option value="">Never (keep grey trace)</option>
-            {DISAPPEAR_DELAY_OPTIONS.map((m) => <option key={m} value={m}>{formatDisappearDelay(m)}</option>)}
-          </select>
-        </label>
+        <>
+          <label className="mt-2 block text-[10px] text-[var(--text-2)]">
+            {prefix ? `${prefix}disappears from map after` : 'Disappear from map after'}
+            <select aria-label="Disappear from map after" className={fieldClass} disabled={!dates.closeDate}
+              value={dates.disappearDate ? DISAPPEAR_DATE_OPTION : (dates.disappearAfterMonths ?? '')}
+              onChange={(e) => {
+                const v = e.target.value;
+                if (v === DISAPPEAR_DATE_OPTION) {
+                  onChange({ closeDate: dates.closeDate, reopenDate: dates.reopenDate, disappearAfterMonths: null, disappearDate: dates.disappearDate ?? dates.closeDate ?? null });
+                } else {
+                  onChange({ closeDate: dates.closeDate, reopenDate: dates.reopenDate, disappearAfterMonths: (v !== '' ? Number(v) : null) as DisappearDelayMonths | null, disappearDate: null });
+                }
+              }}>
+              <option value="">Never (keep grey trace)</option>
+              {DISAPPEAR_DELAY_OPTIONS.map((m) => <option key={m} value={m}>{formatDisappearDelay(m)}</option>)}
+              <option value={DISAPPEAR_DATE_OPTION}>On a specific date…</option>
+            </select>
+          </label>
+          {dates.disappearDate !== undefined && dates.disappearDate !== null && (
+            <label className="mt-1.5 block text-[10px] text-[var(--text-2)]">
+              {prefix ? `${prefix}disappears on` : 'Disappears on'}
+              <input type="date" aria-label="Disappear on date" className={fieldClass} value={dates.disappearDate}
+                min={dates.closeDate ?? undefined}
+                onChange={(e) => onChange({ closeDate: dates.closeDate, reopenDate: dates.reopenDate, disappearAfterMonths: null, disappearDate: e.target.value || null })} />
+            </label>
+          )}
+        </>
       )}
     </div>
   );
@@ -80,10 +110,16 @@ interface ClosurePickerProps {
   onSaveDraft: () => void;
   onCancelDraft: () => void;
   onDeleteClosure: (id: string) => void;
+  /** Continue a line past a permanently closed section, starting from `fromStationId`. */
+  onContinueLine?: (segment: ClosureSegment, fromStationId: string) => void;
+  continuation?: { lineId: string; afterStationId: string } | null;
+  onStopContinuation?: () => void;
 }
 
 /** Closure editor: pick any track sections and stations directly on the map. */
-export function ClosurePickerSection({ state, activeLine, draft, onStartPick, onEditClosure, onUpdateDraft, onSelectEntireLine, onToggleStation, onToggleSegment, onSaveDraft, onCancelDraft, onDeleteClosure }: ClosurePickerProps) {
+export function ClosurePickerSection({ state, activeLine, draft, onStartPick, onEditClosure, onUpdateDraft, onSelectEntireLine, onToggleStation, onToggleSegment, onSaveDraft, onCancelDraft, onDeleteClosure, onContinueLine, continuation, onStopContinuation }: ClosurePickerProps) {
+  const contLine = continuation ? state.lines[continuation.lineId] : undefined;
+  const contStation = continuation ? state.stations[continuation.afterStationId] : undefined;
   const stationCount = Object.keys(state.stations).length;
   const saved = Object.values(state.closures ?? {}).sort((a, b) => (parseDate(a.closeDate) ?? 0) - (parseDate(b.closeDate) ?? 0));
   const selectedCount = draft ? draft.stationIds.length + draft.segments.length : 0;
@@ -91,7 +127,14 @@ export function ClosurePickerSection({ state, activeLine, draft, onStartPick, on
 
   return (
     <div className="border-b border-[var(--border)] px-3.5 py-3">
-      <div className="mb-2 text-[10px] font-bold uppercase tracking-widest text-[var(--text-2)]">🚧 Closures</div>
+      {contLine && contStation && onStopContinuation && (
+        <div className="mb-2.5 flex items-start gap-2 rounded-md border border-[var(--accent)] bg-[var(--accent-soft)] px-2.5 py-2 text-[11px] text-[var(--text)]">
+          <span className="min-w-0 flex-1">
+            ↪ Continuing Line {lineIdentityAt(contLine).label} from <b>{stationNameAt(contStation)}</b>. Click the map to add new stations; they continue from the last one added.
+          </span>
+          <button type="button" onClick={onStopContinuation} className="font-bold text-[var(--text-2)] hover:text-[var(--text)]" aria-label="Stop continuing line">✕</button>
+        </div>
+      )}
       {!draft ? (
         <button type="button" onClick={onStartPick} disabled={stationCount === 0}
           className="w-full rounded-md border border-orange-500/60 bg-orange-500/10 px-3 py-2 text-xs font-bold text-orange-600 transition-colors hover:bg-orange-500/20 disabled:opacity-40 dark:text-orange-400"
@@ -153,7 +196,7 @@ export function ClosurePickerSection({ state, activeLine, draft, onStartPick, on
             )}
           </div>
           <input type="text" aria-label="Closure label" className={fieldClass} placeholder="Custom event label (optional)" value={draft.title ?? ''} onChange={(e) => onUpdateDraft({ ...draft, title: e.target.value })} />
-          <ClosureDateFields required dates={draft} onChange={(d) => onUpdateDraft({ ...draft, closeDate: d.closeDate ?? '', reopenDate: d.reopenDate, disappearAfterMonths: d.disappearAfterMonths ?? null })} />
+          <ClosureDateFields required dates={draft} onChange={(d) => onUpdateDraft({ ...draft, closeDate: d.closeDate ?? '', reopenDate: d.reopenDate, disappearAfterMonths: d.disappearAfterMonths ?? null, disappearDate: d.disappearDate ?? null })} />
           <div className="flex gap-2">
             <button type="button" disabled={!canSave} onClick={onSaveDraft} className="flex-1 rounded-md bg-[var(--accent)] px-3 py-1.5 text-xs font-bold text-white disabled:opacity-40">Save closure</button>
             <button type="button" onClick={onCancelDraft} className={buttonClass}>Cancel</button>
@@ -176,7 +219,26 @@ export function ClosurePickerSection({ state, activeLine, draft, onStartPick, on
                 {period && (
                   <div className="mt-0.5 text-[10px] font-medium text-[var(--text-2)]">
                     {fmtDate(period.start)}
-                    {period.end === null ? ` · Permanent${cl.disappearAfterMonths === 0 ? ' · vanishes immediately' : cl.disappearAfterMonths ? ` · vanishes after ${formatDisappearDelay(cl.disappearAfterMonths)}` : ''}` : ` → ${fmtDate(period.end)}`}
+                    {period.end === null
+                      ? ` · Permanent${period.vanish !== null && cl.disappearDate ? ` · vanishes on ${fmtDate(period.vanish)}` : cl.disappearAfterMonths === 0 ? ' · vanishes immediately' : cl.disappearAfterMonths ? ` · vanishes after ${formatDisappearDelay(cl.disappearAfterMonths)}` : ''}`
+                      : ` → ${fmtDate(period.end)}`}
+                  </div>
+                )}
+                {period && period.end === null && onContinueLine && (
+                  <div className="mt-1.5 space-y-1">
+                    {cl.segments.map((seg) => {
+                      const line = state.lines[seg.lineId];
+                      const a = state.stations[seg.fromStationId];
+                      const b = state.stations[seg.toStationId];
+                      if (!line || !a || !b) return null;
+                      return (
+                        <div key={segmentKey(seg.lineId, seg.fromStationId, seg.toStationId)} className="flex flex-wrap gap-1.5 text-[10px]">
+                          <span className="text-[var(--text-2)]">Line {lineIdentityAt(line).label}:</span>
+                          <button type="button" onClick={() => onContinueLine(seg, seg.fromStationId)} className="rounded border border-[var(--border)] bg-[var(--panel)] px-1.5 py-0.5 font-semibold text-[var(--accent)] hover:border-[var(--accent)]">↪ from {stationNameAt(a)}</button>
+                          <button type="button" onClick={() => onContinueLine(seg, seg.toStationId)} className="rounded border border-[var(--border)] bg-[var(--panel)] px-1.5 py-0.5 font-semibold text-[var(--accent)] hover:border-[var(--accent)]">↪ from {stationNameAt(b)}</button>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
                 <div className="mt-1.5 flex gap-3 text-[10px]">

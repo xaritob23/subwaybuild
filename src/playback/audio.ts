@@ -55,14 +55,18 @@ export class AudioEngine {
   private customSource: AudioBufferSourceNode | null = null;
   private customId: string | null = null;
   private customToken = 0;
+  /** Decoded user songs, cached so playback starts instantly (no decode pause). Keyed by full track id (`custom:<id>`). */
+  private customCache = new Map<string, AudioBuffer>();
+  /** Bumped by stopMusic() so a start racing with a stop aborts instead of leaking sound. */
+  private musicToken = 0;
 
   get supported(): boolean {
     return typeof window !== 'undefined' && Boolean(window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext);
   }
 
-  /** Must be called from a user gesture at least once. */
-  unlock(): void {
-    if (!this.supported) return;
+  /** Create the context graph if needed (synchronous part of unlock). */
+  private ensureCtx(): AudioContext | null {
+    if (!this.supported) return null;
     if (!this.ctx) {
       const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AC();
@@ -81,7 +85,19 @@ export class AudioEngine {
       const d = this.noiseBuf.getChannelData(0);
       for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
     }
-    if (this.ctx.state === 'suspended') void this.ctx.resume();
+    return this.ctx;
+  }
+
+  /**
+   * Must be called from a user gesture at least once.
+   * Awaits the context actually running, so scheduled audio is heard from the
+   * very first frame instead of starting with a silent gap.
+   */
+  async unlock(): Promise<void> {
+    const ctx = this.ensureCtx();
+    if (ctx && ctx.state === 'suspended') {
+      try { await ctx.resume(); } catch { /* stays suspended; audio will start on next gesture */ }
+    }
   }
 
   setEnabled(v: boolean): void {
@@ -112,20 +128,22 @@ export class AudioEngine {
    * Start (or switch) background music. Pass 'none' to stop.
    * Built-in ids ('ambient' | 'pulse' | 'curious') play the generative soundtrack;
    * 'custom:<id>' plays the user-uploaded file whose data URL is passed as `customDataUrl`.
+   * Resolves once audio is actually playing (context running, song decoded).
    */
-  startMusic(id: MusicTrackId, customDataUrl?: string): void {
+  async startMusic(id: MusicTrackId, customDataUrl?: string): Promise<void> {
     if (!this.supported) return;
     if (id === 'none') { this.stopMusic(); return; }
     if (typeof id === 'string' && id.startsWith('custom:')) {
-      void this.startCustomMusic(id, customDataUrl);
+      await this.startCustomMusic(id, customDataUrl);
       return;
     }
     const def = MUSIC_TRACKS.find((t) => t.id === id) ?? MUSIC_TRACKS[0];
     if (this.track?.id === def.id && this.musicTimer !== null) return;
     this.stopMusic();
     if (!this._enabled) { this.track = def; return; }
-    this.unlock();
-    if (!this.ctx) return;
+    const token = ++this.musicToken;
+    await this.unlock();
+    if (token !== this.musicToken || !this.ctx) return; // stopped while resuming
     this.track = def;
     this.step = 0;
     this.nextNoteTime = this.ctx.currentTime + 0.05;
@@ -144,25 +162,47 @@ export class AudioEngine {
     this.musicTimer = window.setInterval(tick, 50);
   }
 
+  /**
+   * Decode a user-uploaded song (data URL) once and cache it, so the song
+   * starts instantly when playback/recording begins instead of pausing to decode.
+   * Safe to call ahead of time (e.g. when files are added or the player opens).
+   */
+  async prepareCustomTrack(id: string, dataUrl: string): Promise<AudioBuffer | null> {
+    const cached = this.customCache.get(id);
+    if (cached) return cached;
+    const ctx = this.ensureCtx();
+    if (!ctx) return null;
+    try {
+      const res = await fetch(dataUrl);
+      const buf = await res.arrayBuffer();
+      const audioBuf = await ctx.decodeAudioData(buf);
+      this.customCache.set(id, audioBuf);
+      return audioBuf;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Forget a cached song (call when the user removes the track). */
+  dropCustomTrack(id: string): void {
+    this.customCache.delete(id);
+  }
+
   /** Play a user-uploaded audio file (data URL) looped through the music bus. */
   async startCustomMusic(id: string, dataUrl?: string): Promise<void> {
     if (!this.supported || !dataUrl) return;
-    this.unlock();
-    if (!this.ctx) return;
     const token = ++this.customToken;
     this.stopGenerative();
     this.stopCustomSource();
     this.customId = id;
-    try {
-      const res = await fetch(dataUrl);
-      const buf = await res.arrayBuffer();
-      const audioBuf = await this.ctx.decodeAudioData(buf);
-      if (token !== this.customToken || this.customId !== id) return; // superseded by a newer request
-      if (!this._enabled) return;
-      this.playCustomBuffer(audioBuf);
-    } catch {
-      if (this.customId === id) this.customId = null;
-    }
+    // Use the pre-decoded buffer when available — otherwise decode now (one pause max, then cached).
+    const audioBuf = this.customCache.get(id) ?? await this.prepareCustomTrack(id, dataUrl);
+    if (token !== this.customToken || this.customId !== id) return; // superseded by a newer request
+    if (!audioBuf) { this.customId = null; return; } // undecodable file: stay silent, don't break recording
+    await this.unlock();
+    if (token !== this.customToken || this.customId !== id) return;
+    if (!this._enabled) return;
+    this.playCustomBuffer(audioBuf);
   }
 
   private playCustomBuffer(buf: AudioBuffer): void {
@@ -201,6 +241,7 @@ export class AudioEngine {
   }
 
   stopMusic(): void {
+    this.musicToken++;
     this.customToken++;
     this.stopGenerative();
     this.stopCustomSource();

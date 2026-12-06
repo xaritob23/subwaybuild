@@ -132,10 +132,10 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
 
   const previewTrack = (id: string) => {
     if (previewing === id) { audioEngine.stopMusic(); setPreviewing(null); return; }
-    audioEngine.unlock();
+    void audioEngine.unlock();
     audioEngine.setEnabled(true);
     audioEngine.setMusicVolume(settings.musicVolume);
-    audioEngine.startMusic(id, dataUrlFor(id));
+    void audioEngine.startMusic(id, dataUrlFor(id));
     setPreviewing(id);
   };
   useEffect(() => () => { if (previewing) audioEngine.stopMusic(); }, [previewing]);
@@ -159,7 +159,11 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
         name: r.name,
         dataUrl: r.dataUrl,
       }));
-      if (added.length) set({ customTracks: [...settings.customTracks, ...added] });
+      if (added.length) {
+        set({ customTracks: [...settings.customTracks, ...added] });
+        // Decode in the background now, so preview/recording starts with no pause.
+        added.forEach((t) => { void audioEngine.prepareCustomTrack(`custom:${t.id}`, t.dataUrl); });
+      }
     });
     if (musicFileRef.current) musicFileRef.current.value = '';
   };
@@ -169,6 +173,7 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
     const patch: Partial<PlayerSettings> = { customTracks: next };
     if (settings.musicTrack === `custom:${id}`) patch.musicTrack = 'none';
     if (previewing === `custom:${id}`) { audioEngine.stopMusic(); setPreviewing(null); }
+    audioEngine.dropCustomTrack(`custom:${id}`);
     onChange({ ...settings, ...patch });
   };
 
@@ -351,6 +356,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
 
   const [playing, setPlaying] = useState(true);
   const [recording, setRecording] = useState(false);
+  const [preparing, setPreparing] = useState(false);
   const [recInfo, setRecInfo] = useState<string | null>(null);
   const [formats] = useState(supportedVideoFormats);
   const [videoError, setVideoError] = useState<string | null>(null);
@@ -385,6 +391,15 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
     audioEngine.setSfxVolume(settings.sfxVolume);
     audioEngine.setSfxEnabled(settings.sfxEnabled);
   }, [settings.audioEnabled, settings.musicVolume, settings.sfxVolume, settings.sfxEnabled]);
+
+  // Decode the selected custom song as soon as the player opens (e.g. after loading
+  // a project from JSON), so recording starts with music and no pause.
+  useEffect(() => {
+    const cid = customTrackId(settings.musicTrack);
+    if (!cid) return;
+    const dataUrl = settings.customTracks.find((t) => t.id === cid)?.dataUrl;
+    if (dataUrl) void audioEngine.prepareCustomTrack(settings.musicTrack, dataUrl);
+  }, [settings.musicTrack, settings.customTracks]);
 
   useEffect(() => {
     const wrap = wrapRef.current;
@@ -492,7 +507,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
   };
   const togglePlay = () => {
     if (!timeline.totalDurationMs || recRef.current) return;
-    audioEngine.unlock();
+    void audioEngine.unlock();
     if (!playingRef.current) {
       setManualView(null);
       if (uRef.current >= timeline.totalDurationMs - 20) { uRef.current = 0; setUMs(0); lastBeatIdxRef.current = -1; }
@@ -529,7 +544,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
       }
       if ((e.key === SETTINGS_KEY || e.key === SETTINGS_KEY.toLowerCase()) && !inText && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        audioEngine.unlock();
+        void audioEngine.unlock();
         setSettingsOpen((v) => !v);
         return;
       }
@@ -584,21 +599,31 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
     }, 'image/png');
   };
 
-  const startRecording = () => {
+  const startRecording = async () => {
     const canvas = canvasRef.current;
-    if (!canvas?.width || !canvas.height || !timeline.totalDurationMs || recRef.current) return;
+    if (!canvas?.width || !canvas.height || !timeline.totalDurationMs || recRef.current || preparing) return;
     setVideoError(null);
     if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
     videoUrlRef.current = null;
     setVideoFile(null);
 
-    // Optional audio: route the engine's master into a MediaStreamDestination for the recorder.
+    // Prepare audio BEFORE the recorder starts: running context + decoded song,
+    // so the video has sound from the very first frame with no pause.
     let audioStream: MediaStream | null = null;
+    let musicFailed = false;
     if (settings.audioEnabled) {
+      setPreparing(true);
       try {
-        audioEngine.unlock();
+        await audioEngine.unlock();
+        const cid = customTrackId(settings.musicTrack);
+        if (cid) {
+          const dataUrl = settings.customTracks.find((t) => t.id === cid)?.dataUrl;
+          if (!dataUrl) musicFailed = true;
+          else if (!await audioEngine.prepareCustomTrack(settings.musicTrack, dataUrl)) musicFailed = true;
+        }
         audioStream = audioEngine.createRecordingStream();
       } catch { audioStream = null; }
+      setPreparing(false);
     }
 
     try {
@@ -627,7 +652,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
       return;
     }
     const sz = recRef.current.size();
-    setRecInfo(`${sz.w}×${sz.h} · ${settings.videoFps} fps · ${(settings.videoBitrateKbps / 1000).toFixed(1)} Mbps${audioStream ? ' · sound' : ''}`);
+    setRecInfo(`${sz.w}×${sz.h} · ${settings.videoFps} fps · ${(settings.videoBitrateKbps / 1000).toFixed(1)} Mbps${audioStream ? (musicFailed ? ' · sound (song failed to load)' : ' · sound') : ''}`);
     setRecording(true);
     setSettingsOpen(false);
     manualViewRef.current = null;
@@ -637,10 +662,10 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
     lastBeatIdxRef.current = -1;
     playingRef.current = true;
     setPlaying(true);
-    // background music starts with the recording
+    // background music starts with the recording (buffer already decoded above — no pause)
     if (settings.audioEnabled) {
       const cid = customTrackId(settings.musicTrack);
-      audioEngine.startMusic(settings.musicTrack, cid ? settings.customTracks.find((t) => t.id === cid)?.dataUrl : undefined);
+      void audioEngine.startMusic(settings.musicTrack, cid ? settings.customTracks.find((t) => t.id === cid)?.dataUrl : undefined);
     }
   };
 
@@ -695,13 +720,13 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
         )}
         <button onClick={onHelp} className={TOOL_BTN} title="Tutorial">❓</button>
         <button onClick={snapshotPng} className={TOOL_BTN} title="Save the current frame as PNG">📸 PNG</button>
-        <button onClick={recording ? stopRecording : startRecording} disabled={!formats.length}
+        <button onClick={recording ? stopRecording : startRecording} disabled={!formats.length || preparing}
           className={'rounded-md px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap text-white disabled:opacity-50 ' +
             (recording ? 'bg-red-600 hover:bg-red-700' : 'bg-[var(--accent)] hover:opacity-90')}
           title={`Record ${settings.videoQuality} · ${settings.videoFps} fps · ${effFormat.toUpperCase()}${settings.audioEnabled && settings.musicTrack !== 'none' ? ' · music' : ''}`}>
-          {recording ? '⏹ Stop and save' : `⏺ Record ${effFormat.toUpperCase()}`}
+          {recording ? '⏹ Stop and save' : preparing ? '⏳ Preparing audio…' : `⏺ Record ${effFormat.toUpperCase()}`}
         </button>
-        <button onClick={() => { audioEngine.unlock(); setSettingsOpen(true); }} className={TOOL_BTN} title={`Settings (${SETTINGS_KEY})`}>⚙️ Settings</button>
+        <button onClick={() => { void audioEngine.unlock(); setSettingsOpen(true); }} className={TOOL_BTN} title={`Settings (${SETTINGS_KEY})`}>⚙️ Settings</button>
         <button onClick={onClose} disabled={recording} className={TOOL_BTN}>✕ Close</button>
       </div>
 

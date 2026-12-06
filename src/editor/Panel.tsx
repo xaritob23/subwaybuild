@@ -5,9 +5,10 @@ import type {
 import {
   countWaypointMoves, fmtDate, interchangeEffectiveDate, interchangeNaturalDate, lineEffectiveDate,
   lineIdentityAt, parseDate, readClosurePeriod, sortStationMoves, stationEffectiveDate,
-  stationNameAt, stepIsoDate, stopEffectiveStart, stopNaturalStart,
+  stationNameAt, stopEffectiveStart, stopNaturalStart,
 } from '../geo';
 import { ClosureDateFields, ClosurePickerSection, type ClosureDraft } from './ClosureEditor';
+import Collapsible from './Collapsible';
 
 export interface PanelProps {
   state: AppState;
@@ -35,7 +36,10 @@ export interface PanelProps {
   onAddLine: (def: { label: string; title: string; bg: string; fg: string; openDate: string | null }) => void;
   onUpdateLine: (id: string, patch: Partial<Line>) => void;
   onAddLineRename: (lineId: string) => void;
-  onUpdateLineRename: (lineId: string, renameId: string, patch: { date?: string; title?: string; label?: string }) => void;
+  onUpdateLineRename: (lineId: string, renameId: string, patch: { date?: string; title?: string; label?: string; bg?: string | undefined; fg?: string | undefined }) => void;
+  continuation?: { lineId: string; afterStationId: string } | null;
+  onContinueLine?: (segment: ClosureSegment, fromStationId: string) => void;
+  onStopContinuation?: () => void;
   onDeleteLineRename: (lineId: string, renameId: string) => void;
   onDeleteLine: (id: string) => void;
   onUpdateStation: (id: string, patch: Partial<Station>) => void;
@@ -156,19 +160,10 @@ export default function Panel(props: PanelProps) {
           </div>
         </div>
 
-        {/* Event date */}
+        {/* Editing options (the date itself is chosen on the Timeline under the map) */}
         <div className="border-b border-[var(--border)] px-3.5 py-3">
-          <SectionTitle>📅 Event date</SectionTitle>
-          <input type="date" aria-label="Event date" className={inputCls} value={editorDate} onChange={(e) => props.setEditorDate(e.target.value)} />
-          <div className="mt-1.5 flex gap-1">
-            {[['+1m', 1], ['+6m', 6], ['+1y', 12], ['+5y', 60]].map(([lbl, m]) => (
-              <button key={lbl as string} onClick={() => props.setEditorDate(stepIsoDate(editorDate, m as number))}
-                className="flex-1 rounded border border-[var(--border)] bg-[var(--panel-2)] py-1 text-[10px] font-semibold text-[var(--text)] hover:border-[var(--accent)]">
-                {lbl}
-              </button>
-            ))}
-          </div>
-          <label className="mt-2 flex items-center justify-between text-[11px] text-[var(--text-2)]">
+          <SectionTitle>⚙ Editing</SectionTitle>
+          <label className="flex items-center justify-between text-[11px] text-[var(--text-2)]">
             <span>Auto-advance per new station</span>
             <select value={autoStepMonths} onChange={(e) => props.setAutoStepMonths(Number(e.target.value))}
               className="rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]">
@@ -181,17 +176,8 @@ export default function Panel(props: PanelProps) {
           </label>
           <p className="mt-1.5 text-[10px] leading-snug text-[var(--text-2)]">
             {recordMoves
-              ? 'New stations, dragged waypoints and relocated stations get a dated keyframe on the event date.'
+              ? 'New stations, dragged waypoints and relocated stations get a dated keyframe on the Timeline date.'
               : 'Drags affect only the editor. The animation keeps every recorded keyframe.'}
-          </p>
-        </div>
-
-        {/* Player settings hint */}
-        <div className="border-b border-[var(--border)] px-3.5 py-3">
-          <SectionTitle>🎬 Animation</SectionTitle>
-          <p className="text-[10px] leading-snug text-[var(--text-2)]">
-            Appearance (station size, line thickness), map/legend/names toggles, video quality and
-            sound live in the player — press <b>S</b> or the ⚙️ button to open Settings.
           </p>
         </div>
 
@@ -313,6 +299,22 @@ export default function Panel(props: PanelProps) {
                                 <input type="text" aria-label={`Line rename ${idx + 1} new title`} placeholder="New line title" className={inputCls + ' min-w-0 flex-1'}
                                   value={r.title} onChange={(e) => props.onUpdateLineRename(activeLine.id, r.id, { title: e.target.value })} />
                               </div>
+                              <div className="flex items-center gap-2 text-[10px] text-[var(--text-2)]">
+                                <label className="flex items-center gap-1" title="Colour from this date on (together with the new name/number)">
+                                  Colour
+                                  <input type="color" aria-label={`Line rename ${idx + 1} colour`} className="h-6 w-9 cursor-pointer rounded border border-[var(--border)]"
+                                    value={r.bg ?? activeLine.bg} onChange={(e) => props.onUpdateLineRename(activeLine.id, r.id, { bg: e.target.value })} />
+                                </label>
+                                <label className="flex items-center gap-1">
+                                  Text
+                                  <input type="color" aria-label={`Line rename ${idx + 1} text colour`} className="h-6 w-9 cursor-pointer rounded border border-[var(--border)]"
+                                    value={r.fg ?? activeLine.fg} onChange={(e) => props.onUpdateLineRename(activeLine.id, r.id, { fg: e.target.value })} />
+                                </label>
+                                {(r.bg || r.fg) && (
+                                  <button type="button" onClick={() => props.onUpdateLineRename(activeLine.id, r.id, { bg: undefined, fg: undefined })}
+                                    className="ml-auto text-[10px] font-semibold text-[var(--accent)] hover:underline">Keep previous colour</button>
+                                )}
+                              </div>
                               {rTs !== null && openTs !== null && rTs <= openTs && (
                                 <p className="text-[10px] text-[var(--warning)]">Date is on/before line opening — set a later date to animate the rename.</p>
                               )}
@@ -342,17 +344,23 @@ export default function Panel(props: PanelProps) {
           )}
         </div>
 
-        <ClosurePickerSection state={state} activeLine={activeLine} draft={props.closureDraft}
-          onStartPick={props.onStartClosurePick} onEditClosure={props.onEditClosure} onUpdateDraft={props.onUpdateClosureDraft}
-          onSelectEntireLine={props.onSelectEntireLineClosure} onToggleStation={props.onToggleClosureStation}
-          onToggleSegment={props.onToggleClosureSegment} onSaveDraft={props.onSaveClosureDraft}
-          onCancelDraft={props.onCancelClosureDraft} onDeleteClosure={props.onDeleteClosure} />
+        <div className="border-b border-[var(--border)]">
+          <Collapsible title="🚧 Closures" badge={Object.keys(state.closures ?? {}).length || undefined}>
+            <ClosurePickerSection state={state} activeLine={activeLine} draft={props.closureDraft}
+              onStartPick={props.onStartClosurePick} onEditClosure={props.onEditClosure} onUpdateDraft={props.onUpdateClosureDraft}
+              onSelectEntireLine={props.onSelectEntireLineClosure} onToggleStation={props.onToggleClosureStation}
+              onToggleSegment={props.onToggleClosureSegment} onSaveDraft={props.onSaveClosureDraft}
+              onCancelDraft={props.onCancelClosureDraft} onDeleteClosure={props.onDeleteClosure}
+              onContinueLine={props.onContinueLine} continuation={props.continuation} onStopContinuation={props.onStopContinuation} />
+          </Collapsible>
+        </div>
 
         {/* Notes ("Примечание"): on their date the camera surveys the whole system */}
-        <div className="border-b border-[var(--border)] px-3.5 py-3">
-          <SectionTitle>📝 Notes</SectionTitle>
+        <div className="border-b border-[var(--border)]">
+        <Collapsible title="📝 Notes" badge={Object.keys(state.notes ?? {}).length || undefined}>
+        <div className="px-3.5 pb-3">
           <p className="mb-2 text-[10px] leading-snug text-[var(--text-2)]">
-            On a note&apos;s date the animation camera shows the whole network. New notes use the current <b>Event date</b>.
+            On a note&apos;s date the animation camera shows the whole network. New notes use the current Timeline date.
           </p>
           {(() => {
             const notes = Object.values(state.notes ?? {}).sort((a, b) => (parseDate(a.date) ?? 0) - (parseDate(b.date) ?? 0));
@@ -381,6 +389,8 @@ export default function Panel(props: PanelProps) {
               </>
             );
           })()}
+        </div>
+        </Collapsible>
         </div>
 
         {/* Station inspector */}

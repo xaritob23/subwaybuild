@@ -21,10 +21,38 @@ const FORMATS: Record<VideoFormat, string[]> = {
   webm: ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'],
 };
 
+/**
+ * Mime candidates that can mux an audio track together with video.
+ * NOTE: video-codec-only mimes (e.g. `video/mp4;codecs=avc1…`) must NOT be used
+ * when the stream carries audio — the recorder would silently drop the sound.
+ */
+const FORMATS_WITH_AUDIO: Record<VideoFormat, string[]> = {
+  mp4: [
+    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/mp4;codecs=avc1,mp4a.40.2',
+    'video/mp4;codecs=avc1,opus',
+    'video/mp4',
+  ],
+  webm: [
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp8,opus',
+    'video/webm',
+  ],
+};
+
+function recorderCapable(): boolean {
+  return typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function' &&
+    typeof HTMLCanvasElement !== 'undefined' && typeof HTMLCanvasElement.prototype.captureStream === 'function';
+}
+
+function isMimeSupported(mime: string): boolean {
+  if (!recorderCapable()) return false;
+  try { return MediaRecorder.isTypeSupported(mime); } catch { return false; }
+}
+
 function supportedTypes(format: VideoFormat): string[] {
-  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function' ||
-      typeof HTMLCanvasElement === 'undefined' || typeof HTMLCanvasElement.prototype.captureStream !== 'function') return [];
-  return FORMATS[format].filter((mime) => MediaRecorder.isTypeSupported(mime));
+  if (!recorderCapable()) return [];
+  return FORMATS[format].filter((mime) => isMimeSupported(mime));
 }
 
 export function supportedVideoFormats(): VideoFormat[] {
@@ -46,11 +74,15 @@ type ExportResult = { file: Blob } | { error: string };
  */
 export function recordCanvas(source: HTMLCanvasElement, opts: VideoOptions, onFinish: (r: ExportResult) => void): VideoSession {
   const { format, quality, fps, bitrateKbps, audioStream } = opts;
-  const types = supportedTypes(format);
   const name = format.toUpperCase();
-  if (!types.length) throw new Error(`${name} recording is not supported in this browser.`);
-  if (format === 'mp4' && audioStream && !MediaRecorder.isTypeSupported('video/mp4;codecs=avc1.42E028,opus') && !MediaRecorder.isTypeSupported('video/mp4;codecs=avc1,mp4a.40.2') && !MediaRecorder.isTypeSupported('video/mp4')) {
-    throw new Error('MP4 with sound is not supported in this browser. Use WebM or switch sound off.');
+  const liveAudioTracks = audioStream ? audioStream.getAudioTracks().filter((t) => t.readyState === 'live') : [];
+  const hasAudio = liveAudioTracks.length > 0;
+  // With audio: only mimes that can mux sound (never video-codec-only ones).
+  const candidates = hasAudio ? FORMATS_WITH_AUDIO[format] : FORMATS[format];
+  const types = candidates.filter((mime) => isMimeSupported(mime));
+  if (!types.length) {
+    if (!recorderCapable() || !supportedTypes(format).length) throw new Error(`${name} recording is not supported in this browser.`);
+    throw new Error(`${name} recording with sound is not supported in this browser. Try the other format or switch sound off.`);
   }
 
   const target = VIDEO_QUALITY_SIZES[quality];
@@ -70,8 +102,7 @@ export function recordCanvas(source: HTMLCanvasElement, opts: VideoOptions, onFi
   if (!ctx) throw new Error('Could not allocate the recording canvas.');
   const frameMs = Math.round(1000 / fps);
   const stream = output.captureStream(fps);
-  const audioTracks = audioStream ? audioStream.getAudioTracks() : [];
-  audioTracks.forEach((t) => stream.addTrack(t));
+  liveAudioTracks.forEach((t) => stream.addTrack(t));
   const release = () => {
     stream.getTracks().forEach((track) => track.stop());
   };
