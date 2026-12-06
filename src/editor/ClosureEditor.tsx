@@ -1,7 +1,7 @@
 import { useId } from 'react';
 import {
   DISAPPEAR_DELAY_OPTIONS, fmtDate, formatDisappearDelay, lineIdentityAt, parseDate, readClosurePeriod,
-  segmentKey, stationNameAt, summarizeNetworkClosure,
+  HEAD_ID, segmentKey, stationNameAt, summarizeNetworkClosure, TAIL_ID,
 } from '../geo';
 import type { AppState, ClosureDates, ClosureSegment, DisappearDelayMonths, Line, NetworkClosure } from '../types';
 
@@ -148,7 +148,7 @@ export function ClosurePickerSection({ state, activeLine, draft, onStartPick, on
             <button type="button" onClick={onCancelDraft} className="text-[11px] font-semibold text-[var(--text-2)] hover:text-[var(--text)]">✕ Cancel</button>
           </div>
           <p className="text-[10px] leading-snug text-[var(--text-2)]">
-            Click <b>track sections</b> and <b>stations</b> directly on the map to toggle them. A station-only closure keeps trains passing through; a track-only closure leaves boundary stations open.
+            Click <b>track sections</b> and <b>stations</b> directly on the map to toggle them. A station-only closure keeps trains passing through; a track-only closure leaves boundary stations open. Track that ends in waypoints (no station at its end) is selectable too — it is shown as “end of line”.
           </p>
           {(activeLine || selectedCount > 0) && (
             <div className="flex flex-wrap gap-1.5">
@@ -179,9 +179,10 @@ export function ClosurePickerSection({ state, activeLine, draft, onStartPick, on
                 {draft.segments.map((seg) => {
                   const line = state.lines[seg.lineId];
                   const a = state.stations[seg.fromStationId];
-                  const b = state.stations[seg.toStationId];
-                  if (!line || !a || !b) return null;
-                  const title = `${stationNameAt(a)} – ${stationNameAt(b)}`;
+                  const b = seg.toStationId === TAIL_ID || seg.toStationId === HEAD_ID ? undefined : state.stations[seg.toStationId];
+                  if (!line || (seg.fromStationId !== HEAD_ID && !a) || (seg.toStationId !== TAIL_ID && seg.toStationId !== HEAD_ID && !b)) return null;
+                  const endLabel = (id: string) => id === HEAD_ID ? 'start of line' : id === TAIL_ID ? 'end of line' : state.stations[id] ? stationNameAt(state.stations[id]) : id;
+                  const title = `${endLabel(seg.fromStationId)} – ${endLabel(seg.toStationId)}`;
                   return (
                     <div key={segmentKey(seg.lineId, seg.fromStationId, seg.toStationId)} className="flex items-center justify-between gap-1.5 rounded bg-[var(--panel-2)] px-2 py-1 text-[11px]">
                       <span className="flex min-w-0 items-center gap-1.5 truncate">

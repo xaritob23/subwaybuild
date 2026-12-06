@@ -1,6 +1,6 @@
 import type { AppState, LatLng, Line } from '../types';
 import {
-  catmullRom, closureActiveAt, fmtDate, interchangeStartedAt, lineClosureState, lineEffectiveDate,
+  catmullRom, closureActiveAt, fmtDate, HEAD_ID, interchangeStartedAt, lineClosureState, lineEffectiveDate, TAIL_ID,
   lineIdentityAt, linesOfStation, parseDate, projectLL, slicePolyline, stationClosedAt, styledLineAt,
   stationClosureOpacity, stationEffectiveDate, stationNameAt, stationPositionAt,
   stationRelocatedAt, stationRenamedAt, stationVanishedAt, stationVisibleAt, stopStartedAt,
@@ -250,7 +250,9 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
         if (stopStartedAt(line.id, n.id, state, simT)) visStIdx.push(idx);
       }
     });
-    if (visStIdx.length < 2) return;
+    // One open station plus waypoints is enough: the waypoint run is the line.
+    if (visStIdx.length < 1) return;
+    if (visStIdx.length < 2 && !validNodes.some((n) => n.type === 'waypoint')) return;
 
     const closures = lineClosureState(line, state, simT);
     if (closures.wholeLineVanished) return;
@@ -269,7 +271,16 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const endIdx = visStIdx[visStIdx.length - 1];
     const allEndsVisible = allStIdx.length >= 3 && startIdx === allStIdx[0] && endIdx === allStIdx[allStIdx.length - 1];
     const closedLoop = Boolean(line.circular && visStIdx.length >= 3 && allEndsVisible);
-    const subNodes = closedLoop ? [...validNodes.slice(startIdx), ...validNodes.slice(0, startIdx)] : validNodes.slice(startIdx, endIdx + 1);
+    // Open end: waypoints after the last station are drawn while that station is in service.
+    // Include waypoints hanging off the visible stations (before the first and after the last),
+    // even when a further station is not open yet — otherwise those runs are not drawn.
+    let sliceStart = startIdx;
+    let sliceEnd = endIdx;
+    if (!closedLoop) {
+      while (sliceStart > 0 && validNodes[sliceStart - 1].type === 'waypoint') sliceStart--;
+      while (sliceEnd + 1 < validNodes.length && validNodes[sliceEnd + 1].type === 'waypoint') sliceEnd++;
+    }
+    const subNodes = closedLoop ? [...validNodes.slice(startIdx), ...validNodes.slice(0, startIdx)] : validNodes.slice(sliceStart, sliceEnd + 1);
     const stepMul = line.smooth ? STEPS : 1;
     const prevVisible = inAction ? allStIdx.filter((idx) => stopStartedAt(line.id, sidAt(idx), state, actionTs - 1)) : visStIdx;
 
@@ -308,9 +319,13 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       const prevStart = prevVisible[0];
       const prevEnd = prevVisible[prevVisible.length - 1];
       const looped = closedLoop && prevVisible.length >= 3 && prevStart === startIdx && prevEnd === endIdx;
-      const oldStart = prevVisible.length ? (prevStart - startIdx) * stepMul : 0;
-      const oldEnd = looped ? maxVert : prevVisible.length ? (prevEnd - startIdx) * stepMul : 0;
-      drawFrom = oldStart * (1 - easedAction);
+      const origin = closedLoop ? startIdx : sliceStart;
+      const oldStart = prevVisible.length ? (prevStart - origin) * stepMul : 0;
+      // an open end that already existed stays drawn; it must not grow again on unrelated beats
+      const tailAlready = !closedLoop && sliceEnd > endIdx && prevEnd === endIdx;
+      const headAlready = !closedLoop && sliceStart < startIdx && prevStart === startIdx;
+      const oldEnd = looped || tailAlready ? maxVert : prevVisible.length ? (prevEnd - origin) * stepMul : 0;
+      drawFrom = headAlready ? 0 : oldStart * (1 - easedAction);
       drawTo = oldEnd + (maxVert - oldEnd) * easedAction;
     }
 
@@ -321,10 +336,13 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       const b = node?.type === 'station' ? parseDate(node.breakFrom) : null;
       return b !== null && b <= simT;
     };
+    const origin = closedLoop ? startIdx : sliceStart;
     for (let i = 0; i < visStIdx.length - 1; i++) {
-      segs.push({ v0: (visStIdx[i] - startIdx) * stepMul, v1: (visStIdx[i + 1] - startIdx) * stepMul, a: sidAt(visStIdx[i]), b: sidAt(visStIdx[i + 1]), cut: cutAt(visStIdx[i + 1]) });
+      segs.push({ v0: (visStIdx[i] - origin) * stepMul, v1: (visStIdx[i + 1] - origin) * stepMul, a: sidAt(visStIdx[i]), b: sidAt(visStIdx[i + 1]), cut: cutAt(visStIdx[i + 1]) });
     }
     if (closedLoop) segs.push({ v0: (endIdx - startIdx) * stepMul, v1: maxVert, a: sidAt(endIdx), b: sidAt(startIdx), cut: false });
+    if (!closedLoop && sliceEnd > endIdx) segs.push({ v0: (endIdx - sliceStart) * stepMul, v1: maxVert, a: sidAt(endIdx), b: TAIL_ID, cut: false });
+    if (!closedLoop && sliceStart < startIdx) segs.push({ v0: 0, v1: (startIdx - sliceStart) * stepMul, a: HEAD_ID, b: sidAt(startIdx), cut: false });
 
     // On any beat where a segment closes or reopens, the coloured stripe TRAVELS along
     // the contiguous changed chain toward the open station (closure) or away from it

@@ -532,6 +532,35 @@ export interface DrawableSegment extends ClosureSegment {
   pts: LatLng[];
 }
 
+/**
+ * Id used as the far end of a closure segment for a section that ends in waypoints
+ * instead of a second station (an "open end" of the line).
+ */
+export const TAIL_ID = '__tail__';
+/** Far end of a section that starts with waypoints and has no station before them. */
+export const HEAD_ID = '__head__';
+
+/** Index (in expandedNodes) of the last station when waypoints trail it, otherwise -1. Circular lines have no open end. */
+export function tailAfter(line: Line, state: AppState): number {
+  if (line.circular) return -1;
+  const nodes = expandedNodes(line, state);
+  let last = -1;
+  nodes.forEach((n, i) => { if (n.type === 'station') last = i; });
+  return last >= 0 && last < nodes.length - 1 ? last : -1;
+}
+
+/** Id of the station from which the open-ended section starts, or null. */
+export function tailStationId(line: Line, state: AppState): string | null {
+  const i = tailAfter(line, state);
+  return i < 0 ? null : (expandedNodes(line, state)[i] as StationStop).id;
+}
+
+/** Station ids of the line, plus TAIL_ID when the line ends in an open (waypoint-only) section. */
+export function stationIdsWithTail(line: Line, state: AppState): string[] {
+  const base = stationIdsOfLine(line, state);
+  return tailAfter(line, state) >= 0 ? [...base, TAIL_ID] : base;
+}
+
 export function stationIdsOfLine(line: Line, state: AppState): string[] {
   return expandedNodes(line, state).filter((n): n is StationStop => n.type === 'station').map((n) => n.id);
 }
@@ -548,16 +577,30 @@ export function lineElementarySegments(line: Line, state: AppState): DrawableSeg
   validNodes.forEach((n, idx) => {
     if (n.type === 'station') stIdx.push(idx);
   });
-  if (stIdx.length < 2) return [];
+  // A single station plus waypoints is a valid open-ended section (no second station).
+  if (stIdx.length < 1 || (stIdx.length < 2 && line.circular)) return [];
   const nodePts: LatLng[] = validNodes.map((n): LatLng => (n.type === 'station' ? state.stations[n.id].latlng : (n as WaypointNode).latlng));
   const closed = Boolean(line.circular && stIdx.length >= 3);
   const stepMul = line.smooth ? STEPS : 1;
-  const fullPath = line.smooth ? catmullRom(nodePts, closed) : closed ? [...nodePts, nodePts[0]] : nodePts;
+  const fullPath = line.smooth && nodePts.length >= 2 ? catmullRom(nodePts, closed) : closed ? [...nodePts, nodePts[0]] : nodePts;
   const idAt = (i: number) => (validNodes[i] as StationStop).id;
   const out: DrawableSegment[] = [];
   for (let i = 0; i < stIdx.length - 1; i++) {
     const pts = fullPath.slice(stIdx[i] * stepMul, stIdx[i + 1] * stepMul + 1);
     if (pts.length >= 2) out.push({ key: segmentKey(line.id, idAt(stIdx[i]), idAt(stIdx[i + 1])), lineId: line.id, fromStationId: idAt(stIdx[i]), toStationId: idAt(stIdx[i + 1]), pts });
+  }
+  // Open end: waypoints after the last station (works with a single station too).
+  if (!line.circular) {
+    const last = stIdx[stIdx.length - 1];
+    if (last < validNodes.length - 1) {
+      const pts = fullPath.slice(last * stepMul);
+      if (pts.length >= 2) out.push({ key: segmentKey(line.id, idAt(last), TAIL_ID), lineId: line.id, fromStationId: idAt(last), toStationId: TAIL_ID, pts });
+    }
+    // Waypoints before the first station — same kind of open end, so the line is visible and closable.
+    if (stIdx[0] > 0) {
+      const pts = fullPath.slice(0, stIdx[0] * stepMul + 1);
+      if (pts.length >= 2) out.push({ key: segmentKey(line.id, HEAD_ID, idAt(stIdx[0])), lineId: line.id, fromStationId: HEAD_ID, toStationId: idAt(stIdx[0]), pts });
+    }
   }
   if (closed) {
     const aIdx = stIdx[stIdx.length - 1];
@@ -576,26 +619,48 @@ export function lineElementarySegments(line: Line, state: AppState): DrawableSeg
  */
 export function lineLinksAt(line: Line, state: AppState, t: number): { key: string; pts: LatLng[]; closed: boolean }[] {
   const nodes = expandedNodes(line, state).filter((n) => n.type === 'waypoint' || stopStartedAt(line.id, n.id, state, t));
+  if (nodes.length < 2) return [];
   const stIdx: number[] = [];
   nodes.forEach((n, i) => { if (n.type === 'station') stIdx.push(i); });
-  if (stIdx.length < 2) return [];
   const pos: LatLng[] = nodes.map((n) => (n.type === 'station' ? stationPositionAt(state.stations[n.id], t) : wpPositionAt(n, t)));
   const closedLoop = Boolean(line.circular && stIdx.length >= 3);
   const stepMul = line.smooth ? STEPS : 1;
-  const fullPath = line.smooth ? catmullRom(pos, closedLoop) : closedLoop ? [...pos, pos[0]] : pos;
+  const fullPath = line.smooth && pos.length >= 2 ? catmullRom(pos, closedLoop) : closedLoop ? [...pos, pos[0]] : pos;
   const closures = lineClosureState(line, state, t);
   const broken = brokenLinks(line, state, t);
   const out: { key: string; pts: LatLng[]; closed: boolean }[] = [];
   const idAt = (i: number) => (nodes[i] as StationStop).id;
-  // Links are indexed like brokenLinks: link k joins station k and k+1 of the visible line.
+  const slice = (fromNode: number, toNode: number): LatLng[] => fullPath.slice(fromNode * stepMul, toNode * stepMul + 1);
+  // Waypoints only (no station in service yet): still draw the alignment so it can be edited.
+  if (!stIdx.length) {
+    if (fullPath.length >= 2) out.push({ key: segmentKey(line.id, HEAD_ID, TAIL_ID), pts: fullPath, closed: false });
+    return out;
+  }
+  // Waypoints before the first station already in service.
+  if (!closedLoop && stIdx[0] > 0) {
+    const sid = idAt(stIdx[0]);
+    const pts = slice(0, stIdx[0]);
+    if (pts.length >= 2 && !closures.trackVanished(HEAD_ID, sid)) {
+      out.push({ key: segmentKey(line.id, HEAD_ID, sid), pts, closed: closures.trackClosed(HEAD_ID, sid) });
+    }
+  }
   const stopIds = stIdx.map(idAt);
   for (let i = 0; i < stIdx.length - 1; i++) {
     const a = stopIds[i];
     const b = stopIds[i + 1];
     if (broken.has(stationIdsOfLine(line, state).indexOf(b) - 1)) continue;
     if (closures.trackVanished(a, b)) continue;
-    const pts = fullPath.slice(stIdx[i] * stepMul, stIdx[i + 1] * stepMul + 1);
+    const pts = slice(stIdx[i], stIdx[i + 1]);
     if (pts.length >= 2) out.push({ key: segmentKey(line.id, a, b), pts, closed: closures.trackClosed(a, b) });
+  }
+  // Waypoints after the last station already in service (a later station may not be open yet).
+  const lastSt = stIdx[stIdx.length - 1];
+  if (!closedLoop && lastSt < nodes.length - 1) {
+    const sid = idAt(lastSt);
+    const pts = slice(lastSt, nodes.length - 1);
+    if (pts.length >= 2 && !closures.trackVanished(sid, TAIL_ID)) {
+      out.push({ key: segmentKey(line.id, sid, TAIL_ID), pts, closed: closures.trackClosed(sid, TAIL_ID) });
+    }
   }
   return out;
 }
@@ -615,7 +680,7 @@ function linkIndicesBetween(stIds: string[], closedLoop: boolean, fromId: string
 }
 
 export function expandSectionToElementarySegments(line: Line, section: Pick<SectionClosure, 'fromStationId' | 'toStationId'>, state: AppState): ClosureSegment[] {
-  const stIds = stationIdsOfLine(line, state);
+  const stIds = stationIdsWithTail(line, state);
   const closed = Boolean(line.circular && stIds.length >= 3);
   return linkIndicesBetween(stIds, closed, section.fromStationId, section.toStationId).map((i) => ({
     lineId: line.id,
@@ -631,6 +696,19 @@ export function expandSectionToElementarySegments(line: Line, section: Pick<Sect
  */
 export function nodesInSection(line: Line, section: Pick<SectionClosure, 'fromStationId' | 'toStationId'>, state: AppState): LineNode[] {
   const nodes = expandedNodes(line, state);
+  if (section.fromStationId === HEAD_ID || section.toStationId === HEAD_ID) {
+    const sid = section.fromStationId === HEAD_ID ? section.toStationId : section.fromStationId;
+    const idx = nodes.findIndex((n) => n.type === 'station' && n.id === sid);
+    if (idx < 0) return [];
+    return nodes.slice(0, idx + 1);
+  }
+  if (section.toStationId === TAIL_ID || section.fromStationId === TAIL_ID) {
+    // open-ended section: from the station to the end of the line (or from the line's start to it)
+    const sid = section.toStationId === TAIL_ID ? section.fromStationId : section.toStationId;
+    const idx = nodes.findIndex((n) => n.type === 'station' && n.id === sid);
+    if (idx < 0) return [];
+    return section.toStationId === TAIL_ID ? nodes.slice(idx) : nodes.slice(0, idx + 1);
+  }
   const idxOf = new Map<string, number>();
   nodes.forEach((n, i) => {
     if (n.type === 'station' && !idxOf.has(n.id)) idxOf.set(n.id, i);
@@ -692,7 +770,7 @@ export function brokenLinks(line: Line, state: AppState, t: number): Set<number>
 export function lineClosureState(line: Line, state: AppState, time: number) {
   const wholeLine = closureActiveAt(line, time);
   const wholeLineOpacity = wholeLine ? closureTraceOpacity(line, time) : 1;
-  const stIds = stationIdsOfLine(line, state);
+  const stIds = stationIdsWithTail(line, state);
   const closedLoop = Boolean(line.circular && stIds.length >= 3);
   const broken = brokenLinks(line, state, time);
   /** A closed section is only drawn while it is still one piece of the line (no cut inside it). */
@@ -720,23 +798,35 @@ export function lineClosureState(line: Line, state: AppState, time: number) {
     const op = closureTraceOpacity(section, time);
     for (const idx of closureLinks(section.fromStationId, section.toStationId)) mark(idx, op);
   }
+  // A leading waypoint section (HEAD_ID) is not a station-to-station link, so track it aside.
+  let headOpacity: number | null = null;
+  const noteHead = (from: string, to: string, op: number) => {
+    if (from === HEAD_ID || to === HEAD_ID) headOpacity = headOpacity === null ? op : Math.max(headOpacity, op);
+  };
+  for (const section of line.sectionClosures ?? []) {
+    if (closureActiveAt(section, time)) noteHead(section.fromStationId, section.toStationId, closureTraceOpacity(section, time));
+  }
   for (const cl of Object.values(state.closures ?? {})) {
     if (!closureActiveAt(cl, time)) continue;
     const op = closureTraceOpacity(cl, time);
     for (const seg of cl.segments) {
       if (seg.lineId !== line.id) continue;
+      noteHead(seg.fromStationId, seg.toStationId, op);
       for (const idx of closureLinks(seg.fromStationId, seg.toStationId)) mark(idx, op);
     }
   }
   const linksOf = (from: string, to: string) => closureLinks(from, to);
+  const isHead = (from: string, to: string) => from === HEAD_ID || to === HEAD_ID;
   const trackClosed = (from: string, to: string) => {
     if (wholeLine) return true;
+    if (isHead(from, to)) return headOpacity !== null;
     if (!linkOpacity.size) return false;
     return linksOf(from, to).some((idx) => linkOpacity.has(idx));
   };
   const trackClosureOpacity = (from: string, to: string) => {
     const ops: number[] = [];
     if (wholeLine) ops.push(wholeLineOpacity);
+    if (isHead(from, to) && headOpacity !== null) ops.push(headOpacity);
     for (const idx of linksOf(from, to)) {
       const op = linkOpacity.get(idx);
       if (op !== undefined) ops.push(op);
@@ -763,8 +853,8 @@ export function summarizeNetworkClosure(cl: NetworkClosure, state: AppState, tim
   title: string; detail: string; color: string; lineId?: string; stationId?: string; points: LatLng[]; highlightPts: LatLng[];
 } {
   const stationIds = Array.from(new Set(cl.stationIds.filter((id) => Boolean(state.stations[id]))));
-  const segments = cl.segments.filter((s) => state.lines[s.lineId] && state.stations[s.fromStationId] && state.stations[s.toStationId]);
-  const nameOf = (id: string) => stationNameAt(state.stations[id], time);
+  const segments = cl.segments.filter((s) => state.lines[s.lineId] && state.stations[s.fromStationId] && (s.toStationId === TAIL_ID || state.stations[s.toStationId]));
+  const nameOf = (id: string) => (id === TAIL_ID ? 'end of line' : stationNameAt(state.stations[id], time));
   const lineIdSet = new Set<string>(segments.map((s) => s.lineId));
   if (!lineIdSet.size) stationIds.forEach((sid) => linesOfStation(state, sid, time).forEach((lid) => lineIdSet.add(lid)));
   const involved = [...lineIdSet].map((id) => state.lines[id]).filter(Boolean);

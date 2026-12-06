@@ -3,7 +3,7 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import type { AppState, ClosureSegment, LatLng, Line } from '../types';
 import {
-  lineEffectiveDate, lineElementarySegments, lineLinksAt, lineStyleAt, sameClosureSegment, stationClosedAt,
+  HEAD_ID, lineElementarySegments, lineLinksAt, lineStyleAt, sameClosureSegment, stationClosedAt, TAIL_ID,
   stationNameAt, stationPositionAt, stationVisibleAt, transferStartedAt, validStationMoves, wrapLatLng,
 } from '../geo';
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
@@ -61,6 +61,18 @@ function segProject(map: L.Map, A: LatLng, B: LatLng, P: LatLng) {
   return { t, dist: L.latLng(P[0], P[1]).distanceTo(map.unproject(L.point(a.x + t * dx, a.y + t * dy), z)) };
 }
 
+/** Unclamped position of P along A→B (0 = A, 1 = B; outside [0,1] = beyond the segment). */
+function rawProjectT(map: L.Map, A: LatLng, B: LatLng, P: LatLng): number {
+  const z = 13;
+  const a = map.project(L.latLng(A[0], A[1]), z);
+  const b = map.project(L.latLng(B[0], B[1]), z);
+  const p = map.project(L.latLng(P[0], P[1]), z);
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  return lenSq === 0 ? 0 : ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq;
+}
+
 /** Index in line.nodes AFTER which a new node should be inserted (-1 = before start). */
 export function findInsertion(map: L.Map, state: AppState, line: Line, P: LatLng): number {
   const valid: { idx: number; pt: LatLng }[] = [];
@@ -84,6 +96,10 @@ export function findInsertion(map: L.Map, state: AppState, line: Line, P: LatLng
     const dLast = pl.distanceTo(L.latLng(valid[valid.length - 1].pt[0], valid[valid.length - 1].pt[1]));
     if (bestSeg === 0 && bestT < 0.15 && dFirst <= dLast) return -1;
     if (bestSeg === valid.length - 2 && bestT > 0.85 && dLast < dFirst) return valid[valid.length - 1].idx;
+    // Clicked beyond an end of the line: extend it there (e.g. a new waypoint after a station-less tail).
+    const lastLink = valid.length - 2;
+    if (bestSeg === lastLink && rawProjectT(map, valid[lastLink].pt, valid[lastLink + 1].pt, P) > 1 && dLast < dFirst) return valid[valid.length - 1].idx;
+    if (bestSeg === 0 && rawProjectT(map, valid[0].pt, valid[1].pt, P) < 0 && dFirst <= dLast) return -1;
     const th = best * 0.7;
     if (dFirst < th && dFirst <= dLast) return -1;
     if (dLast < th && dLast < dFirst) return valid[valid.length - 1].idx;
@@ -212,11 +228,10 @@ export default function MapView(props: MapViewProps) {
     group.clearLayers();
     Object.values(props.state.lines).forEach((base) => {
       if (base.nodes.length < 2) return;
-      const opening = lineEffectiveDate(base, props.state);
-      if (opening !== null && opening > t) return; // line not opened yet on this date
       const line = { ...base, ...lineStyleAt(base, t) };
       const active = line.id === props.activeLineId;
       lineLinksAt(base, props.state, t).forEach((link) => {
+        if (link.pts.length < 2) return;
         if (link.closed) {
           // closed section: grey, dashed (it is still there on this date)
           L.polyline(link.pts, { color: '#8a8f98', weight: active ? 5 : 4, opacity: 0.7, dashArray: '2 7', lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
@@ -261,7 +276,8 @@ export default function MapView(props: MapViewProps) {
         const hit = L.polyline(seg.pts, { color: '#f97316', weight: 20, opacity: 0.01, className: 'closure-seg-hit', interactive: true, bubblingMouseEvents: false }).addTo(group);
         const a = props.state.stations[seg.fromStationId];
         const b = props.state.stations[seg.toStationId];
-        hit.bindTooltip(`${a ? stationNameAt(a) : seg.fromStationId} – ${b ? stationNameAt(b) : seg.toStationId} (Line ${line.label}) · ${isSelected ? 'Selected (click to unselect)' : 'Click to select for closure'}`, { sticky: true, direction: 'top', offset: [0, -8], opacity: 0.94 });
+        const endName = (id: string, st: { name: string } | undefined) => id === HEAD_ID ? 'start of line' : id === TAIL_ID ? 'end of line' : st ? stationNameAt(st as Parameters<typeof stationNameAt>[0]) : id;
+        hit.bindTooltip(`${endName(seg.fromStationId, a)} – ${endName(seg.toStationId, b)} (Line ${line.label}) · ${isSelected ? 'Selected (click to unselect)' : 'Click to select for closure'}`, { sticky: true, direction: 'top', offset: [0, -8], opacity: 0.94 });
         hit.on('mouseover', () => { if (!isSelected) hover.setStyle({ opacity: 0.65 }); });
         hit.on('mouseout', () => hover.setStyle({ opacity: 0 }));
         hit.on('click', (ev) => {
