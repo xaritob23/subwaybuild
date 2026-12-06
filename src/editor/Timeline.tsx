@@ -66,6 +66,11 @@ export default function Timeline({ state, value, onChange }: TimelineProps) {
     <div className="rounded-lg border border-[var(--border)] bg-[var(--panel)]/95 px-3 py-2 shadow-lg backdrop-blur" aria-label="Editor timeline">
       <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
         <span className="text-[10px] font-bold uppercase tracking-widest text-[var(--text-2)]">🕒 Timeline</span>
+        <label className="flex items-center gap-1 text-[10px] font-semibold text-[var(--text-2)]" title="Opening/event date assigned to subsequently placed stations, waypoints, renames, notes and closures">
+          Event date
+          <input type="date" aria-label="Event date" value={value} onChange={(e) => onChange(e.target.value)}
+            className="rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--text)]" />
+        </label>
         <span className="text-xs font-bold text-[var(--text)]">{fmtDate(curTs)}</span>
         {onCurrentDay && (
           <span className="truncate text-[10px] text-[var(--text-2)]" title={onCurrentDay.titles.join(' · ')}>
@@ -107,8 +112,9 @@ export default function Timeline({ state, value, onChange }: TimelineProps) {
         className="tl-range w-full"
         style={{ background: `linear-gradient(to right, var(--accent) ${(curIdx / days) * 100}%, var(--switch-off) ${(curIdx / days) * 100}%)` }} />
 
-      <div className="mt-0.5 flex justify-between text-[10px] text-[var(--text-2)]">
+      <div className="mt-0.5 flex justify-between gap-2 text-[10px] text-[var(--text-2)]">
         <span>{fmtDate(startDate.getTime())}</span>
+        <span className="hidden truncate sm:inline">Event date is assigned to newly placed objects</span>
         <span>{marks.length} planned date{marks.length === 1 ? '' : 's'}</span>
         <span>{fmtDate(startDate.getTime() + days * DAY)}</span>
       </div>

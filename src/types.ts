@@ -111,7 +111,7 @@ export interface Line extends ClosureDates {
   nodes: LineNode[];
 }
 
-export interface Transfer {
+export interface Transfer extends ClosureDates {
   id: string;
   a: string;
   b: string;
@@ -132,6 +132,8 @@ export interface PlayerSettings {
   stationScale: number;
   /** Multiplier for track thickness (1 = default width). */
   lineWidth: number;
+  /** Multiplier for station name labels (1 = default size). */
+  nameScale: number;
   showMapBg: boolean;
   showNames: boolean;
   showLegend: boolean;
@@ -156,6 +158,7 @@ export interface PlayerSettings {
 export const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   stationScale: 1,
   lineWidth: 1,
+  nameScale: 1,
   showMapBg: true,
   showNames: true,
   showLegend: true,

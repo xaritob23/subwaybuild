@@ -4,7 +4,7 @@ import {
   lineIdentityAt, linesOfStation, parseDate, projectLL, slicePolyline, stationClosedAt, styledLineAt,
   stationClosureOpacity, stationEffectiveDate, stationNameAt, stationPositionAt,
   stationRelocatedAt, stationRenamedAt, stationVanishedAt, stationVisibleAt, stopStartedAt,
-  transferStartedAt, wpPositionAt, STEPS,
+  hangingRange, transferClosedAt, transferStartedAt, wpPositionAt, STEPS,
 } from '../geo';
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
 import type { TimelineBeat, View } from './timeline';
@@ -26,6 +26,8 @@ export interface DrawOpts {
   /** Global multipliers shared by every line and station */
   stationScale: number;
   lineWidth: number;
+  /** Multiplier for station name labels (1 = default size). */
+  nameScale: number;
 }
 
 const CLOSED_GREY = '#8a8f98';
@@ -235,6 +237,11 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   const midBadges: { line: Line; pt: Px; closed: boolean; traceOpacity: number }[] = [];
   const legendRows: LegendRow[] = [];
   let activeLineCount = 0;
+  /**
+   * Stations that open during the current beat pop in only once the growing stripe of their
+   * line reaches them. Value = arrival point in eased-action space (0..1).
+   */
+  const stationReveal = new Map<string, number>();
 
   Object.values(state.lines).forEach((baseLine) => {
     // colours (and badge/title below) follow the rename history at this moment
@@ -250,9 +257,8 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
         if (stopStartedAt(line.id, n.id, state, simT)) visStIdx.push(idx);
       }
     });
-    // One open station plus waypoints is enough: the waypoint run is the line.
+    // One open station plus already-appeared waypoints is enough: the waypoint run is the line.
     if (visStIdx.length < 1) return;
-    if (visStIdx.length < 2 && !validNodes.some((n) => n.type === 'waypoint')) return;
 
     const closures = lineClosureState(line, state, simT);
     if (closures.wholeLineVanished) return;
@@ -271,15 +277,10 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const endIdx = visStIdx[visStIdx.length - 1];
     const allEndsVisible = allStIdx.length >= 3 && startIdx === allStIdx[0] && endIdx === allStIdx[allStIdx.length - 1];
     const closedLoop = Boolean(line.circular && visStIdx.length >= 3 && allEndsVisible);
-    // Open end: waypoints after the last station are drawn while that station is in service.
-    // Include waypoints hanging off the visible stations (before the first and after the last),
-    // even when a further station is not open yet — otherwise those runs are not drawn.
-    let sliceStart = startIdx;
-    let sliceEnd = endIdx;
-    if (!closedLoop) {
-      while (sliceStart > 0 && validNodes[sliceStart - 1].type === 'waypoint') sliceStart--;
-      while (sliceEnd + 1 < validNodes.length && validNodes[sliceEnd + 1].type === 'waypoint') sliceEnd++;
-    }
+    // Waypoint runs hanging off the visible stations (open ends, or track toward a station that is
+    // not open yet) are drawn only once each waypoint has appeared — on its own date.
+    const [sliceStart, sliceEnd] = closedLoop ? [startIdx, endIdx] : hangingRange(validNodes, startIdx, endIdx, simT);
+    if (visStIdx.length < 2 && sliceStart === sliceEnd) return; // a lone station, no track yet
     const subNodes = closedLoop ? [...validNodes.slice(startIdx), ...validNodes.slice(0, startIdx)] : validNodes.slice(sliceStart, sliceEnd + 1);
     const stepMul = line.smooth ? STEPS : 1;
     const prevVisible = inAction ? allStIdx.filter((idx) => stopStartedAt(line.id, sidAt(idx), state, actionTs - 1)) : visStIdx;
@@ -315,18 +316,54 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const maxVert = fullPath.length - 1;
     let drawFrom = 0;
     let drawTo = maxVert;
-    if (inAction) {
-      const prevStart = prevVisible[0];
-      const prevEnd = prevVisible[prevVisible.length - 1];
-      const looped = closedLoop && prevVisible.length >= 3 && prevStart === startIdx && prevEnd === endIdx;
-      const origin = closedLoop ? startIdx : sliceStart;
-      const oldStart = prevVisible.length ? (prevStart - origin) * stepMul : 0;
-      // an open end that already existed stays drawn; it must not grow again on unrelated beats
-      const tailAlready = !closedLoop && sliceEnd > endIdx && prevEnd === endIdx;
-      const headAlready = !closedLoop && sliceStart < startIdx && prevStart === startIdx;
-      const oldEnd = looped || tailAlready ? maxVert : prevVisible.length ? (prevEnd - origin) * stepMul : 0;
-      drawFrom = headAlready ? 0 : oldStart * (1 - easedAction);
+    // Where the growing tip starts on this beat (vertex index); tipSpan = how far it still travels.
+    const origin = closedLoop ? startIdx : sliceStart;
+    let tipFrom = 0;
+    let tipSpan = 0;
+    let headFrom = 0;
+    if (inAction && actionTs !== null) {
+      // What was already drawn right before this beat (stations AND appeared waypoints);
+      // the stripe grows only from there, so nothing shows up ahead of its date.
+      let oldStart = 0;
+      let oldEnd = 0;
+      if (prevVisible.length) {
+        const prevStart = prevVisible[0];
+        const prevEnd = prevVisible[prevVisible.length - 1];
+        if (closedLoop) {
+          const looped = prevVisible.length >= 3 && prevStart === startIdx && prevEnd === endIdx;
+          oldStart = (prevStart - origin) * stepMul;
+          oldEnd = looped ? maxVert : (prevEnd - origin) * stepMul;
+        } else {
+          const [ps, pe] = hangingRange(validNodes, prevStart, prevEnd, actionTs - 1);
+          oldStart = (Math.max(ps, sliceStart) - origin) * stepMul;
+          oldEnd = (Math.min(pe, sliceEnd) - origin) * stepMul;
+        }
+      }
+      drawFrom = oldStart * (1 - easedAction);
       drawTo = oldEnd + (maxVert - oldEnd) * easedAction;
+      tipFrom = oldEnd;
+      tipSpan = Math.max(0, maxVert - oldEnd);
+      headFrom = oldStart;
+    }
+
+    // Stations appearing on this beat are revealed by the moving stripe, not all at once.
+    if (inAction && actionTs !== null) {
+      const seen = new Set<string>();
+      visStIdx.forEach((idx) => {
+        const sid = sidAt(idx);
+        if (seen.has(sid)) return;
+        seen.add(sid);
+        if (stationVisibleAt(sid, state, actionTs - 1)) return; // already on the map before this beat
+        let rel = idx - origin;
+        if (closedLoop) { const n = subNodes.length; rel = ((rel % n) + n) % n; }
+        const v = rel * stepMul;
+        let at = 0; // infill station inside already-drawn track: appears right away
+        if (tipSpan > 1e-6 && v >= tipFrom) at = (v - tipFrom) / tipSpan; // reached by the growing end
+        else if (headFrom > 1e-6 && v <= headFrom) at = 1 - v / headFrom; // reached by the growing start
+        at = Math.max(0, Math.min(1, at));
+        const prev = stationReveal.get(sid);
+        if (prev === undefined || at < prev) stationReveal.set(sid, at);
+      });
     }
 
     const segs: { v0: number; v1: number; a: string; b: string; cut: boolean }[] = [];
@@ -336,7 +373,6 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       const b = node?.type === 'station' ? parseDate(node.breakFrom) : null;
       return b !== null && b <= simT;
     };
-    const origin = closedLoop ? startIdx : sliceStart;
     for (let i = 0; i < visStIdx.length - 1; i++) {
       segs.push({ v0: (visStIdx[i] - origin) * stepMul, v1: (visStIdx[i + 1] - origin) * stepMul, a: sidAt(visStIdx[i]), b: sidAt(visStIdx[i + 1]), cut: cutAt(visStIdx[i + 1]) });
     }
@@ -462,7 +498,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const s2 = state.stations[tr.b];
     if (!s1 || !s2) return;
     if (stationVanishedAt(tr.a, state, simT) || stationVanishedAt(tr.b, state, simT)) return;
-    const closed = stationClosedAt(tr.a, state, simT) || stationClosedAt(tr.b, state, simT);
+    const closed = stationClosedAt(tr.a, state, simT) || stationClosedAt(tr.b, state, simT) || transferClosedAt(tr, state, simT);
     if (!closed) { linkedStations.add(tr.a); linkedStations.add(tr.b); }
     const p1 = sx(projectLL(stationPositionAt(s1, simT, actionTs, actionProgress), view.zoom));
     const p2 = sx(projectLL(stationPositionAt(s2, simT, actionTs, actionProgress), view.zoom));
@@ -512,6 +548,15 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const closed = stationClosedAt(st.id, state, simT);
     const traceOpacity = closed ? stationClosureOpacity(st.id, state, simT) : 1;
     if (closed && traceOpacity <= 0) return;
+    // The station only appears once the growing stripe of its line has reached it.
+    const reveal = stationReveal.get(st.id);
+    let revealScale: number | null = null;
+    if (reveal !== undefined && actionProgress < 1) {
+      const win = Math.max(0.08, Math.min(0.3, 1 - reveal));
+      const local = (easedAction - reveal) / win;
+      if (local <= 0) return;
+      revealScale = Math.max(0.05, easeOutBack(Math.min(1, local)));
+    }
     if (!closed) openStationCount++;
     const pt = sx(projectLL(stationPositionAt(st, simT, actionTs, actionProgress), view.zoom));
     if (!onScreen(pt)) return;
@@ -519,7 +564,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const isNew = actionTs !== null && (eff === actionTs || (!closed && stationClosedAt(st.id, state, actionTs - 1)));
     const isRenamed = stationRenamedAt(st, actionTs);
     const isRelocated = stationRelocatedAt(st, actionTs);
-    const scale = isNew && actionProgress < 1 ? Math.max(0.05, easeOutBack(actionProgress)) : 1;
+    const scale = revealScale !== null ? revealScale : isNew && actionProgress < 1 ? Math.max(0.05, easeOutBack(actionProgress)) : 1;
     drawn.push({ st, pt, scale, isEvent: isNew || isRenamed || isRelocated, closed, traceOpacity });
   });
 
@@ -580,7 +625,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
-    const fontPx = Math.max(10, Math.round(12.5 * Math.min(1.22, zoomScale) * Math.max(0.9, Math.min(1.5, Math.sqrt(stationScale)))));
+    const fontPx = Math.max(6, Math.round(12.5 * Math.min(1.22, zoomScale) * Math.max(0.9, Math.min(1.5, Math.sqrt(stationScale))) * o.nameScale));
     ctx.font = `600 ${fontPx}px system-ui, sans-serif`;
     const sorted = [...drawn].sort((a, b) => Number(b.isEvent) - Number(a.isEvent) || Number(a.closed) - Number(b.closed));
     const placed: { x0: number; y0: number; x1: number; y1: number }[] = [];

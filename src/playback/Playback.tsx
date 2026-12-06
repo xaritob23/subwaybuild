@@ -219,7 +219,8 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
                 <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Appearance</div>
                 <Slider id="set-station" label="🚉 Station size" value={settings.stationScale} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1} format={(v) => `${v.toFixed(1)}×`} onChange={(v) => set({ stationScale: clampAppearance(v) })} />
                 <Slider id="set-linewidth" label="🚇 Line thickness" value={settings.lineWidth} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1} format={(v) => `${v.toFixed(1)}×`} onChange={(v) => set({ lineWidth: clampAppearance(v) })} />
-                <button onClick={() => set({ stationScale: 1, lineWidth: 1 })} disabled={settings.stationScale === 1 && settings.lineWidth === 1}
+                <Slider id="set-namesize" label="🔤 Name size" value={settings.nameScale} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1} format={(v) => `${v.toFixed(1)}×`} onChange={(v) => set({ nameScale: clampAppearance(v) })} />
+                <button onClick={() => set({ stationScale: 1, lineWidth: 1, nameScale: 1 })} disabled={settings.stationScale === 1 && settings.lineWidth === 1 && settings.nameScale === 1}
                   className={TOOL_BTN + ' mt-1'}>↺ Reset appearance</button>
               </div>
               <div className="border-t border-[var(--border)] pt-2">
@@ -474,7 +475,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
           w, h, dark: p.dark, showMapBg: p.settings.showMapBg, showLegend: p.settings.showLegend,
           simT: sample.simT, view: activeView, focusBeat: sample.focusBeat, focusAlpha: sample.focusAlpha,
           actionProgress: sample.actionProgress, actionTs: sample.actionTs, showNames: p.settings.showNames, nowMs,
-          stationScale: p.settings.stationScale, lineWidth: p.settings.lineWidth,
+          stationScale: p.settings.stationScale, lineWidth: p.settings.lineWidth, nameScale: p.settings.nameScale,
         }, p.state);
       }
 

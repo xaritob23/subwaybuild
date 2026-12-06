@@ -3,8 +3,8 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import type { AppState, ClosureSegment, LatLng, Line } from '../types';
 import {
-  HEAD_ID, lineElementarySegments, lineLinksAt, lineStyleAt, sameClosureSegment, stationClosedAt, TAIL_ID,
-  stationNameAt, stationPositionAt, stationVisibleAt, transferStartedAt, validStationMoves, wrapLatLng,
+  HEAD_ID, lineEffectiveDate, lineElementarySegments, lineLinksAt, lineStyleAt, sameClosureSegment, stationClosedAt, TAIL_ID,
+  stationNameAt, stationPositionAt, stationVisibleAt, transferClosedAt, transferStartedAt, validStationMoves, waypointVisibleAt, wrapLatLng,
 } from '../geo';
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
 
@@ -228,6 +228,9 @@ export default function MapView(props: MapViewProps) {
     group.clearLayers();
     Object.values(props.state.lines).forEach((base) => {
       if (base.nodes.length < 2) return;
+      const opening = lineEffectiveDate(base, props.state);
+      // Before the line opens neither its stations nor the waypoint silhouette exist on the map.
+      if (opening !== null && opening > t) return;
       const line = { ...base, ...lineStyleAt(base, t) };
       const active = line.id === props.activeLineId;
       lineLinksAt(base, props.state, t).forEach((link) => {
@@ -248,7 +251,11 @@ export default function MapView(props: MapViewProps) {
       const s1 = props.state.stations[tr.a];
       const s2 = props.state.stations[tr.b];
       if (!s1 || !s2) return;
-      transferLayers.current.push(L.polyline([stationPositionAt(s1, t), stationPositionAt(s2, t)], { color: col, weight: 4, opacity: 0.9, lineCap: 'round', interactive: false }).addTo(map));
+      const closed = transferClosedAt(tr, props.state, t) || stationClosedAt(tr.a, props.state, t) || stationClosedAt(tr.b, props.state, t);
+      transferLayers.current.push(L.polyline([stationPositionAt(s1, t), stationPositionAt(s2, t)], {
+        color: closed ? '#8a8f98' : col, weight: 4, opacity: closed ? 0.55 : 0.9,
+        dashArray: closed ? '2 7' : undefined, lineCap: 'round', interactive: false,
+      }).addTo(map));
     });
   }, [props.state, props.activeLineId, props.dark, props.simT]);
 
@@ -265,6 +272,8 @@ export default function MapView(props: MapViewProps) {
     group.clearLayers();
     const selected = props.closureSelection.segments;
     Object.values(props.state.lines).forEach((line) => {
+      const opening = lineEffectiveDate(line, props.state);
+      if (opening !== null && opening > props.simT) return;
       const circular = Boolean(line.circular && line.nodes.filter((n) => n.type === 'station').length >= 3);
       lineElementarySegments(line, props.state).forEach((seg) => {
         const isSelected = selected.some((s) => sameClosureSegment(s, seg, circular));
@@ -286,7 +295,7 @@ export default function MapView(props: MapViewProps) {
         });
       });
     });
-  }, [props.state, props.closureSelection]);
+  }, [props.state, props.closureSelection, props.simT]);
 
   // ---- station markers ----
   useEffect(() => {
@@ -406,13 +415,17 @@ export default function MapView(props: MapViewProps) {
           m.addTo(map);
           wpMarkers.current.set(n.id, m);
         }
+        const present = waypointVisibleAt(n, props.simT);
+        const appears = n.events[0]?.date;
         const dot = m.getElement()?.firstElementChild as HTMLElement | undefined;
         if (dot) {
           dot.className = 'wpt' + (moved ? ' wpt-moved' : '') + (sel ? ' sel' : '');
           dot.style.borderColor = moved ? line.bg : '#777';
+          dot.style.opacity = present ? '' : '0.4'; // not built yet on the Timeline date
         }
         if (draggedMarker.current !== m && !m.getLatLng().equals(n.latlng)) m.setLatLng(n.latlng);
-        m.setTooltipContent(moved ? `Waypoint · ${n.events.length - 1} route change${n.events.length > 2 ? 's' : ''} (click to edit)` : 'Waypoint (drag to move, click for route history)');
+        const base = moved ? `Waypoint · ${n.events.length - 1} route change${n.events.length > 2 ? 's' : ''} (click to edit)` : 'Waypoint (drag to move, click for route history)';
+        m.setTooltipContent(appears ? `${base} · appears ${appears}${present ? '' : ' (not yet)'}` : base);
         if (sel && moved) {
           wpHistoryLayer.current = L.polyline(n.events.map((ev) => ev.latlng), { color: line.bg, weight: 3, opacity: 0.75, dashArray: '5 5', interactive: false }).addTo(map);
         }
@@ -421,7 +434,7 @@ export default function MapView(props: MapViewProps) {
     Array.from(wpMarkers.current.entries()).forEach(([id, m]) => {
       if (!seen.has(id)) { map.removeLayer(m); wpMarkers.current.delete(id); }
     });
-  }, [props.state, props.activeLineId, props.selectedWaypointId, props.closureSelection]);
+  }, [props.state, props.activeLineId, props.selectedWaypointId, props.closureSelection, props.simT]);
 
   return <div ref={divRef} className="absolute inset-0" />;
 }

@@ -50,6 +50,7 @@ export interface PanelProps {
   onDeleteStationMove: (stationId: string, moveId: string) => void;
   onUpdateStopDate: (lineId: string, stationId: string, date: string | null) => void;
   onUpdateTransferDate: (id: string, date: string | null) => void;
+  onUpdateTransferClosure: (id: string, patch: { closeDate?: string | null; reopenDate?: string | null }) => void;
   onAddStationToActiveLine: (sid: string) => void;
   onDeleteStation: (id: string) => void;
   onFocusStation: (id: string) => void;
@@ -528,11 +529,30 @@ export default function Panel(props: PanelProps) {
                         )}
                       </div>
                     )}
-                    {stationTransfers.map((transfer) => (
-                      <label key={transfer.id} className="block text-[10px] text-[var(--text-2)]">Passage to {state.stations[transfer.a === selStation.id ? transfer.b : transfer.a]?.name}
-                        <input type="date" className={inputCls + ' mt-0.5'} value={transfer.openDate ?? ''} onChange={(e) => props.onUpdateTransferDate(transfer.id, e.target.value || null)} />
-                      </label>
-                    ))}
+                    {stationTransfers.map((transfer) => {
+                      const other = state.stations[transfer.a === selStation.id ? transfer.b : transfer.a];
+                      const invalid = Boolean(transfer.closeDate && transfer.reopenDate && !readClosurePeriod(transfer));
+                      return (
+                        <div key={transfer.id} className="space-y-1 rounded border border-[var(--border)] bg-[var(--panel)] p-2">
+                          <label className="block text-[10px] text-[var(--text-2)]">Passage to {other ? stationNameAt(other) : 'station'} — opening date
+                            <input type="date" aria-label={`Passage to ${other?.name ?? 'station'} opening date`} className={inputCls + ' mt-0.5'} value={transfer.openDate ?? ''} onChange={(e) => props.onUpdateTransferDate(transfer.id, e.target.value || null)} />
+                          </label>
+                          <div className="grid grid-cols-2 gap-2">
+                            <label className="min-w-0 text-[10px] text-[var(--text-2)]">Closing date
+                              <input type="date" aria-label={`Passage to ${other?.name ?? 'station'} closing date`} className={inputCls + ' mt-0.5'} value={transfer.closeDate ?? ''}
+                                onChange={(e) => props.onUpdateTransferClosure(transfer.id, { closeDate: e.target.value || null, reopenDate: e.target.value ? transfer.reopenDate : null })} />
+                            </label>
+                            <label className="min-w-0 text-[10px] text-[var(--text-2)]">Reopening date
+                              <input type="date" aria-label={`Passage to ${other?.name ?? 'station'} reopening date`} className={inputCls + ' mt-0.5'} disabled={!transfer.closeDate} value={transfer.reopenDate ?? ''}
+                                onChange={(e) => props.onUpdateTransferClosure(transfer.id, { reopenDate: e.target.value || null })} />
+                            </label>
+                          </div>
+                          <p className={'text-[10px] ' + (invalid ? 'text-[var(--danger)]' : 'text-[var(--text-2)]')}>
+                            {invalid ? 'Reopening must be after closing.' : 'Blank closing = passage always open after opening. Blank reopening = permanent closure.'}
+                          </p>
+                        </div>
+                      );
+                    })}
                   </div>
                 </details>
               )}
@@ -560,7 +580,7 @@ export default function Panel(props: PanelProps) {
             <div className="space-y-1.5">
               {selWaypoint.wp.events.map((ev, idx) => (
                 <div key={idx} className="flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--panel)] px-2 py-1">
-                  <span className="w-14 flex-shrink-0 text-[10px] font-semibold text-[var(--text-2)]">{idx === 0 ? 'Initial' : `Move #${idx}`}</span>
+                  <span className="w-14 flex-shrink-0 text-[10px] font-semibold text-[var(--text-2)]" title={idx === 0 ? 'Date this waypoint appears (blank = from the start)' : undefined}>{idx === 0 ? 'Appears' : `Move #${idx}`}</span>
                   <input type="date" aria-label={`Waypoint keyframe ${idx + 1} date`} value={ev.date ?? ''}
                     className="min-w-0 flex-1 rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
                     onChange={(e) => props.onUpdateWaypointEventDate(selWaypoint!.line.id, selWaypoint!.wp.id, idx, e.target.value || null)} />

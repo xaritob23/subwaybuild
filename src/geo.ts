@@ -307,6 +307,28 @@ export function wpPositionAt(wp: WaypointNode, t: number, activeMoveTs?: number 
   return es[idx].latlng;
 }
 
+/** Date a waypoint appears on the map (its first keyframe); null = from the line's start. */
+export function waypointAppearTs(wp: WaypointNode): number | null {
+  return parseDate(wp.events?.[0]?.date ?? null);
+}
+export function waypointVisibleAt(wp: WaypointNode, t: number): boolean {
+  const d = waypointAppearTs(wp);
+  return d === null || d <= t;
+}
+
+/**
+ * Node index range drawn around in-service stations [first..last]. Waypoint runs that hang
+ * beyond them (an open end, or track toward a station that is not open yet) grow outward only
+ * while each waypoint has already appeared — so track is never shown before its own date.
+ */
+export function hangingRange(nodes: LineNode[], first: number, last: number, t: number): [number, number] {
+  let s = first;
+  let e = last;
+  while (s > 0 && nodes[s - 1].type === 'waypoint' && waypointVisibleAt(nodes[s - 1] as WaypointNode, t)) s--;
+  while (e + 1 < nodes.length && nodes[e + 1].type === 'waypoint' && waypointVisibleAt(nodes[e + 1] as WaypointNode, t)) e++;
+  return [s, e];
+}
+
 export function nodePos(n: LineNode, state: AppState, t?: number): LatLng | null {
   if (n.type === 'station') {
     const st = state.stations[n.id];
@@ -446,6 +468,11 @@ export function transferEffectiveDate(tr: Transfer, state: AppState): Opening {
 export function transferStartedAt(tr: Transfer, state: AppState, time: number): boolean {
   const opening = transferEffectiveDate(tr, state);
   return (opening === null || opening <= time) && stationVisibleAt(tr.a, state, time) && stationVisibleAt(tr.b, state, time);
+}
+
+/** A transfer passage can be closed independently of its two stations. */
+export function transferClosedAt(tr: Transfer, state: AppState, time: number): boolean {
+  return transferStartedAt(tr, state, time) && closureActiveAt(tr, time);
 }
 
 // ---------- closures ----------
@@ -617,8 +644,26 @@ export function lineElementarySegments(line: Line, state: AppState): DrawableSeg
  * Track links of a line as they exist on date `t` (editor view): only stations already in service,
  * positions at `t`, cut links skipped. `closed` marks links inside a closure active at `t`.
  */
+/**
+ * Nodes of a line that exist on date `t`: stations in service, waypoints between them, and
+ * hanging waypoint runs that have already appeared (each waypoint has its own appearance date).
+ */
+export function linePresentNodes(line: Line, state: AppState, t: number): LineNode[] {
+  const all = expandedNodes(line, state);
+  const started = (n: LineNode) => n.type === 'station' && stopStartedAt(line.id, n.id, state, t);
+  const openIdx = all.flatMap((n, i) => (started(n) ? [i] : []));
+  if (!openIdx.length) {
+    // a pure waypoint drawing (no stations at all) shows the waypoints that already exist
+    if (all.some((n) => n.type === 'station')) return [];
+    return all.filter((n) => n.type === 'waypoint' && waypointVisibleAt(n, t));
+  }
+  if (line.circular) return all.filter((n) => n.type === 'waypoint' || started(n));
+  const [s, e] = hangingRange(all, openIdx[0], openIdx[openIdx.length - 1], t);
+  return all.slice(s, e + 1).filter((n) => n.type === 'waypoint' || started(n));
+}
+
 export function lineLinksAt(line: Line, state: AppState, t: number): { key: string; pts: LatLng[]; closed: boolean }[] {
-  const nodes = expandedNodes(line, state).filter((n) => n.type === 'waypoint' || stopStartedAt(line.id, n.id, state, t));
+  const nodes = linePresentNodes(line, state, t);
   if (nodes.length < 2) return [];
   const stIdx: number[] = [];
   nodes.forEach((n, i) => { if (n.type === 'station') stIdx.push(i); });
@@ -1001,6 +1046,43 @@ export function deriveEvents(state: AppState): MapEvent[] {
         points: pointsAt(nodes, time), highlightPts: [nodePos({ type: 'station', id: from.id }, state, time) ?? from.latlng, nodePos({ type: 'station', id: to.id }, state, time) ?? to.latlng],
       }));
     }
+    // Track extensions: waypoint runs that appear on their own date (after the neighbouring
+    // station is already open) get a beat, so the stripe grows exactly then — not earlier.
+    if (!l.circular) {
+      const lineOpen = lineEffectiveDate(l, state);
+      const stationStarts = new Set<number>();
+      l.nodes.forEach((n) => {
+        if (n.type !== 'station') return;
+        const s = stopEffectiveStart(l.id, n.id, state);
+        if (s !== null) stationStarts.add(s);
+      });
+      const wpDates = new Set<number>();
+      l.nodes.forEach((n) => {
+        if (n.type !== 'waypoint') return;
+        const d = waypointAppearTs(n);
+        if (d !== null) wpDates.add(d);
+      });
+      for (const t0 of wpDates) {
+        if (lineOpen !== null && t0 <= lineOpen) continue;
+        if (stationStarts.has(t0)) continue; // that station's opening beat already grows the track
+        const before = new Set(linePresentNodes(l, state, t0 - 1).filter((n) => n.type === 'waypoint').map((n) => n.id));
+        const now = linePresentNodes(l, state, t0);
+        const fresh = now.flatMap((n, i) => (n.type === 'waypoint' && !before.has(n.id) ? [i] : []));
+        if (!fresh.length) continue;
+        const pts: LatLng[] = [];
+        fresh.forEach((i) => [i - 1, i, i + 1].forEach((k) => {
+          const p = now[k] ? nodePos(now[k], state, t0) : null;
+          if (p) pts.push(p);
+        }));
+        const id = lineIdentityAt(l, t0);
+        evs.push({
+          id: `ev_track_${l.id}_${t0}`, date: isoDate(t0), ts: t0, kind: 'line',
+          title: `Line ${id.label}: track extended`, detail: id.displayName,
+          latlng: centroid(pts), focusPoints: pts, highlightPts: [], lineId: l.id, color: lineStyleAt(l, t0).bg,
+        });
+      }
+    }
+
     l.nodes.forEach((n) => {
       if (n.type !== 'waypoint' || !Array.isArray(n.events)) return;
       n.events.forEach((e, i) => {
@@ -1093,12 +1175,23 @@ export function deriveEvents(state: AppState): MapEvent[] {
   for (const tr of Object.values(state.transfers ?? {})) {
     const a = state.stations[tr.a];
     const b = state.stations[tr.b];
+    if (!a || !b) continue;
     const time = transferEffectiveDate(tr, state);
-    if (!a || !b || time === null) continue;
-    const pa = stationPositionAt(a, time);
-    const pb = stationPositionAt(b, time);
-    evs.push({ id: `ev_transfer_${tr.id}`, date: isoDate(time), ts: time, kind: 'transfer', title: `${stationNameAt(a, time)} to ${stationNameAt(b, time)}`,
-      detail: 'Transfer passage opens', latlng: centroid([pa, pb]), focusPoints: [pa, pb], highlightPts: [pa, pb], color: '#465764' });
+    if (time !== null) {
+      const pa = stationPositionAt(a, time);
+      const pb = stationPositionAt(b, time);
+      evs.push({ id: `ev_transfer_${tr.id}`, date: isoDate(time), ts: time, kind: 'transfer', title: `${stationNameAt(a, time)} to ${stationNameAt(b, time)}`,
+        detail: 'Transfer passage opens', latlng: centroid([pa, pb]), focusPoints: [pa, pb], highlightPts: [pa, pb], color: '#465764' });
+    }
+    // Passage closing/reopening is its own dated event, independent of station closures.
+    appendClosureEvents(evs, tr, (when) => {
+      const pa = stationPositionAt(a, when);
+      const pb = stationPositionAt(b, when);
+      return {
+        id: `transfer_${tr.id}`, title: `${stationNameAt(a, when)} to ${stationNameAt(b, when)}`,
+        detail: 'Transfer passage', color: '#465764', points: [pa, pb], highlightPts: [pa, pb],
+      };
+    });
   }
 
   // "Note" events: on their date the camera surveys the whole system (see timeline.ts).

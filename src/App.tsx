@@ -60,6 +60,7 @@ function cleanSettings(raw: unknown, legacyAppearance?: unknown): PlayerSettings
   return {
     stationScale: cleanAppearance(r.stationScale ?? ap.stationScale, 1),
     lineWidth: cleanAppearance(r.lineWidth ?? ap.lineWidth, 1),
+    nameScale: cleanAppearance(r.nameScale, 1),
     showMapBg: typeof r.showMapBg === 'boolean' ? r.showMapBg : DEFAULT_PLAYER_SETTINGS.showMapBg,
     showNames: typeof r.showNames === 'boolean' ? r.showNames : DEFAULT_PLAYER_SETTINGS.showNames,
     showLegend: typeof r.showLegend === 'boolean' ? r.showLegend : DEFAULT_PLAYER_SETTINGS.showLegend,
@@ -389,6 +390,12 @@ export default function App() {
       return transfer ? { ...p, transfers: { ...p.transfers, [id]: { ...transfer, openDate } } } : p;
     });
   };
+  const updateTransferClosure = (id: string, patch: { closeDate?: string | null; reopenDate?: string | null }) => {
+    setState((p) => {
+      const transfer = p.transfers?.[id];
+      return transfer ? { ...p, transfers: { ...p.transfers, [id]: { ...transfer, ...patch } } } : p;
+    });
+  };
   const deleteStation = (id: string) => {
     setState((p) => {
       const stations = { ...p.stations };
@@ -679,7 +686,7 @@ export default function App() {
 
   const saveToFile = () => {
     const data = {
-      version: 31,
+      version: 33,
       savedAt: new Date().toISOString(),
       stations: state.stations, lines: state.lines, transfers: state.transfers ?? {}, closures: state.closures ?? {}, notes: state.notes ?? {},
       playerSettings: settings,
@@ -833,7 +840,10 @@ export default function App() {
           if (!t || typeof t.a !== 'string' || typeof t.b !== 'string') return;
           if (t.a === t.b || !stations[t.a] || !stations[t.b]) return;
           const id = typeof t.id === 'string' && t.id ? t.id : genId();
-          transfers[id] = { id, a: t.a, b: t.b, openDate: typeof t.openDate === 'string' && t.openDate ? t.openDate : undefined };
+          transfers[id] = {
+            id, a: t.a, b: t.b, openDate: typeof t.openDate === 'string' && t.openDate ? t.openDate : undefined,
+            closeDate: dateOrNull(t.closeDate), reopenDate: dateOrNull(t.reopenDate),
+          };
         });
 
         // 4. Closures
@@ -993,7 +1003,7 @@ export default function App() {
         onUpdateStation={updateStation}
         onAddStationRename={addStationRename} onUpdateStationRename={updateStationRename} onDeleteStationRename={deleteStationRename}
         onUpdateStationMoveDate={updateStationMoveDate} onDeleteStationMove={deleteStationMove}
-        onUpdateStopDate={updateStopDate} onUpdateTransferDate={updateTransferDate}
+        onUpdateStopDate={updateStopDate} onUpdateTransferDate={updateTransferDate} onUpdateTransferClosure={updateTransferClosure}
         onAddStationToActiveLine={addStationToActiveLine}
         onDeleteStation={deleteStation} onFocusStation={focusStation}
         onStartClosurePick={startClosurePick} onEditClosure={editClosure} onUpdateClosureDraft={setClosureDraft}
