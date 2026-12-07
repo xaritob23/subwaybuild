@@ -143,6 +143,15 @@ export interface PlayerSettings {
   showMapBg: boolean;
   showNames: boolean;
   showLegend: boolean;
+  /** Line number drawn as plain digits above the track. */
+  showLineNumbers: boolean;
+  /**
+   * Camera on beats where track opens: 'follow' travels with the running opening point,
+   * 'frame' shows the whole new section at once.
+   */
+  cameraMode: 'follow' | 'frame';
+  /** How long new track takes to draw (1 = default pace, 2 = twice as slow). */
+  growthSpeed: number;
   /** Animation playback speed multiplier (1 = normal). Custom values allowed. */
   playbackSpeed: number;
   /** Video output */
@@ -168,6 +177,9 @@ export const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   showMapBg: true,
   showNames: true,
   showLegend: true,
+  showLineNumbers: true,
+  cameraMode: 'follow',
+  growthSpeed: 1,
   playbackSpeed: 1,
   videoFormat: 'mp4',
   videoQuality: '1080p',

@@ -1,13 +1,14 @@
 import type { AppState, LatLng, Line } from '../types';
 import {
-  catmullRom, closureActiveAt, fmtDate, HEAD_ID, interchangeStartedAt, lineClosureState, lineEffectiveDate, TAIL_ID,
+  catmullRom, closureActiveAt, fmtDate, HEAD_ID, interchangeStartedAt, lineClosureState, TAIL_ID,
   lineIdentityAt, linesOfStation, parseDate, projectLL, slicePolyline, stationClosedAt, styledLineAt,
   stationClosureOpacity, stationEffectiveDate, stationNameAt, stationPositionAt,
-  stationRelocatedAt, stationRenamedAt, stationVanishedAt, stationVisibleAt, stopStartedAt,
-  hangingRange, lineNodesAt, lineStyleAt, retiredTracesAt, transferClosedAt, transferStartedAt, wpPositionAt, STEPS,
+  stationRelocatedAt, stationRenamedAt, stationVanishedAt, stationVisibleAt,
+  lineStyleAt, retiredTracesAt, transferClosedAt, transferStartedAt, wpPositionAt,
 } from '../geo';
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
 import type { TimelineBeat, View } from './timeline';
+import { lineTrackAt } from './track';
 
 export interface DrawOpts {
   w: number;
@@ -28,6 +29,12 @@ export interface DrawOpts {
   lineWidth: number;
   /** Multiplier for station name labels (1 = default size). */
   nameScale: number;
+  /** Draw the line number as plain digits above the track. */
+  showLineNumbers: boolean;
+  /** Eased progress of track growth (defaults to ease-out of `actionProgress`); the follow camera supplies a steadier pace. */
+  actionEase?: number;
+  /** Duration of the current beat's action in ms (keeps station pop-ins brisk on long runs). */
+  actionMs?: number;
 }
 
 const CLOSED_GREY = '#8a8f98';
@@ -217,8 +224,10 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   const zoomScale = Math.max(0.65, Math.min(1.55, Math.pow(2, view.zoom - 12.2) * 0.75 + 0.45));
   const trackWidth = BASE_TRACK_WIDTH * zoomScale * lineWidth;
   const stationRadius = BASE_STATION_RADIUS * zoomScale * stationScale;
-  const easedAction = easeOutCubic(actionProgress);
+  const easedAction = o.actionEase ?? easeOutCubic(actionProgress);
   const inAction = actionTs !== null && actionProgress < 1;
+  // Station pop-ins last the same real time whether the run takes 0.75 s or several seconds.
+  const popScale = Math.min(1, 750 / Math.max(750, o.actionMs ?? 750));
 
   const strokePaths = (paths: Px[][], color: string, alpha: number, width: number) => {
     if (!paths.length || alpha <= 0.005) return;
@@ -234,7 +243,8 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   };
 
   // ---- 2. Lines: plain stroke (no glow / highlight halo) ----
-  const midBadges: { line: Line; pt: Px; closed: boolean; traceOpacity: number }[] = [];
+  /** Line numbers: anchor point on the track plus the unit normal pointing to its upper side. */
+  const midBadges: { line: Line; pt: Px; nx: number; ny: number; closed: boolean; traceOpacity: number }[] = [];
   const legendRows: LegendRow[] = [];
   let activeLineCount = 0;
   /**
@@ -246,21 +256,10 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   Object.values(state.lines).forEach((baseLine) => {
     // colours (and badge/title below) follow the rename history at this moment
     const line = styledLineAt(baseLine, simT);
-    const opening = lineEffectiveDate(line, state);
-    if (opening !== null && simT < opening) return;
-    // Retired waypoints (an open end closed for good after the line was continued) are not part
-    // of the line any more; not-yet-appeared hanging waypoints are not built yet.
-    const validNodes = lineNodesAt(line, state, simT);
-    const allStIdx: number[] = [];
-    const visStIdx: number[] = []; // stations already in service (incl. closed later)
-    validNodes.forEach((n, idx) => {
-      if (n.type === 'station') {
-        allStIdx.push(idx);
-        if (stopStartedAt(line.id, n.id, state, simT)) visStIdx.push(idx);
-      }
-    });
-    // One open station plus already-appeared waypoints is enough: the waypoint run is the line.
-    if (visStIdx.length < 1) return;
+    // Track geometry is shared with the camera (follow mode), so both agree on where the tip is.
+    const track = lineTrackAt(line, state, simT, actionTs, actionProgress);
+    if (!track) return;
+    const { validNodes, visStIdx, startIdx, endIdx, closedLoop, sliceStart, sliceEnd, subNodes, stepMul, prevVisible, fullPath, maxVert, origin } = track;
 
     const closures = lineClosureState(line, state, simT);
     if (closures.wholeLineVanished) return;
@@ -275,17 +274,6 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       if (lineClosed || stationClosedAt(sid, state, simT)) closedCount++;
       else openCount++;
     });
-    const startIdx = visStIdx[0];
-    const endIdx = visStIdx[visStIdx.length - 1];
-    const allEndsVisible = allStIdx.length >= 3 && startIdx === allStIdx[0] && endIdx === allStIdx[allStIdx.length - 1];
-    const closedLoop = Boolean(line.circular && visStIdx.length >= 3 && allEndsVisible);
-    // Waypoint runs hanging off the visible stations (open ends, or track toward a station that is
-    // not open yet) are drawn only once each waypoint has appeared — on its own date.
-    const [sliceStart, sliceEnd] = closedLoop ? [startIdx, endIdx] : hangingRange(validNodes, startIdx, endIdx, simT);
-    if (visStIdx.length < 2 && sliceStart === sliceEnd) return; // a lone station, no track yet
-    const subNodes = closedLoop ? [...validNodes.slice(startIdx), ...validNodes.slice(0, startIdx)] : validNodes.slice(sliceStart, sliceEnd + 1);
-    const stepMul = line.smooth ? STEPS : 1;
-    const prevVisible = inAction ? allStIdx.filter((idx) => stopStartedAt(line.id, sidAt(idx), state, actionTs - 1)) : visStIdx;
 
     const posOf = (n: (typeof subNodes)[number], time: number) =>
       n.type === 'station' ? stationPositionAt(state.stations[n.id], time) : wpPositionAt(n, time);
@@ -311,36 +299,16 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       }
     }
 
-    const curPts = subNodes.map((d) =>
-      d.type === 'station' ? stationPositionAt(state.stations[d.id], simT, actionTs, actionProgress) : wpPositionAt(d, simT, actionTs, actionProgress),
-    );
-    const fullPath = line.smooth ? catmullRom(curPts, closedLoop) : closedLoop ? [...curPts, curPts[0]] : curPts;
-    const maxVert = fullPath.length - 1;
     let drawFrom = 0;
     let drawTo = maxVert;
     // Where the growing tip starts on this beat (vertex index); tipSpan = how far it still travels.
-    const origin = closedLoop ? startIdx : sliceStart;
     let tipFrom = 0;
     let tipSpan = 0;
     let headFrom = 0;
     if (inAction && actionTs !== null) {
-      // What was already drawn right before this beat (stations AND appeared waypoints);
-      // the stripe grows only from there, so nothing shows up ahead of its date.
-      let oldStart = 0;
-      let oldEnd = 0;
-      if (prevVisible.length) {
-        const prevStart = prevVisible[0];
-        const prevEnd = prevVisible[prevVisible.length - 1];
-        if (closedLoop) {
-          const looped = prevVisible.length >= 3 && prevStart === startIdx && prevEnd === endIdx;
-          oldStart = (prevStart - origin) * stepMul;
-          oldEnd = looped ? maxVert : (prevEnd - origin) * stepMul;
-        } else {
-          const [ps, pe] = hangingRange(validNodes, prevStart, prevEnd, actionTs - 1);
-          oldStart = (Math.max(ps, sliceStart) - origin) * stepMul;
-          oldEnd = (Math.min(pe, sliceEnd) - origin) * stepMul;
-        }
-      }
+      // The stripe grows only from what was already drawn right before this beat
+      // (track.oldStart..oldEnd), so nothing shows up ahead of its date.
+      const { oldStart, oldEnd } = track;
       drawFrom = oldStart * (1 - easedAction);
       drawTo = oldEnd + (maxVert - oldEnd) * easedAction;
       tipFrom = oldEnd;
@@ -482,8 +450,15 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
         const a = path[Math.floor(mid)];
         const b = path[Math.ceil(mid)];
         const pt = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        // Normal of the track here, turned toward the top of the screen (to the right for a vertical track).
+        const t0 = path[Math.max(0, Math.floor(mid) - 1)];
+        const t1 = path[Math.min(path.length - 1, Math.ceil(mid) + 1)];
+        const tLen = Math.hypot(t1.x - t0.x, t1.y - t0.y);
+        let nx = tLen > 1e-6 ? (t1.y - t0.y) / tLen : 0;
+        let ny = tLen > 1e-6 ? -(t1.x - t0.x) / tLen : -1;
+        if (ny > 1e-6 || (Math.abs(ny) <= 1e-6 && nx < 0)) { nx = -nx; ny = -ny; }
         const badgeTrace = hasOpenTrack ? 1 : Math.max(0, ...tracks.filter((t) => t.closed).map((t) => t.traceOpacity));
-        if (badgeTrace > 0.01 && onScreen(pt, 60)) midBadges.push({ line, pt, closed: !hasOpenTrack, traceOpacity: badgeTrace });
+        if (badgeTrace > 0.01 && onScreen(pt, 60)) midBadges.push({ line, pt, nx, ny, closed: !hasOpenTrack, traceOpacity: badgeTrace });
       }
     }
 
@@ -531,24 +506,29 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     ctx.globalAlpha = 1;
   });
 
-  // ---- 4. Line badges ----
-  midBadges.forEach(({ line, pt, closed, traceOpacity }) => {
-    const r = 13.5 * zoomScale * Math.max(0.85, Math.min(1.25, Math.sqrt(lineWidth)));
-    ctx.globalAlpha = closed ? 0.55 * traceOpacity : 1;
-    ctx.beginPath();
-    ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
-    ctx.fillStyle = closed ? CLOSED_GREY : line.bg;
-    ctx.fill();
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = dark ? 'rgba(255,255,255,0.88)' : 'rgba(255,255,255,0.95)';
-    ctx.stroke();
-    ctx.font = `700 ${Math.max(9, Math.round(11.5 * zoomScale * Math.max(0.85, Math.min(1.25, Math.sqrt(lineWidth)))))}px system-ui, sans-serif`;
+  // ---- 4. Line numbers: plain digits in the line's colour, set just above the track ----
+  if (o.showLineNumbers && midBadges.length) {
+    const numPx = Math.max(10, Math.round(14.5 * zoomScale * Math.max(0.85, Math.min(1.25, Math.sqrt(lineWidth)))));
+    ctx.save();
+    ctx.font = `800 ${numPx}px system-ui, sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillStyle = closed ? '#fff' : line.fg;
-    ctx.fillText(lineIdentityAt(line, simT).label, pt.x, pt.y + 0.5);
-    ctx.globalAlpha = 1;
-  });
+    ctx.lineJoin = 'round';
+    midBadges.forEach(({ line, pt, nx, ny, closed, traceOpacity }) => {
+      const label = lineIdentityAt(line, simT).label;
+      // clear the track: half its width, a small gap, then half of the text box along the normal
+      const off = trackWidth / 2 + 4 + Math.abs(nx) * (ctx.measureText(label).width / 2) + Math.abs(ny) * (numPx * 0.5);
+      const x = pt.x + nx * off;
+      const y = pt.y + ny * off;
+      ctx.globalAlpha = closed ? 0.6 * traceOpacity : 1;
+      ctx.strokeStyle = dark ? 'rgba(20,22,25,0.92)' : 'rgba(255,255,255,0.95)';
+      ctx.lineWidth = 4;
+      ctx.strokeText(label, x, y);
+      ctx.fillStyle = closed ? CLOSED_GREY : line.bg;
+      ctx.fillText(label, x, y);
+    });
+    ctx.restore();
+  }
 
   // ---- 5. Stations ----
   const drawn: {
@@ -569,7 +549,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const reveal = stationReveal.get(st.id);
     let revealScale: number | null = null;
     if (reveal !== undefined && actionProgress < 1) {
-      const win = Math.max(0.08, Math.min(0.3, 1 - reveal));
+      const win = Math.max(0.012, Math.max(0.08, Math.min(0.3, 1 - reveal)) * popScale);
       const local = (easedAction - reveal) / win;
       if (local <= 0) return;
       revealScale = Math.max(0.05, easeOutBack(Math.min(1, local)));

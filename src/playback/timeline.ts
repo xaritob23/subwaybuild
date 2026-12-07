@@ -3,11 +3,24 @@ import {
   allPoints, boundsCenter, boundsOfPoints, DAY, deriveEvents, fitZoom, lineIdentityAt,
   maxClosureVanishDate, nodePos, projectLL, stopStartedAt, unprojectLL,
 } from '../geo';
+import { growthRunsAt, pointAlong } from './track';
 
 export interface View {
   lat: number;
   lng: number;
   zoom: number;
+}
+
+/** Follow camera: rides the running opening point along `pts` (in run order) at a fixed zoom. */
+export interface FollowTrack {
+  pts: LatLng[];
+  zoom: number;
+  /** Camera sits this far ahead of the tip (fraction of the run) — near it, never exactly on it. */
+  lead: number;
+  /** Fraction of the run over which the camera eases into its final position at the end. */
+  settle: number;
+  /** The tip starts this far into the run (fraction) — the camera already sits ahead of it. */
+  startLead: number;
 }
 
 export interface TimelineBeat {
@@ -24,6 +37,10 @@ export interface TimelineBeat {
   highlightPts: LatLng[];
   /** Camera target framing this beat */
   view: View;
+  /** Duration of the arrival action (track growth, station pops, morphs), ms. */
+  actionMs: number;
+  /** Set when the camera travels with the opening point on this beat (null = framed `view`). */
+  follow: FollowTrack | null;
   holdStartMs: number;
   holdEndMs: number;
 }
@@ -39,6 +56,13 @@ export interface BuiltTimeline {
   outroHoldMs: number;
 }
 
+export interface TimelineOptions {
+  /** Camera travels with the running opening point instead of framing the whole new section. */
+  follow?: boolean;
+  /** Multiplier for how long new track takes to draw (1 = default pace, 2 = twice as slow). */
+  growthSpeed?: number;
+}
+
 export interface TimelineSample {
   uMs: number;
   simT: number;
@@ -48,6 +72,8 @@ export interface TimelineSample {
   focusAlpha: number;
   /** 0..1 progress of the beat's arrival action (station pop, track growth, morph, glide) */
   actionProgress: number;
+  /** Eased progress of track growth: where the opening point is along its run (0..1). */
+  actionEase: number;
   actionTs: number | null;
 }
 
@@ -58,8 +84,21 @@ const ACTION_MS = 750;
 const HOLD_MS = 2350;
 const OUTRO_FLY_MS = 1400;
 const OUTRO_HOLD_MS = 1100;
+/** Follow camera: average on-screen pace of the opening point, and the limits of one run. */
+const FOLLOW_PX_PER_MS = 0.42;
+const FOLLOW_MIN_MS = 1000;
 
 const easeInOutCubic = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+const easeOutCubic = (t: number) => 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
+/** Steady run with a short soft start and stop — the pace of the opening point the camera follows. */
+function easeRun(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  const r = 0.18;
+  const v = 1 / (1 - r);
+  if (c < r) return (v * c * c) / (2 * r);
+  if (c <= 1 - r) return v * (c - r / 2);
+  return 1 - (v * (1 - c) * (1 - c)) / (2 * r);
+}
 
 export function computeOverviewView(state: AppState, w: number, h: number): View {
   const b = boundsOfPoints(allPoints(state));
@@ -166,7 +205,68 @@ function flyDurationMs(from: View, to: View): number {
   return Math.round(Math.max(1050, Math.min(1750, 950 + distPx * 0.45)));
 }
 
-export function buildTimeline(state: AppState, w: number, h: number): BuiltTimeline {
+/** Length of a path in pixels at the reference zoom. */
+function pathLenRef(pts: LatLng[]): number {
+  let len = 0;
+  let prev = projectLL(pts[0], Z_REF);
+  for (let i = 1; i < pts.length; i++) {
+    const p = projectLL(pts[i], Z_REF);
+    len += Math.hypot(p.x - prev.x, p.y - prev.y);
+    prev = p;
+  }
+  return len;
+}
+
+/**
+ * Follow camera for the beat dated `ts`: the longest stretch of track that grows on it.
+ * The zoom is closer than the framed view so the run reads as a journey, and the run lasts
+ * long enough for the camera to travel at a steady on-screen pace (scaled by `growthSpeed`).
+ */
+function followTrackFor(state: AppState, ts: number, view: View, overview: View, w: number, h: number, growthSpeed: number): { track: FollowTrack; actionMs: number } | null {
+  let best: { pts: LatLng[]; len: number } | null = null;
+  for (const run of growthRunsAt(state, ts)) {
+    if (run.pts.length < 2) continue;
+    const len = pathLenRef(run.pts);
+    if (!best || len > best.len) best = { pts: run.pts, len };
+  }
+  if (!best || best.len <= 1e-9) return null;
+  const wanted = Z_REF + Math.log2((Math.min(w, h) * 1.6) / best.len);
+  const lo = Math.max(view.zoom + 0.5, overview.zoom + 1.2);
+  const hi = Math.min(overview.zoom + 3.2, 16.5);
+  const zoom = Math.max(1.5, Math.min(Math.max(wanted, lo), hi));
+  const lenPx = best.len * Math.pow(2, zoom - Z_REF);
+  const actionMs = Math.round(Math.max(FOLLOW_MIN_MS, (lenPx / FOLLOW_PX_PER_MS) * growthSpeed));
+  return {
+    track: {
+      pts: best.pts, zoom,
+      // the camera stays a little ahead of the tip and eases into the final spot instead of stopping abruptly
+      lead: 0.06, settle: 0.22, startLead: 0.05,
+    },
+    actionMs,
+  };
+}
+
+/** Camera at the start of a beat's hold (where the flight toward the beat lands). */
+function camIn(b: TimelineBeat): View {
+  if (!b.follow) return b.view;
+  const p = pointAlong(b.follow.pts, b.follow.startLead);
+  return { lat: p[0], lng: p[1], zoom: b.follow.zoom };
+}
+
+/** Camera at the end of a beat's hold (used to time the flight to the next beat). */
+function camOut(b: TimelineBeat): View {
+  if (!b.follow) return b.view;
+  const p = pointAlong(b.follow.pts, 1);
+  return { lat: p[0], lng: p[1], zoom: b.follow.zoom };
+}
+
+/** View the camera actually leaves a beat from (framed beats drift in slightly during the hold). */
+function leaveView(b: TimelineBeat): View {
+  if (b.follow) return camOut(b);
+  return { lat: b.view.lat, lng: b.view.lng, zoom: Math.min(17.5, b.view.zoom + 0.12) };
+}
+
+export function buildTimeline(state: AppState, w: number, h: number, opts: TimelineOptions = {}): BuiltTimeline {
   const safeW = Math.max(320, w || 960);
   const safeH = Math.max(240, h || 600);
   const overview = computeOverviewView(state, safeW, safeH);
@@ -208,15 +308,21 @@ export function buildTimeline(state: AppState, w: number, h: number): BuiltTimel
       view = { lat: center[0], lng: center[1], zoom };
     }
     // "Note" beats (and any beat dated today) survey the whole system.
-    if (evs.some((e) => e.kind === 'note') || ts === todayTs) view = { ...overview };
-    if (index > 0) {
-      cursor += flyDurationMs(beats[index - 1].view, view);
-    }
+    const surveys = evs.some((e) => e.kind === 'note') || ts === todayTs;
+    if (surveys) view = { ...overview };
+    // Follow mode: the camera travels with the opening point; the run takes as long as its length needs.
+    const followed = opts.follow && !surveys ? followTrackFor(state, ts, view, overview, safeW, safeH, opts.growthSpeed ?? 1) : null;
+    const actionMs = followed ? followed.actionMs : ACTION_MS;
     const summary = summarizeBeat(evs, state);
-    const holdStartMs = cursor;
-    const holdEndMs = cursor + HOLD_MS;
-    cursor = holdEndMs;
-    beats.push({ id: `beat_${ts}_${index}`, index, date: evs[0].date, ts, events: evs, ...summary, highlightPts, view, holdStartMs, holdEndMs });
+    const beat: TimelineBeat = {
+      id: `beat_${ts}_${index}`, index, date: evs[0].date, ts, events: evs, ...summary, highlightPts, view,
+      actionMs, follow: followed ? followed.track : null, holdStartMs: 0, holdEndMs: 0,
+    };
+    if (index > 0) cursor += flyDurationMs(camOut(beats[index - 1]), camIn(beat));
+    beat.holdStartMs = cursor;
+    beat.holdEndMs = cursor + actionMs + (HOLD_MS - ACTION_MS);
+    cursor = beat.holdEndMs;
+    beats.push(beat);
   });
 
   // Insert a dedicated "Today" overview beat when today falls after the first
@@ -232,16 +338,16 @@ export function buildTimeline(state: AppState, w: number, h: number): BuiltTimel
       title: 'Today', detail: 'Current network', latlng: [overview.lat, overview.lng],
       highlightPts: [], color: '#0b5fd1',
     };
-    const flyIn = prev ? flyDurationMs(prev.view, overview) : 0;
+    const flyIn = prev ? flyDurationMs(camOut(prev), overview) : 0;
     const holdStartMs = (prev ? prev.holdEndMs : INTRO_HOLD_MS + INTRO_FLY_MS) + flyIn;
     const holdEndMs = holdStartMs + HOLD_MS;
     const todayBeat: TimelineBeat = {
       id: `beat_today_${todayTs}`, index: at, date: todayIso, ts: todayTs, events: [todayEvent],
       kind: 'note', title: 'Today', detail: 'Current network', color: '#0b5fd1',
-      highlightPts: [], view: { ...overview }, holdStartMs, holdEndMs,
+      highlightPts: [], view: { ...overview }, actionMs: ACTION_MS, follow: null, holdStartMs, holdEndMs,
     };
     if (next) {
-      const flyOut = flyDurationMs(overview, next.view);
+      const flyOut = flyDurationMs(overview, camIn(next));
       const shift = holdEndMs + flyOut - next.holdStartMs;
       for (let i = at; i < beats.length; i++) {
         beats[i].holdStartMs += shift;
@@ -265,7 +371,7 @@ export function buildTimeline(state: AppState, w: number, h: number): BuiltTimel
 /** Deterministic evaluation of camera, simulated date and animation progress at `uMs`. */
 export function evaluateTimeline(tl: BuiltTimeline, uMs: number, w: number, h: number): TimelineSample {
   const { beats, overview } = tl;
-  const idle: TimelineSample = { uMs: 0, simT: Date.now(), view: { ...overview }, activeBeatIdx: -1, focusBeat: null, focusAlpha: 0, actionProgress: 1, actionTs: null };
+  const idle: TimelineSample = { uMs: 0, simT: Date.now(), view: { ...overview }, activeBeatIdx: -1, focusBeat: null, focusAlpha: 0, actionProgress: 1, actionEase: 1, actionTs: null };
   if (!beats.length) return idle;
   const u = Math.max(0, Math.min(tl.totalDurationMs, uMs));
   const first = beats[0];
@@ -273,30 +379,43 @@ export function evaluateTimeline(tl: BuiltTimeline, uMs: number, w: number, h: n
 
   if (u < tl.introHoldMs) return { ...idle, uMs: u, simT: first.ts - 1000 };
   if (u < first.holdStartMs) {
-    return { ...idle, uMs: u, simT: first.ts - 1000, view: flyBetween(overview, first.view, (u - tl.introHoldMs) / Math.max(1, first.holdStartMs - tl.introHoldMs), overview.zoom, w, h) };
+    return { ...idle, uMs: u, simT: first.ts - 1000, view: flyBetween(overview, camIn(first), (u - tl.introHoldMs) / Math.max(1, first.holdStartMs - tl.introHoldMs), overview.zoom, w, h) };
   }
   for (let i = 0; i < beats.length; i++) {
     const b = beats[i];
     if (u <= b.holdEndMs) {
       const elapsed = u - b.holdStartMs;
       const remain = b.holdEndMs - u;
+      const actionProgress = Math.max(0, Math.min(1, elapsed / Math.max(1, b.actionMs)));
+      // Follow mode: a steady run the camera can ride; framed mode: the usual quick ease-out.
+      const actionEase = b.follow ? easeRun(actionProgress) : easeOutCubic(actionProgress);
+      let view: View;
+      if (b.follow) {
+        // The camera rides a little ahead of the tip and eases into the final spot at the end,
+        // instead of stopping abruptly on the last point.
+        const f = b.follow;
+        const camE = Math.min(1, actionEase * (1 + f.lead) / (1 - f.settle + f.lead));
+        const [lat, lng] = pointAlong(f.pts, camE);
+        view = { lat, lng, zoom: f.zoom };
+      } else {
+        view = { lat: b.view.lat, lng: b.view.lng, zoom: Math.min(17.5, b.view.zoom + 0.12 * (elapsed / Math.max(1, b.holdEndMs - b.holdStartMs))) };
+      }
       return {
         uMs: u, simT: b.ts, activeBeatIdx: i, focusBeat: b,
         focusAlpha: Math.max(0, Math.min(1, elapsed / 220, remain / 320)),
-        actionProgress: Math.max(0, Math.min(1, elapsed / ACTION_MS)),
+        actionProgress, actionEase,
         actionTs: b.ts,
-        view: { lat: b.view.lat, lng: b.view.lng, zoom: Math.min(17.5, b.view.zoom + 0.12 * (elapsed / Math.max(1, b.holdEndMs - b.holdStartMs))) },
+        view,
       };
     }
     const next = beats[i + 1];
     if (next && u < next.holdStartMs) {
       const p = (u - b.holdEndMs) / Math.max(1, next.holdStartMs - b.holdEndMs);
-      const from = { lat: b.view.lat, lng: b.view.lng, zoom: Math.min(17.5, b.view.zoom + 0.12) };
-      return { ...idle, uMs: u, activeBeatIdx: i, simT: Math.min(next.ts - 1, b.ts + (next.ts - b.ts) * easeInOutCubic(p)), view: flyBetween(from, next.view, p, overview.zoom, w, h) };
+      return { ...idle, uMs: u, activeBeatIdx: i, simT: Math.min(next.ts - 1, b.ts + (next.ts - b.ts) * easeInOutCubic(p)), view: flyBetween(leaveView(b), camIn(next), p, overview.zoom, w, h) };
     }
   }
   const outroElapsed = u - last.holdEndMs;
-  const from = { lat: last.view.lat, lng: last.view.lng, zoom: Math.min(17.5, last.view.zoom + 0.12) };
+  const from = leaveView(last);
   if (outroElapsed < tl.outroFlyMs) {
     const p = outroElapsed / Math.max(1, tl.outroFlyMs);
     return { ...idle, uMs: u, activeBeatIdx: beats.length - 1, simT: last.ts + (tl.endSimT - last.ts) * easeInOutCubic(p), view: flyBetween(from, overview, p, overview.zoom, w, h) };

@@ -214,6 +214,20 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
                 <Toggle label="Show map background" hint="OpenStreetMap tiles; off = clean schematic grid" checked={settings.showMapBg} onChange={(v) => set({ showMapBg: v })} />
                 <Toggle label="Show station names" checked={settings.showNames} onChange={(v) => set({ showNames: v })} />
                 <Toggle label="Show line legend" hint="Compact legend in the top-right corner" checked={settings.showLegend} onChange={(v) => set({ showLegend: v })} />
+                <Toggle label="Show line numbers" hint="The line's number as plain digits above the track" checked={settings.showLineNumbers} onChange={(v) => set({ showLineNumbers: v })} />
+              </div>
+              <div className="border-t border-[var(--border)] pt-2">
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">🎥 Camera on openings</div>
+                <Segmented options={[{ value: 'follow', label: 'Follow the opening point' }, { value: 'frame', label: 'Show the whole section' }]}
+                  value={settings.cameraMode} onChange={(v) => set({ cameraMode: v })} />
+                <p className="mt-1 text-[10px] leading-snug text-[var(--text-2)]">
+                  {settings.cameraMode === 'follow'
+                    ? 'The camera travels along the new track together with the running tip of the line; longer sections take longer to draw.'
+                    : 'The camera frames the whole new section at once while the line is drawn (the classic view).'}
+                </p>
+                <Slider id="set-growth" label="⏳ Draw speed" value={settings.growthSpeed} min={0.25} max={4} step={0.05}
+                  format={(v) => `${v.toFixed(2)}× duration`} onChange={(v) => set({ growthSpeed: clampSpeed(v) })} />
+                <p className="text-[10px] leading-snug text-[var(--text-2)]">How long new sections take to draw. Larger = slower and calmer. In follow mode the run lasts longer; in framed mode the draw itself slows down.</p>
               </div>
               <div className="border-t border-[var(--border)] pt-2">
                 <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Appearance</div>
@@ -353,7 +367,11 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
   const wrapRef = useRef<HTMLDivElement>(null);
 
   const [canvasSize, setCanvasSize] = useState<{ w: number; h: number }>({ w: 960, h: 600 });
-  const timeline: BuiltTimeline = useMemo(() => buildTimeline(state, canvasSize.w, canvasSize.h), [state, canvasSize.w, canvasSize.h]);
+  const followCamera = settings.cameraMode === 'follow';
+  const timeline: BuiltTimeline = useMemo(
+    () => buildTimeline(state, canvasSize.w, canvasSize.h, { follow: followCamera }),
+    [state, canvasSize.w, canvasSize.h, followCamera],
+  );
 
   const [playing, setPlaying] = useState(true);
   const [recording, setRecording] = useState(false);
@@ -476,6 +494,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
           simT: sample.simT, view: activeView, focusBeat: sample.focusBeat, focusAlpha: sample.focusAlpha,
           actionProgress: sample.actionProgress, actionTs: sample.actionTs, showNames: p.settings.showNames, nowMs,
           stationScale: p.settings.stationScale, lineWidth: p.settings.lineWidth, nameScale: p.settings.nameScale,
+          showLineNumbers: p.settings.showLineNumbers, actionEase: sample.actionEase, actionMs: sample.focusBeat?.actionMs,
         }, p.state);
       }
 
