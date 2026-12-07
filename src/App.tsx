@@ -18,6 +18,7 @@ import Panel, { type PanelProps } from './editor/Panel';
 import Playback from './playback/Playback';
 import Timeline from './editor/Timeline';
 import Tutorial, { TUTORIAL_SEEN_KEY } from './Tutorial';
+import { normalizeTrackGrowthSpeed } from './playerSettings';
 
 const today = () => new Date().toISOString().slice(0, 10);
 /** A date string if it parses as a date, otherwise null (used when loading JSON). */
@@ -67,8 +68,8 @@ function cleanSettings(raw: unknown, legacyAppearance?: unknown): PlayerSettings
     showLegend: typeof r.showLegend === 'boolean' ? r.showLegend : DEFAULT_PLAYER_SETTINGS.showLegend,
     showLineNumbers: typeof r.showLineNumbers === 'boolean' ? r.showLineNumbers : DEFAULT_PLAYER_SETTINGS.showLineNumbers,
     cameraMode: oneOf(r.cameraMode, ['follow', 'frame'] as const, DEFAULT_PLAYER_SETTINGS.cameraMode),
-    growthSpeed: cleanSpeed(r.growthSpeed, DEFAULT_PLAYER_SETTINGS.growthSpeed),
     playbackSpeed: cleanSpeed(r.playbackSpeed, DEFAULT_PLAYER_SETTINGS.playbackSpeed),
+    trackGrowthSpeed: normalizeTrackGrowthSpeed(r.trackGrowthSpeed),
     videoFormat: oneOf(r.videoFormat, ['mp4', 'webm'] as const, DEFAULT_PLAYER_SETTINGS.videoFormat),
     videoQuality: oneOf(r.videoQuality, ['1080p', '720p', '480p'] as const, DEFAULT_PLAYER_SETTINGS.videoQuality),
     videoFps: r.videoFps === 60 ? 60 : 30,

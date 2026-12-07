@@ -1,3 +1,5 @@
+import { DEFAULT_TRACK_GROWTH_SPEED } from './playerSettings';
+
 export type LatLng = [number, number]; // [lat, lng]
 
 export interface WPEvent {
@@ -150,10 +152,10 @@ export interface PlayerSettings {
    * 'frame' shows the whole new section at once.
    */
   cameraMode: 'follow' | 'frame';
-  /** How long new track takes to draw (1 = default pace, 2 = twice as slow). */
-  growthSpeed: number;
   /** Animation playback speed multiplier (1 = normal). Custom values allowed. */
   playbackSpeed: number;
+  /** Speed of opening new track, independent of the overall playback speed. */
+  trackGrowthSpeed: number;
   /** Video output */
   videoFormat: 'mp4' | 'webm';
   videoQuality: '1080p' | '720p' | '480p';
@@ -179,8 +181,8 @@ export const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   showLegend: true,
   showLineNumbers: true,
   cameraMode: 'follow',
-  growthSpeed: 1,
   playbackSpeed: 1,
+  trackGrowthSpeed: DEFAULT_TRACK_GROWTH_SPEED,
   videoFormat: 'mp4',
   videoQuality: '1080p',
   videoFps: 30,

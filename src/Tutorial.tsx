@@ -24,7 +24,7 @@ const STEPS: Step[] = [
     title: 'Player settings (press S)',
     points: [
       <>In the player press <b>S</b> (or the <b>⚙️ Settings</b> button) to open the settings window with three tabs.</>,
-      <><b>Screen</b>: show/hide the <b>map background</b>, <b>station names</b>, the compact <b>legend</b> and the <b>line numbers</b> above the tracks; global <b>station size</b>, <b>line thickness</b> and <b>name size</b> (0.5×–2.5×); <b>camera on openings</b> — follow the running opening point or show the whole new section; and the <b>animation speed</b>. Everything is saved inside the project JSON.</>,
+      <><b>Screen</b>: show/hide the <b>map background</b>, <b>station names</b>, the compact <b>legend</b> and the <b>line numbers</b> above the tracks; global <b>station size</b>, <b>line thickness</b> and <b>name size</b> (0.5×–2.5×); <b>camera on openings</b> — follow the running opening point or show the whole new section; and separate speeds for <b>drawing new track</b> and the <b>whole animation</b>. Everything is saved inside the project JSON.</>,
       <><b>Video</b>: format (<b>MP4</b>/<b>WebM</b>), quality (<b>1080p / 720p / 480p</b>), frame rate (<b>30/60 fps</b>) and bitrate. Higher settings give a sharper but larger file.</>,
       <><b>Sound</b>: enable sound, pick generated background music (<b>Ambient / Pulse / Curious</b>) with its own volume, and switch on <b>sound effects</b> for events (openings chime, closures thud, realignments sweep). The soundtrack is mixed into the recorded video.</>,
     ],

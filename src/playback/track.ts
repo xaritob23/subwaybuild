@@ -6,8 +6,7 @@ import {
 
 /**
  * Geometry of a line's track at one moment of the animation.
- * Shared by the renderer (what to draw) and the camera (where the opening point runs),
- * so the follow camera always sits exactly on the tip of the growing stripe.
+ * Shared by the renderer (what to draw) and the camera (where the opening point runs).
  */
 export interface LineTrack {
   /** Line nodes as of `simT` (all known stations, live waypoints). */
@@ -37,7 +36,7 @@ export interface LineTrack {
   oldEnd: number;
 }
 
-export function lineTrackAt(line: Line, state: AppState, simT: number, actionTs: number | null, actionProgress: number): LineTrack | null {
+export function lineTrackAt(line: Line, state: AppState, simT: number, actionTs: number | null, actionProgress: number, eventProgress = actionProgress): LineTrack | null {
   const opening = lineEffectiveDate(line, state);
   if (opening !== null && simT < opening) return null;
   // Retired waypoints (an open end closed for good after the line was continued) are not part
@@ -54,7 +53,7 @@ export function lineTrackAt(line: Line, state: AppState, simT: number, actionTs:
   // One open station plus already-appeared waypoints is enough: the waypoint run is the line.
   if (visStIdx.length < 1) return null;
 
-  const inAction = actionTs !== null && actionProgress < 1;
+  const inAction = actionTs !== null && (actionProgress < 1 || eventProgress < 1);
   const sidAt = (idx: number) => (validNodes[idx] as { id: string }).id;
   const startIdx = visStIdx[0];
   const endIdx = visStIdx[visStIdx.length - 1];
@@ -71,7 +70,7 @@ export function lineTrackAt(line: Line, state: AppState, simT: number, actionTs:
     : visStIdx;
 
   const curPts = subNodes.map((d) =>
-    d.type === 'station' ? stationPositionAt(state.stations[d.id], simT, actionTs, actionProgress) : wpPositionAt(d, simT, actionTs, actionProgress),
+    d.type === 'station' ? stationPositionAt(state.stations[d.id], simT, actionTs, eventProgress) : wpPositionAt(d, simT, actionTs, eventProgress),
   );
   const fullPath = line.smooth ? catmullRom(curPts, closedLoop) : closedLoop ? [...curPts, curPts[0]] : curPts;
   const maxVert = fullPath.length - 1;

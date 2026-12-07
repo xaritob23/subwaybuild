@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { AppState, PlayerSettings } from '../types';
 import { fmtDate, projectLL, unprojectLL } from '../geo';
+import { normalizeTrackGrowthSpeed, TRACK_GROWTH_SPEED_MAX, TRACK_GROWTH_SPEED_MIN } from '../playerSettings';
 import { drawScene } from './render';
-import { buildTimeline, evaluateTimeline, type BuiltTimeline, type TimelineBeat, type View } from './timeline';
+import { buildTimeline, evaluateTimeline, remapTimelineTime, type BuiltTimeline, type TimelineBeat, type View } from './timeline';
 import { recordCanvas, supportedVideoFormats, VIDEO_QUALITY_SIZES, type VideoFormat, type VideoSession } from './video';
 import { audioEngine, MUSIC_TRACKS, type SfxKind } from './audio';
 
@@ -225,9 +226,15 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
                     ? 'The camera travels along the new track together with the running tip of the line; longer sections take longer to draw.'
                     : 'The camera frames the whole new section at once while the line is drawn (the classic view).'}
                 </p>
-                <Slider id="set-growth" label="⏳ Draw speed" value={settings.growthSpeed} min={0.25} max={4} step={0.05}
-                  format={(v) => `${v.toFixed(2)}× duration`} onChange={(v) => set({ growthSpeed: clampSpeed(v) })} />
-                <p className="text-[10px] leading-snug text-[var(--text-2)]">How long new sections take to draw. Larger = slower and calmer. In follow mode the run lasts longer; in framed mode the draw itself slows down.</p>
+              </div>
+              <div className="border-t border-[var(--border)] pt-2">
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Track drawing</div>
+                <Slider id="set-track-growth-speed" label="Drawing speed" value={settings.trackGrowthSpeed}
+                  min={TRACK_GROWTH_SPEED_MIN} max={TRACK_GROWTH_SPEED_MAX} step={0.1} format={(v) => fmtSpeed(v)}
+                  onChange={(v) => set({ trackGrowthSpeed: normalizeTrackGrowthSpeed(v) })} />
+                <p className="text-[10px] leading-snug text-[var(--text-2)]">
+                  Lower values draw new sections more slowly. This is separate from the overall animation speed and applies to both camera modes and video.
+                </p>
               </div>
               <div className="border-t border-[var(--border)] pt-2">
                 <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Appearance</div>
@@ -369,8 +376,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
   const [canvasSize, setCanvasSize] = useState<{ w: number; h: number }>({ w: 960, h: 600 });
   const followCamera = settings.cameraMode === 'follow';
   const timeline: BuiltTimeline = useMemo(
-    () => buildTimeline(state, canvasSize.w, canvasSize.h, { follow: followCamera }),
-    [state, canvasSize.w, canvasSize.h, followCamera],
+    () => buildTimeline(state, canvasSize.w, canvasSize.h, { follow: followCamera, trackGrowthSpeed: settings.trackGrowthSpeed }),
+    [state, canvasSize.w, canvasSize.h, followCamera, settings.trackGrowthSpeed],
   );
 
   const [playing, setPlaying] = useState(true);
@@ -394,10 +401,21 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
   const sizeRef = useRef({ w: 0, h: 0 });
   const dragRef = useRef<{ startX: number; startY: number; baseView: View } | null>(null);
   const lastBeatIdxRef = useRef(-1);
+  const previousTimelineRef = useRef(timeline);
 
   const liveRef = useRef({ state, timeline, dark, speedMul: settings.playbackSpeed, settings });
   liveRef.current = { state, timeline, dark, speedMul: settings.playbackSpeed, settings };
   manualViewRef.current = manualView;
+
+  useLayoutEffect(() => {
+    const previous = previousTimelineRef.current;
+    if (previous === timeline) return;
+    const nextTime = remapTimelineTime(previous, timeline, uRef.current);
+    uRef.current = nextTime;
+    setUMs(nextTime);
+    lastBeatIdxRef.current = evaluateTimeline(timeline, nextTime, canvasSize.w, canvasSize.h).activeBeatIdx;
+    previousTimelineRef.current = timeline;
+  }, [timeline, canvasSize.w, canvasSize.h]);
 
   const effFormat: VideoFormat = formats.includes(settings.videoFormat) ? settings.videoFormat : (formats[0] ?? 'webm');
 
@@ -492,7 +510,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
         drawScene(ctx, {
           w, h, dark: p.dark, showMapBg: p.settings.showMapBg, showLegend: p.settings.showLegend,
           simT: sample.simT, view: activeView, focusBeat: sample.focusBeat, focusAlpha: sample.focusAlpha,
-          actionProgress: sample.actionProgress, actionTs: sample.actionTs, showNames: p.settings.showNames, nowMs,
+          actionProgress: sample.actionProgress, eventProgress: sample.eventProgress, actionTs: sample.actionTs, showNames: p.settings.showNames, nowMs,
           stationScale: p.settings.stationScale, lineWidth: p.settings.lineWidth, nameScale: p.settings.nameScale,
           showLineNumbers: p.settings.showLineNumbers, actionEase: sample.actionEase, actionMs: sample.focusBeat?.actionMs,
         }, p.state);

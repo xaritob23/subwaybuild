@@ -3,6 +3,7 @@ import {
   allPoints, boundsCenter, boundsOfPoints, DAY, deriveEvents, fitZoom, lineIdentityAt,
   maxClosureVanishDate, nodePos, projectLL, stopStartedAt, unprojectLL,
 } from '../geo';
+import { normalizeTrackGrowthSpeed } from '../playerSettings';
 import { growthRunsAt, pointAlong } from './track';
 
 export interface View {
@@ -11,16 +12,11 @@ export interface View {
   zoom: number;
 }
 
-/** Follow camera: rides the running opening point along `pts` (in run order) at a fixed zoom. */
+/** Follow camera: gently trails the running opening point at a fixed zoom. */
 export interface FollowTrack {
   pts: LatLng[];
   zoom: number;
-  /** Camera sits this far ahead of the tip (fraction of the run) — near it, never exactly on it. */
-  lead: number;
-  /** Fraction of the run over which the camera eases into its final position at the end. */
-  settle: number;
-  /** The tip starts this far into the run (fraction) — the camera already sits ahead of it. */
-  startLead: number;
+  smoothingMs: number;
 }
 
 export interface TimelineBeat {
@@ -39,6 +35,8 @@ export interface TimelineBeat {
   view: View;
   /** Duration of the arrival action (track growth, station pops, morphs), ms. */
   actionMs: number;
+  /** Whether this beat contains a progressively opening section of track. */
+  hasGrowth: boolean;
   /** Set when the camera travels with the opening point on this beat (null = framed `view`). */
   follow: FollowTrack | null;
   holdStartMs: number;
@@ -59,8 +57,8 @@ export interface BuiltTimeline {
 export interface TimelineOptions {
   /** Camera travels with the running opening point instead of framing the whole new section. */
   follow?: boolean;
-  /** Multiplier for how long new track takes to draw (1 = default pace, 2 = twice as slow). */
-  growthSpeed?: number;
+  /** Multiplier applied only to the drawing of newly opened track. */
+  trackGrowthSpeed?: number;
 }
 
 export interface TimelineSample {
@@ -74,6 +72,8 @@ export interface TimelineSample {
   actionProgress: number;
   /** Eased progress of track growth: where the opening point is along its run (0..1). */
   actionEase: number;
+  /** Progress of other events on this date, independent of the track drawing speed. */
+  eventProgress: number;
   actionTs: number | null;
 }
 
@@ -87,6 +87,9 @@ const OUTRO_HOLD_MS = 1100;
 /** Follow camera: average on-screen pace of the opening point, and the limits of one run. */
 const FOLLOW_PX_PER_MS = 0.42;
 const FOLLOW_MIN_MS = 1000;
+const FOLLOW_MAX_MS = 7000;
+const FOLLOW_SMOOTH_MS = 1250;
+const FOLLOW_SMOOTH_SAMPLES = 20;
 
 const easeInOutCubic = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 const easeOutCubic = (t: number) => 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
@@ -220,9 +223,9 @@ function pathLenRef(pts: LatLng[]): number {
 /**
  * Follow camera for the beat dated `ts`: the longest stretch of track that grows on it.
  * The zoom is closer than the framed view so the run reads as a journey, and the run lasts
- * long enough for the camera to travel at a steady on-screen pace (scaled by `growthSpeed`).
+ * long enough for the camera to travel at a steady on-screen pace.
  */
-function followTrackFor(state: AppState, ts: number, view: View, overview: View, w: number, h: number, growthSpeed: number): { track: FollowTrack; actionMs: number } | null {
+function followTrackFor(state: AppState, ts: number, view: View, overview: View, w: number, h: number): { pts: LatLng[]; zoom: number; lengthPx: number; baseActionMs: number } | null {
   let best: { pts: LatLng[]; len: number } | null = null;
   for (const run of growthRunsAt(state, ts)) {
     if (run.pts.length < 2) continue;
@@ -234,29 +237,58 @@ function followTrackFor(state: AppState, ts: number, view: View, overview: View,
   const lo = Math.max(view.zoom + 0.5, overview.zoom + 1.2);
   const hi = Math.min(overview.zoom + 3.2, 16.5);
   const zoom = Math.max(1.5, Math.min(Math.max(wanted, lo), hi));
-  const lenPx = best.len * Math.pow(2, zoom - Z_REF);
-  const actionMs = Math.round(Math.max(FOLLOW_MIN_MS, (lenPx / FOLLOW_PX_PER_MS) * growthSpeed));
-  return {
-    track: {
-      pts: best.pts, zoom,
-      // the camera stays a little ahead of the tip and eases into the final spot instead of stopping abruptly
-      lead: 0.06, settle: 0.22, startLead: 0.05,
-    },
-    actionMs,
-  };
+  const lengthPx = best.len * Math.pow(2, zoom - Z_REF);
+  const baseActionMs = Math.round(Math.max(FOLLOW_MIN_MS, Math.min(FOLLOW_MAX_MS, lengthPx / FOLLOW_PX_PER_MS)));
+  return { pts: best.pts, zoom, lengthPx, baseActionMs };
+}
+
+/**
+ * A finite, causal average of the opening tip removes sharp turns without depending on the
+ * previous rendered frame. It remains deterministic when seeking or recording, and continues
+ * to settle after the track finishes. A soft screen-space limit keeps the tip nearby.
+ */
+function followView(track: FollowTrack, elapsed: number, actionMs: number, w: number, h: number): View {
+  const positionAt = (time: number) => pointAlong(track.pts, easeRun(time / Math.max(1, actionMs)));
+  const tip = projectLL(positionAt(elapsed), Z_REF);
+  if (elapsed <= 0 || elapsed >= actionMs + track.smoothingMs) {
+    const [lat, lng] = unprojectLL(tip, Z_REF);
+    return { lat, lng, zoom: track.zoom };
+  }
+  let x = 0;
+  let y = 0;
+  for (let i = 0; i < FOLLOW_SMOOTH_SAMPLES; i++) {
+    const delay = track.smoothingMs * (i + 0.5) / FOLLOW_SMOOTH_SAMPLES;
+    const p = projectLL(positionAt(elapsed - delay), Z_REF);
+    x += p.x;
+    y += p.y;
+  }
+  x /= FOLLOW_SMOOTH_SAMPLES;
+  y /= FOLLOW_SMOOTH_SAMPLES;
+
+  const dx = x - tip.x;
+  const dy = y - tip.y;
+  const scale = Math.pow(2, track.zoom - Z_REF);
+  const distancePx = Math.hypot(dx, dy) * scale;
+  const maxLagPx = Math.max(60, Math.min(w, h) * 0.2);
+  const softLimit = maxLagPx * 0.75;
+  const limitedDistance = distancePx <= softLimit ? distancePx :
+    maxLagPx - (maxLagPx - softLimit) * Math.exp(-(distancePx - softLimit) / (maxLagPx - softLimit));
+  const factor = distancePx > 0 ? limitedDistance / distancePx : 1;
+  const [lat, lng] = unprojectLL({ x: tip.x + dx * factor, y: tip.y + dy * factor }, Z_REF);
+  return { lat, lng, zoom: track.zoom };
 }
 
 /** Camera at the start of a beat's hold (where the flight toward the beat lands). */
 function camIn(b: TimelineBeat): View {
   if (!b.follow) return b.view;
-  const p = pointAlong(b.follow.pts, b.follow.startLead);
+  const p = b.follow.pts[0];
   return { lat: p[0], lng: p[1], zoom: b.follow.zoom };
 }
 
 /** Camera at the end of a beat's hold (used to time the flight to the next beat). */
 function camOut(b: TimelineBeat): View {
   if (!b.follow) return b.view;
-  const p = pointAlong(b.follow.pts, 1);
+  const p = b.follow.pts[b.follow.pts.length - 1];
   return { lat: p[0], lng: p[1], zoom: b.follow.zoom };
 }
 
@@ -270,6 +302,7 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
   const safeW = Math.max(320, w || 960);
   const safeH = Math.max(240, h || 600);
   const overview = computeOverviewView(state, safeW, safeH);
+  const growthSpeed = normalizeTrackGrowthSpeed(opts.trackGrowthSpeed);
   const raw = deriveEvents(state);
   if (!raw.length) {
     return { beats: [], overview, endSimT: Date.now(), totalDurationMs: 0, introHoldMs: INTRO_HOLD_MS, introFlyMs: INTRO_FLY_MS, outroFlyMs: OUTRO_FLY_MS, outroHoldMs: OUTRO_HOLD_MS };
@@ -310,13 +343,21 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
     // "Note" beats (and any beat dated today) survey the whole system.
     const surveys = evs.some((e) => e.kind === 'note') || ts === todayTs;
     if (surveys) view = { ...overview };
-    // Follow mode: the camera travels with the opening point; the run takes as long as its length needs.
-    const followed = opts.follow && !surveys ? followTrackFor(state, ts, view, overview, safeW, safeH, opts.growthSpeed ?? 1) : null;
-    const actionMs = followed ? followed.actionMs : ACTION_MS;
+    // Calculate growth independently of camera mode, including on overview/note days.
+    const opensTrack = evs.some((e) => e.kind === 'station' || e.kind === 'line' || e.kind === 'transfer');
+    const growth = opensTrack ? followTrackFor(state, ts, view, overview, safeW, safeH) : null;
+    const actionMs = growth ? Math.max(1, Math.round(growth.baseActionMs / growthSpeed)) : ACTION_MS;
+    const followed: FollowTrack | null = opts.follow && !surveys && growth ? {
+      pts: growth.pts,
+      zoom: growth.zoom,
+      // Longer windows smooth corners; the adaptive bound avoids drifting far from a fast tip.
+      smoothingMs: Math.max(50, Math.min(FOLLOW_SMOOTH_MS, actionMs * 0.55,
+        Math.min(safeW, safeH) * 0.26 * actionMs / Math.max(1, growth.lengthPx))),
+    } : null;
     const summary = summarizeBeat(evs, state);
     const beat: TimelineBeat = {
       id: `beat_${ts}_${index}`, index, date: evs[0].date, ts, events: evs, ...summary, highlightPts, view,
-      actionMs, follow: followed ? followed.track : null, holdStartMs: 0, holdEndMs: 0,
+      actionMs, hasGrowth: Boolean(growth), follow: followed, holdStartMs: 0, holdEndMs: 0,
     };
     if (index > 0) cursor += flyDurationMs(camOut(beats[index - 1]), camIn(beat));
     beat.holdStartMs = cursor;
@@ -344,7 +385,7 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
     const todayBeat: TimelineBeat = {
       id: `beat_today_${todayTs}`, index: at, date: todayIso, ts: todayTs, events: [todayEvent],
       kind: 'note', title: 'Today', detail: 'Current network', color: '#0b5fd1',
-      highlightPts: [], view: { ...overview }, actionMs: ACTION_MS, follow: null, holdStartMs, holdEndMs,
+      highlightPts: [], view: { ...overview }, actionMs: ACTION_MS, hasGrowth: false, follow: null, holdStartMs, holdEndMs,
     };
     if (next) {
       const flyOut = flyDurationMs(overview, camIn(next));
@@ -368,10 +409,42 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
   return { beats, overview, endSimT, totalDurationMs: cursor + outroFlyMs + OUTRO_HOLD_MS, introHoldMs: INTRO_HOLD_MS, introFlyMs: INTRO_FLY_MS, outroFlyMs, outroHoldMs: OUTRO_HOLD_MS };
 }
 
+/** Preserve the current beat and its progress when timing settings rebuild the timeline. */
+export function remapTimelineTime(previous: BuiltTimeline, next: BuiltTimeline, time: number): number {
+  if (!previous.beats.length || !next.beats.length) return Math.max(0, Math.min(next.totalDurationMs, time));
+  const u = Math.max(0, Math.min(previous.totalDurationMs, time));
+  const scale = (value: number, fromStart: number, fromEnd: number, toStart: number, toEnd: number) =>
+    toStart + Math.max(0, Math.min(1, (value - fromStart) / Math.max(1, fromEnd - fromStart))) * (toEnd - toStart);
+  const match = (beat: TimelineBeat) => next.beats.find((b) => b.id === beat.id) ?? next.beats.find((b) => b.ts === beat.ts);
+  const first = previous.beats[0];
+  if (u < first.holdStartMs) {
+    return scale(u, 0, first.holdStartMs, 0, next.beats[0].holdStartMs);
+  }
+  for (let i = 0; i < previous.beats.length; i++) {
+    const beat = previous.beats[i];
+    const newBeat = match(beat);
+    if (!newBeat) continue;
+    if (u <= beat.holdEndMs) {
+      const oldActionEnd = beat.holdStartMs + beat.actionMs;
+      const newActionEnd = newBeat.holdStartMs + newBeat.actionMs;
+      if (u <= oldActionEnd) return scale(u, beat.holdStartMs, oldActionEnd, newBeat.holdStartMs, newActionEnd);
+      return scale(u, oldActionEnd, beat.holdEndMs, newActionEnd, newBeat.holdEndMs);
+    }
+    const oldNext = previous.beats[i + 1];
+    const newNext = oldNext && match(oldNext);
+    if (oldNext && newNext && u < oldNext.holdStartMs) {
+      return scale(u, beat.holdEndMs, oldNext.holdStartMs, newBeat.holdEndMs, newNext.holdStartMs);
+    }
+  }
+  const last = previous.beats[previous.beats.length - 1];
+  const newLast = match(last) ?? next.beats[next.beats.length - 1];
+  return scale(u, last.holdEndMs, previous.totalDurationMs, newLast.holdEndMs, next.totalDurationMs);
+}
+
 /** Deterministic evaluation of camera, simulated date and animation progress at `uMs`. */
 export function evaluateTimeline(tl: BuiltTimeline, uMs: number, w: number, h: number): TimelineSample {
   const { beats, overview } = tl;
-  const idle: TimelineSample = { uMs: 0, simT: Date.now(), view: { ...overview }, activeBeatIdx: -1, focusBeat: null, focusAlpha: 0, actionProgress: 1, actionEase: 1, actionTs: null };
+  const idle: TimelineSample = { uMs: 0, simT: Date.now(), view: { ...overview }, activeBeatIdx: -1, focusBeat: null, focusAlpha: 0, actionProgress: 1, actionEase: 1, eventProgress: 1, actionTs: null };
   if (!beats.length) return idle;
   const u = Math.max(0, Math.min(tl.totalDurationMs, uMs));
   const first = beats[0];
@@ -387,23 +460,18 @@ export function evaluateTimeline(tl: BuiltTimeline, uMs: number, w: number, h: n
       const elapsed = u - b.holdStartMs;
       const remain = b.holdEndMs - u;
       const actionProgress = Math.max(0, Math.min(1, elapsed / Math.max(1, b.actionMs)));
-      // Follow mode: a steady run the camera can ride; framed mode: the usual quick ease-out.
-      const actionEase = b.follow ? easeRun(actionProgress) : easeOutCubic(actionProgress);
+      const eventProgress = Math.max(0, Math.min(1, elapsed / ACTION_MS));
+      const actionEase = b.hasGrowth ? easeRun(actionProgress) : easeOutCubic(actionProgress);
       let view: View;
       if (b.follow) {
-        // The camera rides a little ahead of the tip and eases into the final spot at the end,
-        // instead of stopping abruptly on the last point.
-        const f = b.follow;
-        const camE = Math.min(1, actionEase * (1 + f.lead) / (1 - f.settle + f.lead));
-        const [lat, lng] = pointAlong(f.pts, camE);
-        view = { lat, lng, zoom: f.zoom };
+        view = followView(b.follow, elapsed, b.actionMs, w, h);
       } else {
         view = { lat: b.view.lat, lng: b.view.lng, zoom: Math.min(17.5, b.view.zoom + 0.12 * (elapsed / Math.max(1, b.holdEndMs - b.holdStartMs))) };
       }
       return {
         uMs: u, simT: b.ts, activeBeatIdx: i, focusBeat: b,
         focusAlpha: Math.max(0, Math.min(1, elapsed / 220, remain / 320)),
-        actionProgress, actionEase,
+        actionProgress, actionEase, eventProgress,
         actionTs: b.ts,
         view,
       };
