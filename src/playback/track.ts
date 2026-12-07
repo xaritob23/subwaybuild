@@ -3,6 +3,7 @@ import {
   catmullRom, hangingRange, lineClosureState, lineEffectiveDate, lineNodesAt, stationPositionAt,
   stopStartedAt, wpPositionAt, STEPS,
 } from '../geo';
+import { measurePath, projectPath, type MeasuredPath } from './path';
 
 /**
  * Geometry of a line's track at one moment of the animation.
@@ -104,35 +105,21 @@ export function lineTrackAt(line: Line, state: AppState, simT: number, actionTs:
   };
 }
 
-/** A stretch of track that is drawn progressively on a beat, ordered the way its tip runs. */
-export interface GrowthRun {
+interface GrowthTrack {
   lineId: string;
-  pts: LatLng[];
+  path: MeasuredPath;
+  oldStart: number;
+  oldEnd: number;
 }
 
-/**
- * Stretches of track that grow on the beat dated `ts` — the paths of the running "opening points".
- * The tip at eased progress `e` is the point at vertex index `e * (pts.length - 1)` (same
- * parametrisation as the renderer).
- */
-export function growthRunsAt(state: AppState, ts: number): GrowthRun[] {
-  const out: GrowthRun[] = [];
+/** Measure the settled geometry once, including on days with a simultaneous realignment. */
+export function growthTracksAt(state: AppState, ts: number): GrowthTrack[] {
+  const out: GrowthTrack[] = [];
   Object.values(state.lines).forEach((line) => {
-    const tr = lineTrackAt(line, state, ts, ts, 0);
-    if (!tr || lineClosureState(line, state, ts).wholeLineVanished) return;
-    if (tr.maxVert - tr.oldEnd >= 1) out.push({ lineId: line.id, pts: tr.fullPath.slice(tr.oldEnd, tr.maxVert + 1) });
-    if (tr.oldStart >= 1) out.push({ lineId: line.id, pts: tr.fullPath.slice(0, tr.oldStart + 1).reverse() });
+    const track = lineTrackAt(line, state, ts, ts, 0, 1);
+    if (!track || (track.oldStart === 0 && track.oldEnd === track.maxVert) ||
+      lineClosureState(line, state, ts).wholeLineVanished) return;
+    out.push({ lineId: line.id, path: measurePath(projectPath(track.fullPath)), oldStart: track.oldStart, oldEnd: track.oldEnd });
   });
   return out;
-}
-
-/** Point of a polyline at fractional progress `e` (0..1), measured in vertex index like the renderer does. */
-export function pointAlong(pts: LatLng[], e: number): LatLng {
-  if (!pts.length) return [0, 0];
-  const max = pts.length - 1;
-  const v = Math.max(0, Math.min(1, e)) * max;
-  const i = Math.min(max, Math.floor(v));
-  const f = v - i;
-  if (f <= 0 || i >= max) return pts[i];
-  return [pts[i][0] + (pts[i + 1][0] - pts[i][0]) * f, pts[i][1] + (pts[i + 1][1] - pts[i][1]) * f];
 }

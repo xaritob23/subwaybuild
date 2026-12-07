@@ -4,9 +4,10 @@ import type { AppState, LatLng, Line, LineNode, Station } from '../src/types';
 import { DEFAULT_PLAYER_SETTINGS } from '../src/types';
 import { normalizeTrackGrowthSpeed } from '../src/playerSettings';
 import { projectLL } from '../src/geo';
+import { measurePath, PATH_REF_ZOOM, projectPath, slicePath, vertexAtDistance, type MeasuredPath, type PathPoint } from '../src/playback/path';
 import { drawScene } from '../src/playback/render';
-import { buildTimeline, evaluateTimeline, remapTimelineTime } from '../src/playback/timeline';
-import { lineTrackAt, pointAlong } from '../src/playback/track';
+import { buildTimeline, evaluateTimeline, remapTimelineTime, type TimelineSample } from '../src/playback/timeline';
+import { lineTrackAt } from '../src/playback/track';
 
 const W = 960;
 const H = 600;
@@ -41,7 +42,57 @@ const beatOn = (tl: ReturnType<typeof timeline>, date: string) => {
   return beat;
 };
 const px = (p: LatLng, zoom: number) => projectLL(p, zoom);
-const gap = (a: { x: number; y: number }, b: { x: number; y: number }) => Math.hypot(a.x - b.x, a.y - b.y);
+const gap = (a: PathPoint, b: PathPoint) => Math.hypot(a.x - b.x, a.y - b.y);
+const zoomFactor = (zoom: number) => Math.pow(2, zoom - PATH_REF_ZOOM);
+const cameraPx = (sample: TimelineSample) => px([sample.view.lat, sample.view.lng], sample.view.zoom);
+const tipAt = (path: MeasuredPath, distance: number) => {
+  const vertices = slicePath(path.points, 0, vertexAtDistance(path.distances, distance));
+  return vertices[vertices.length - 1] ?? path.points[0];
+};
+
+const drawSample = (ctx: CanvasRenderingContext2D, sample: TimelineSample, fixture: AppState) => {
+  drawScene(ctx, {
+    w: W, h: H, dark: false, showMapBg: false, showLegend: false, simT: sample.simT,
+    view: sample.view, focusBeat: sample.focusBeat, focusAlpha: 0, actionProgress: sample.actionProgress,
+    eventProgress: sample.eventProgress, actionTs: sample.actionTs, showNames: false, nowMs: sample.uMs,
+    stationScale: 1, lineWidth: 1, nameScale: 1, showLineNumbers: false,
+    growthDistance: sample.growthDistance, actionMs: sample.focusBeat?.actionMs,
+  }, fixture);
+};
+
+function drawnLengths(sample: TimelineSample, fixture: AppState) {
+  const lengths = new Map<string, number>();
+  let last: PathPoint | null = null;
+  let length = 0;
+  const values: Record<string, unknown> = {
+    beginPath: () => { last = null; length = 0; },
+    moveTo: (x: number, y: number) => { last = { x, y }; },
+    lineTo: (x: number, y: number) => {
+      if (last) length += gap(last, { x, y });
+      last = { x, y };
+    },
+    stroke: () => {
+      const color = String(values.strokeStyle);
+      lengths.set(color, (lengths.get(color) ?? 0) + length);
+    },
+    measureText: () => ({ width: 18 }),
+  };
+  const ctx = new Proxy(values, { get: (target, key: string) => target[key] ?? (() => undefined) }) as unknown as CanvasRenderingContext2D;
+  drawSample(ctx, sample, fixture);
+  return lengths;
+}
+
+function straightFixture(span = 0.18): AppState {
+  const date = '1950-01-01';
+  return {
+    stations: {
+      A: station('A', 55.70, 37.50, date),
+      B: station('B', 55.70, 37.50 + span * 0.01, date),
+      C: station('C', 55.70, 37.50 + span, date),
+    },
+    lines: { L: { ...line, nodes: [stop('A'), stop('B'), stop('C')] } },
+  };
+}
 
 test('growth speed is independent of camera mode and other events', () => {
   const slow = timeline(true, 0.5);
@@ -50,8 +101,8 @@ test('growth speed is independent of camera mode and other events', () => {
   const slowOpening = beatOn(slow, '1950-01-01');
   const fastOpening = beatOn(fast, '1950-01-01');
   const framedOpening = beatOn(framed, '1950-01-01');
-  assert.ok(slowOpening.hasGrowth && slowOpening.follow);
-  assert.ok(Math.abs(slowOpening.actionMs - fastOpening.actionMs * 4) <= 2);
+  assert.ok(slowOpening.growth && slowOpening.follow);
+  assert.equal(slowOpening.actionMs, fastOpening.actionMs * 4);
   assert.equal(framedOpening.actionMs, slowOpening.actionMs);
   assert.equal(framedOpening.follow, null);
 
@@ -77,12 +128,90 @@ test('a simultaneous relocation finishes independently of slow track growth', ()
   const tl = buildTimeline(combined, W, H, { follow: true, trackGrowthSpeed: 0.5 });
   const beat = beatOn(tl, '1960-01-01');
   const sample = evaluateTimeline(tl, beat.holdStartMs + 750, W, H);
-  assert.ok(beat.hasGrowth && sample.actionProgress < 1);
+  assert.ok(beat.growth && sample.actionProgress < 1);
   assert.equal(sample.eventProgress, 1);
   const track = lineTrackAt(line, combined, sample.simT, sample.actionTs, sample.actionProgress, sample.eventProgress);
   assert.ok(track);
   const index = track.validNodes.findIndex((node) => node.id === 'C');
   assert.deepEqual(track.fullPath[index - track.origin], moved.latlng);
+  assert.deepEqual(beat.growth.distancesByLine.get('L'), measurePath(projectPath(track.fullPath)).distances);
+});
+
+test('camera and line keep the same pace on a straight with uneven spacing', () => {
+  const fixture = straightFixture();
+  const tl = buildTimeline(fixture, W, H, { follow: true, trackGrowthSpeed: 0.5 });
+  const beat = beatOn(tl, '1950-01-01');
+  assert.ok(beat.growth && beat.follow);
+  const pace = beat.growth.distancePerMs * zoomFactor(beat.follow.zoom);
+  assert.ok(Math.abs(pace - 0.21) < 1e-9);
+
+  const dt = 32;
+  assert.ok(beat.actionMs - beat.follow.smoothingMs > dt);
+  for (let elapsed = beat.follow.smoothingMs; elapsed < beat.actionMs - dt; elapsed += 128) {
+    const a = evaluateTimeline(tl, beat.holdStartMs + elapsed, W, H);
+    const b = evaluateTimeline(tl, beat.holdStartMs + elapsed + dt, W, H);
+    const lineA = drawnLengths(a, fixture).get(line.bg) ?? 0;
+    const lineB = drawnLengths(b, fixture).get(line.bg) ?? 0;
+    assert.ok(Math.abs(lineA - elapsed * pace) < 1e-5, 'rendered length must be proportional to elapsed time');
+    assert.ok(Math.abs(gap(cameraPx(a), cameraPx(b)) - (lineB - lineA)) < 1e-5, 'camera and growing track must advance equally');
+  }
+});
+
+test('a curved track grows by equal distances for equal time steps', () => {
+  const fixture = { ...state, lines: { L: { ...line, smooth: true } } };
+  const tl = buildTimeline(fixture, W, H, { follow: true, trackGrowthSpeed: 0.5 });
+  const beat = beatOn(tl, '1950-01-01');
+  assert.ok(beat.follow && beat.growth);
+  const scale = zoomFactor(beat.follow.zoom);
+  for (let elapsed = 80; elapsed < beat.actionMs; elapsed += 80) {
+    const frame = evaluateTimeline(tl, beat.holdStartMs + elapsed, W, H);
+    const drawn = drawnLengths(frame, fixture).get(line.bg) ?? 0;
+    assert.ok(Math.abs(drawn - elapsed * beat.growth.distancePerMs * scale) < 1e-5);
+  }
+});
+
+test('two ends grow at the same pace and the shorter one finishes first', () => {
+  const fixture: AppState = {
+    stations: {
+      A: station('A', 55.70, 37.50, '1950-01-01'),
+      B: station('B', 55.70, 37.49, '1960-01-01'),
+      C: station('C', 55.70, 37.65, '1960-01-01'),
+    },
+    lines: { L: { ...line, nodes: [stop('B'), stop('A'), stop('C')] } },
+  };
+  const tl = buildTimeline(fixture, W, H, { follow: true });
+  const beat = beatOn(tl, '1960-01-01');
+  assert.ok(beat.growth && beat.follow);
+  const headLength = gap(px(fixture.stations.A.latlng, PATH_REF_ZOOM), px(fixture.stations.B.latlng, PATH_REF_ZOOM));
+  const scale = zoomFactor(beat.follow.zoom);
+  for (const distance of [headLength / 2, headLength * 2]) {
+    const frame = evaluateTimeline(tl, beat.holdStartMs + distance / beat.growth.distancePerMs, W, H);
+    const drawn = drawnLengths(frame, fixture).get(line.bg) ?? 0;
+    assert.ok(Math.abs(drawn - (distance + Math.min(distance, headLength)) * scale) < 1e-5);
+  }
+});
+
+test('short and long runs have the same speed without a time cap', () => {
+  const short = beatOn(buildTimeline(straightFixture(0.0001), W, H, { follow: true, trackGrowthSpeed: 1 }), '1950-01-01');
+  const long = beatOn(buildTimeline(straightFixture(), W * 4, H * 4, { follow: true, trackGrowthSpeed: 1 }), '1950-01-01');
+  assert.ok(short.follow && short.growth && long.follow && long.growth);
+  assert.ok(short.actionMs < 1000 && long.actionMs > 7000);
+  for (const beat of [short, long]) {
+    assert.ok(beat.follow && beat.growth);
+    assert.ok(Math.abs(beat.growth.length * zoomFactor(beat.follow.zoom) / beat.actionMs - 0.42) < 1e-9);
+  }
+});
+
+test('a straight crossing the canvas is drawn with both vertices out of view', () => {
+  const base = straightFixture();
+  const fixture = { ...base, lines: { L: { ...base.lines.L, nodes: [stop('A'), stop('C')] } } };
+  const tl = buildTimeline(fixture, W, H);
+  const beat = beatOn(tl, '1950-01-01');
+  const sample = evaluateTimeline(tl, beat.holdStartMs + beat.actionMs / 2, W, H);
+  const view = { lat: 55.70, lng: 37.59, zoom: 17 };
+  assert.ok(sample.growthDistance !== null);
+  const drawn = drawnLengths({ ...sample, view }, fixture).get(line.bg) ?? 0;
+  assert.ok(Math.abs(drawn - sample.growthDistance * zoomFactor(view.zoom)) < 1e-5);
 });
 
 test('follow camera remains nearby and settles after the line is complete', () => {
@@ -90,13 +219,15 @@ test('follow camera remains nearby and settles after the line is complete', () =
   const beat = beatOn(tl, '1950-01-01');
   assert.ok(beat.follow);
   const follow = beat.follow;
+  const scale = zoomFactor(follow.zoom);
   const start = evaluateTimeline(tl, beat.holdStartMs, W, H);
-  assert.ok(gap(px([start.view.lat, start.view.lng], follow.zoom), px(follow.pts[0], follow.zoom)) < 0.001);
+  assert.ok(gap(px([start.view.lat, start.view.lng], PATH_REF_ZOOM), follow.path.points[0]) * scale < 0.001);
 
   for (let elapsed = 0; elapsed < beat.actionMs; elapsed += 16) {
     const sample = evaluateTimeline(tl, beat.holdStartMs + elapsed, W, H);
-    const tip = pointAlong(follow.pts, sample.actionEase);
-    const offset = gap(px([sample.view.lat, sample.view.lng], follow.zoom), px(tip, follow.zoom));
+    assert.ok(sample.growthDistance !== null);
+    const tip = tipAt(follow.path, sample.growthDistance);
+    const offset = gap(px([sample.view.lat, sample.view.lng], PATH_REF_ZOOM), tip) * scale;
     assert.ok(offset < Math.min(W, H) * 0.2 + 0.001, `camera too far from tip: ${offset}`);
     assert.deepEqual(sample, evaluateTimeline(tl, beat.holdStartMs + elapsed, W, H));
   }
@@ -104,8 +235,8 @@ test('follow camera remains nearby and settles after the line is complete', () =
   const done = evaluateTimeline(tl, beat.holdStartMs + beat.actionMs, W, H);
   const gliding = evaluateTimeline(tl, beat.holdStartMs + beat.actionMs + follow.smoothingMs / 2, W, H);
   const settled = evaluateTimeline(tl, beat.holdStartMs + beat.actionMs + follow.smoothingMs, W, H);
-  const tip = px(follow.pts[follow.pts.length - 1], follow.zoom);
-  const distance = (view: typeof done.view) => gap(px([view.lat, view.lng], follow.zoom), tip);
+  const tip = follow.path.points[follow.path.points.length - 1];
+  const distance = (view: typeof done.view) => gap(px([view.lat, view.lng], PATH_REF_ZOOM), tip) * scale;
   assert.ok(distance(done.view) > 0.01, 'camera should continue gliding after the track stops');
   assert.ok(distance(gliding.view) < distance(done.view));
   assert.ok(distance(settled.view) < 0.001);
@@ -119,16 +250,21 @@ test('follow camera remains nearby and settles after the line is complete', () =
 test('smoothing reduces abrupt camera turns on a sharp track', () => {
   const tl = timeline(true, 0.5);
   const beat = beatOn(tl, '1950-01-01');
-  assert.ok(beat.follow);
+  assert.ok(beat.follow && beat.growth);
   const follow = beat.follow;
-  const smooth: { x: number; y: number }[] = [];
-  const raw: { x: number; y: number }[] = [];
-  for (let elapsed = beat.actionMs * 0.3; elapsed < beat.actionMs * 0.7; elapsed += 10) {
+  const smooth: PathPoint[] = [];
+  const raw: PathPoint[] = [];
+  const dt = 10;
+  for (let elapsed = 0; elapsed < beat.actionMs + follow.smoothingMs; elapsed += dt) {
     const sample = evaluateTimeline(tl, beat.holdStartMs + elapsed, W, H);
-    smooth.push(px([sample.view.lat, sample.view.lng], follow.zoom));
-    raw.push(px(pointAlong(follow.pts, sample.actionEase), follow.zoom));
+    assert.ok(sample.growthDistance !== null);
+    const point = px([sample.view.lat, sample.view.lng], PATH_REF_ZOOM);
+    const previous = smooth[smooth.length - 1];
+    if (previous) assert.ok(gap(previous, point) <= beat.growth.distancePerMs * dt + 1e-7, 'camera must not catch up faster than the line');
+    smooth.push(point);
+    raw.push(tipAt(follow.path, sample.growthDistance));
   }
-  const maxTurn = (points: { x: number; y: number }[]) => {
+  const maxTurn = (points: PathPoint[]) => {
     let max = 0;
     for (let i = 1; i < points.length - 1; i++) {
       max = Math.max(max, Math.hypot(points[i + 1].x - 2 * points[i].x + points[i - 1].x,
@@ -173,13 +309,7 @@ test('both camera modes render throughout the timeline', () => {
     for (let time = 0; time <= tl.totalDurationMs; time += 113) {
       const sample = evaluateTimeline(tl, time, W, H);
       assert.ok([sample.view.lat, sample.view.lng, sample.view.zoom].every(Number.isFinite));
-      drawScene(ctx, {
-        w: W, h: H, dark: false, showMapBg: false, showLegend: false, simT: sample.simT,
-        view: sample.view, focusBeat: null, focusAlpha: 0, actionProgress: sample.actionProgress,
-        eventProgress: sample.eventProgress, actionTs: sample.actionTs, showNames: false, nowMs: time,
-        stationScale: 1, lineWidth: 1, nameScale: 1, showLineNumbers: false,
-        actionEase: sample.actionEase, actionMs: sample.focusBeat?.actionMs,
-      }, state);
+      drawSample(ctx, sample, state);
     }
   }
 });

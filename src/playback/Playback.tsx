@@ -512,7 +512,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
           simT: sample.simT, view: activeView, focusBeat: sample.focusBeat, focusAlpha: sample.focusAlpha,
           actionProgress: sample.actionProgress, eventProgress: sample.eventProgress, actionTs: sample.actionTs, showNames: p.settings.showNames, nowMs,
           stationScale: p.settings.stationScale, lineWidth: p.settings.lineWidth, nameScale: p.settings.nameScale,
-          showLineNumbers: p.settings.showLineNumbers, actionEase: sample.actionEase, actionMs: sample.focusBeat?.actionMs,
+          showLineNumbers: p.settings.showLineNumbers, growthDistance: sample.growthDistance, actionMs: sample.focusBeat?.actionMs,
         }, p.state);
       }
 

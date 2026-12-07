@@ -1,12 +1,13 @@
-import type { AppState, LatLng, Line } from '../types';
+import type { AppState, Line } from '../types';
 import {
   catmullRom, closureActiveAt, fmtDate, HEAD_ID, interchangeStartedAt, lineClosureState, TAIL_ID,
-  lineIdentityAt, linesOfStation, parseDate, projectLL, slicePolyline, stationClosedAt, styledLineAt,
+  lineIdentityAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
   stationClosureOpacity, stationEffectiveDate, stationNameAt, stationPositionAt,
   stationRelocatedAt, stationRenamedAt, stationVanishedAt, stationVisibleAt,
   lineStyleAt, retiredTracesAt, transferClosedAt, transferStartedAt, wpPositionAt,
 } from '../geo';
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
+import { measurePath, PATH_REF_ZOOM, projectPath, slicePath, vertexAtDistance } from './path';
 import type { TimelineBeat, View } from './timeline';
 import { lineTrackAt } from './track';
 
@@ -33,8 +34,8 @@ export interface DrawOpts {
   nameScale: number;
   /** Draw the line number as plain digits above the track. */
   showLineNumbers: boolean;
-  /** Eased progress of track growth (defaults to ease-out of `actionProgress`); the follow camera supplies a steadier pace. */
-  actionEase?: number;
+  /** Shared distance travelled by each opening tip, in projected pixels at PATH_REF_ZOOM. */
+  growthDistance: number | null;
   /** Duration of the current beat's action in ms (keeps station pop-ins brisk on long runs). */
   actionMs?: number;
 }
@@ -226,7 +227,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   const zoomScale = Math.max(0.65, Math.min(1.55, Math.pow(2, view.zoom - 12.2) * 0.75 + 0.45));
   const trackWidth = BASE_TRACK_WIDTH * zoomScale * lineWidth;
   const stationRadius = BASE_STATION_RADIUS * zoomScale * stationScale;
-  const easedAction = o.actionEase ?? easeOutCubic(actionProgress);
+  const pathScale = Math.pow(2, view.zoom - PATH_REF_ZOOM);
   const eventProgress = o.eventProgress ?? actionProgress;
   const easedEvent = easeOutCubic(eventProgress);
   const inAction = actionTs !== null && eventProgress < 1;
@@ -254,9 +255,10 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   let activeLineCount = 0;
   /**
    * Stations that open during the current beat pop in only once the growing stripe of their
-   * line reaches them. Value = arrival point in eased-action space (0..1).
+   * line reaches them. Value = arrival time as a fraction of the opening beat.
    */
   const stationReveal = new Map<string, number>();
+  const growth = o.focusBeat?.growth;
 
   Object.values(state.lines).forEach((baseLine) => {
     // colours (and badge/title below) follow the rename history at this moment
@@ -268,6 +270,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
 
     const closures = lineClosureState(line, state, simT);
     if (closures.wholeLineVanished) return;
+    const projected = projectPath(fullPath);
     const previousClosures = inAction ? lineClosureState(line, state, actionTs - 1) : null;
     const lineClosed = closures.wholeLine;
     const sidAt = (idx: number) => (validNodes[idx] as { id: string }).id;
@@ -306,23 +309,20 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
 
     let drawFrom = 0;
     let drawTo = maxVert;
-    // Where the growing tip starts on this beat (vertex index); tipSpan = how far it still travels.
-    let tipFrom = 0;
-    let tipSpan = 0;
-    let headFrom = 0;
     if (inGrowth && actionTs !== null) {
-      // The stripe grows only from what was already drawn right before this beat
-      // (track.oldStart..oldEnd), so nothing shows up ahead of its date.
       const { oldStart, oldEnd } = track;
-      drawFrom = oldStart * (1 - easedAction);
-      drawTo = oldEnd + (maxVert - oldEnd) * easedAction;
-      tipFrom = oldEnd;
-      tipSpan = Math.max(0, maxVert - oldEnd);
-      headFrom = oldStart;
-    }
+      const distances = oldStart > 0 || oldEnd < maxVert ?
+        growth?.distancesByLine.get(line.id) ?? measurePath(projected).distances : null;
+      const startDistance = distances?.[oldStart] ?? 0;
+      const endDistance = distances?.[oldEnd] ?? 0;
+      const longest = growth?.length ?? Math.max(startDistance, (distances?.[maxVert] ?? 0) - endDistance);
+      if (distances) {
+        const travelled = o.growthDistance ?? actionProgress * longest;
+        // Both ends advance by the same distance; a shorter run simply finishes sooner.
+        drawFrom = travelled > 0 ? vertexAtDistance(distances, startDistance - travelled) : oldStart;
+        drawTo = travelled > 0 ? vertexAtDistance(distances, endDistance + travelled) : oldEnd;
+      }
 
-    // Stations appearing on this beat are revealed by the moving stripe, not all at once.
-    if (inGrowth && actionTs !== null) {
       const seen = new Set<string>();
       visStIdx.forEach((idx) => {
         const sid = sidAt(idx);
@@ -331,11 +331,8 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
         if (stationVisibleAt(sid, state, actionTs - 1)) return; // already on the map before this beat
         let rel = idx - origin;
         if (closedLoop) { const n = subNodes.length; rel = ((rel % n) + n) % n; }
-        const v = rel * stepMul;
-        let at = 0; // infill station inside already-drawn track: appears right away
-        if (tipSpan > 1e-6 && v >= tipFrom) at = (v - tipFrom) / tipSpan; // reached by the growing end
-        else if (headFrom > 1e-6 && v <= headFrom) at = 1 - v / headFrom; // reached by the growing start
-        at = Math.max(0, Math.min(1, at));
+        const at = distances && longest > 0 ? Math.min(1,
+          Math.max(0, startDistance - distances[rel * stepMul], distances[rel * stepMul] - endDistance) / longest) : 0;
         const prev = stationReveal.get(sid);
         if (prev === undefined || at < prev) stationReveal.set(sid, at);
       });
@@ -372,7 +369,13 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const hasOpenTrack = tracks.some((seg) => !seg.closed);
     legendRows.push({ line, openCount, closedCount, lineClosed: !hasOpenTrack, closedTracks });
     if (hasOpenTrack && openCount >= 2) activeLineCount++;
-    if (!fullPxOnScreen(fullPath)) return;
+    const fullPx = projected.map(({ x, y }) => sx({ x: x * pathScale, y: y * pathScale }));
+    // A sparse straight segment can cross the viewport with both endpoints offscreen.
+    if (!fullPx.some((point, i) => {
+      const prev = fullPx[i - 1];
+      return prev && Math.max(prev.x, point.x) > -180 && Math.min(prev.x, point.x) < w + 180 &&
+        Math.max(prev.y, point.y) > -180 && Math.min(prev.y, point.y) < h + 180;
+    })) return;
 
     const openPaths: Px[][] = [];
     const closedPaths: Px[][] = [];
@@ -402,9 +405,8 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
 
         const chainLo = Math.max(tracks[i].v0, drawFrom);
         const chainHi = Math.min(tracks[j].v1, drawTo);
-        const chainSliced = slicePolyline(fullPath, chainLo, chainHi);
-        if (chainSliced.length >= 2) {
-          const chainPx = chainSliced.map((p) => sx(projectLL(p, view.zoom)));
+        const chainPx = slicePath(fullPx, chainLo, chainHi);
+        if (chainPx.length >= 2) {
           let cFrom: number;
           let cTo: number;
           if (seg.closed) {
@@ -427,9 +429,8 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       if (seg.closed && seg.traceOpacity <= 0) continue;
       const lo = Math.max(seg.v0, drawFrom);
       const hi = Math.min(seg.v1, drawTo);
-      const sliced = slicePolyline(fullPath, lo, hi);
-      if (sliced.length < 2) continue;
-      const px = sliced.map((p) => sx(projectLL(p, view.zoom)));
+      const px = slicePath(fullPx, lo, hi);
+      if (px.length < 2) continue;
 
       const closeMix = seg.wasClosed === seg.closed ? Number(seg.closed) : seg.closed ? easedEvent : 1 - easedEvent;
       if (closeMix <= 0) openPaths.push(px);
@@ -465,10 +466,6 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
         const badgeTrace = hasOpenTrack ? 1 : Math.max(0, ...tracks.filter((t) => t.closed).map((t) => t.traceOpacity));
         if (badgeTrace > 0.01 && onScreen(pt, 60)) midBadges.push({ line, pt, nx, ny, closed: !hasOpenTrack, traceOpacity: badgeTrace });
       }
-    }
-
-    function fullPxOnScreen(path: LatLng[]): boolean {
-      return path.some((p) => onScreen(sx(projectLL(p, view.zoom))));
     }
   });
 
@@ -555,7 +552,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     let revealScale: number | null = null;
     if (reveal !== undefined && actionProgress < 1) {
       const win = Math.max(0.012, Math.max(0.08, Math.min(0.3, 1 - reveal)) * popScale);
-      const local = (easedAction - reveal) / win;
+      const local = (actionProgress - reveal) / win;
       if (local <= 0) return;
       revealScale = Math.max(0.05, easeOutBack(Math.min(1, local)));
     }
