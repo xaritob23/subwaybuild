@@ -24,7 +24,7 @@ const STEPS: Step[] = [
     title: 'Player settings (press S)',
     points: [
       <>In the player press <b>S</b> (or the <b>⚙️ Settings</b> button) to open the settings window with three tabs.</>,
-      <><b>Screen</b>: show/hide the <b>map background</b>, <b>station names</b>, the compact <b>legend</b> and the <b>line numbers</b> above the tracks; global <b>station size</b>, <b>line thickness</b> and <b>name size</b> (0.5×–2.5×); <b>camera on openings</b> — follow the running opening point or show the whole new section; and separate speeds for <b>drawing new track</b> and the <b>whole animation</b>. Everything is saved inside the project JSON.</>,
+      <><b>Screen</b>: show/hide the <b>map background</b>, <b>station names</b>, the compact <b>legend</b>, the <b>line numbers</b> and the spreading <b>station ripple</b> around new or changing stations; global <b>station size</b>, <b>line thickness</b> and <b>name size</b> (0.5×–2.5×); <b>camera on openings</b> — follow the running opening point or show the whole new section; and separate speeds for <b>drawing new track</b> and the <b>whole animation</b>. Everything is saved inside the project JSON.</>,
       <><b>Video</b>: format (<b>MP4</b>/<b>WebM</b>), quality (<b>1080p / 720p / 480p</b>), frame rate (<b>30/60 fps</b>) and bitrate. Higher settings give a sharper but larger file.</>,
       <><b>Sound</b>: enable sound, pick generated background music (<b>Ambient / Pulse / Curious</b>) with its own volume, and switch on <b>sound effects</b> for events (openings chime, closures thud, realignments sweep). The soundtrack is mixed into the recorded video.</>,
     ],
@@ -45,7 +45,8 @@ const STEPS: Step[] = [
     title: 'Step 2 — Timeline, renames & transfers',
     points: [
       <>The <b>Timeline</b> under the map is the “current date” of your editing: the map shows the network as it is on that day (closed sections appear grey and dashed). <b>Event date</b> in its header is assigned to stations, waypoints, notes and other objects you place next. Ticks mark days with planned events — click one to jump there; the bold tick is today.</>,
-      <>A station becomes an interchange only when the second line reaches it. Open <b>⇄ Service and transfer</b> in the station inspector and set the <b>Transfer opening date</b>: until then the other lines do not go to the station. Each line's own service start can be set there too.</>,
+      <>A station becomes an interchange only when the second line reaches it. Open <b>⇄ Service and transfer</b> in the station inspector: building an interchange (🔗 Add station) fills the <b>Transfer opening date</b> from the current <b>Event date</b> automatically, and each line's own service start can be edited there too.</>,
+      <>To connect <b>two different stations</b>, pick one in <b>New passage to another station</b> and press <b>＋ Add transfer</b>. Its opening date is taken from the current <b>Event date</b> and can be changed later, along with closing and reopening dates.</>,
       <>In <b>🏷️ Name history</b> (stations) or <b>Edit line settings → Line name history</b> (lines) add dated renames — the animation updates labels, badges and the legend right on schedule.</>,
     ],
   },
@@ -53,7 +54,7 @@ const STEPS: Step[] = [
     emoji: '📍',
     title: 'Step 3 — Waypoints & station relocations',
     points: [
-      <>Switch to <b>+ Waypoint</b> and click the map to add invisible curve-control points between stations. Set an <b>Event date</b> and drag the waypoint: the track morphs to the new alignment on that date.</>,
+      <>Press <b>1</b> for <b>+ Station</b> and <b>2</b> for <b>+ Waypoint</b>, then click the map. Waypoints are invisible curve-control points between stations. Set an <b>Event date</b> and drag a waypoint: the track morphs to the new alignment on that date.</>,
       <>To move a station, set an <b>Event date</b> and drag the station on the map. <b>📍 Location history</b> keeps every dated position; the animation glides the station (and its lines) there on that date.</>,
       <>Turn off <b>Record moves (waypoints &amp; stations)</b> to drag things in the editor without changing any recorded keyframe or the animation.</>,
     ],

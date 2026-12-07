@@ -34,6 +34,8 @@ export interface DrawOpts {
   nameScale: number;
   /** Draw the line number as plain digits above the track. */
   showLineNumbers: boolean;
+  /** Expanding rings around stations that open, rename or relocate. */
+  showStationRipple: boolean;
   /** Shared distance travelled by each opening tip, in projected pixels at PATH_REF_ZOOM. */
   growthDistance: number | null;
   /** Duration of the current beat's action in ms (keeps station pop-ins brisk on long runs). */
@@ -573,7 +575,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const hasTransfer = (lids.length > 1 && interchangeStartedAt(st.id, state, simT)) || linkedStations.has(st.id);
     const r = stationRadius * scale;
 
-    if (isEvent && eventProgress < 1) {
+    if (o.showStationRipple && isEvent && eventProgress < 1) {
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, r + 28 * eventProgress * zoomScale, 0, Math.PI * 2);
       ctx.strokeStyle = lids.length && state.lines[lids[0]] ? lineStyleAt(state.lines[lids[0]], simT).bg : '#0b5fd1';
@@ -652,18 +654,20 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   // ---- 7. Focus pulse rings & event card ----
   const fb = o.focusBeat;
   if (fb && o.focusAlpha > 0.01) {
-    const phase = (o.nowMs % 1300) / 1300;
-    fb.highlightPts.slice(0, 8).forEach((ll) => {
-      const fp = sx(projectLL(ll, view.zoom));
-      if (!onScreen(fp)) return;
-      ctx.beginPath();
-      ctx.arc(fp.x, fp.y, stationRadius + (6 + 28 * phase) * zoomScale, 0, Math.PI * 2);
-      ctx.strokeStyle = fb.color;
-      ctx.globalAlpha = (1 - phase) * 0.85 * o.focusAlpha;
-      ctx.lineWidth = 3;
-      ctx.stroke();
-    });
-    ctx.globalAlpha = 1;
+    if (o.showStationRipple) {
+      const phase = (o.nowMs % 1300) / 1300;
+      fb.highlightPts.slice(0, 8).forEach((ll) => {
+        const fp = sx(projectLL(ll, view.zoom));
+        if (!onScreen(fp)) return;
+        ctx.beginPath();
+        ctx.arc(fp.x, fp.y, stationRadius + (6 + 28 * phase) * zoomScale, 0, Math.PI * 2);
+        ctx.strokeStyle = fb.color;
+        ctx.globalAlpha = (1 - phase) * 0.85 * o.focusAlpha;
+        ctx.lineWidth = 3;
+        ctx.stroke();
+      });
+      ctx.globalAlpha = 1;
+    }
 
     const icon =
       fb.kind === 'station' ? '🚉'
@@ -730,14 +734,39 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   ctx.fillText(counters, 25, 64);
   ctx.restore();
 
-  // ---- 9. Line legend (compact) ----
+  // ---- 9. Line legend (all lines, never truncated) ----
   if (o.showLegend && legendRows.length) {
-    const rows = legendRows.slice(0, 8);
     const pad = 8;
-    const rowH = 22;
-    const width = Math.max(150, Math.min(196, Math.round(w * 0.2)));
-    const height = pad * 2 + 12 + rows.length * rowH;
-    const x = w - width - 12;
+    const headerH = 12;
+    const baseRowH = 22;
+    const colGap = 8;
+    const maxHeight = Math.max(90, h - 20);
+    // Every line must be visible. If the list is too tall for one column, add columns
+    // and only then compact the rows; "+N more" is never used.
+    let cols = 1;
+    let perCol = legendRows.length;
+    let rowH = baseRowH;
+    for (let c = 1; c <= 4; c++) {
+      const candidatePerCol = Math.ceil(legendRows.length / c);
+      const needed = pad * 2 + headerH + candidatePerCol * baseRowH;
+      perCol = candidatePerCol;
+      if (needed <= maxHeight) { cols = c; rowH = baseRowH; break; }
+      if (c === 4) {
+        cols = 4;
+        rowH = Math.max(12, Math.min(baseRowH, Math.floor((maxHeight - pad * 2 - headerH) / perCol)));
+      }
+    }
+    // Keep the panel inside the canvas on narrow renders.
+    const maxColsByWidth = Math.max(1, Math.floor((w - 24 + colGap) / (130 + colGap)));
+    if (cols > maxColsByWidth) {
+      cols = maxColsByWidth;
+      perCol = Math.ceil(legendRows.length / cols);
+      rowH = Math.max(11, Math.min(baseRowH, Math.floor((maxHeight - pad * 2 - headerH) / perCol)));
+    }
+    const colWidth = Math.max(104, Math.min(196, Math.floor((w - 24 - (cols - 1) * colGap) / cols)));
+    const width = cols * colWidth + (cols - 1) * colGap;
+    const height = pad * 2 + headerH + Math.min(perCol, legendRows.length) * rowH;
+    const x = Math.max(8, w - width - 12);
     const y = 10;
     ctx.save();
     roundRect(ctx, x, y, width, height, 8);
@@ -751,42 +780,44 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     ctx.font = '700 8px system-ui, sans-serif';
     ctx.fillStyle = textSub;
     ctx.fillText('LINES', x + pad, y + pad + 6);
-    rows.forEach((row, i) => {
+    const compact = rowH < 17;
+    legendRows.forEach((row, i) => {
+      const col = Math.floor(i / perCol);
+      const rowInCol = i - col * perCol;
+      const cx = x + col * (colWidth + colGap);
+      const ry = y + pad + headerH + rowInCol * rowH;
       const id = lineIdentityAt(row.line, simT);
-      const ry = y + pad + 12 + i * rowH;
-      const bx = x + pad + 6;
-      const by = ry + 9;
+      const bx = cx + pad + 6;
+      const by = ry + rowH / 2;
       ctx.globalAlpha = row.lineClosed ? 0.55 : 1;
       ctx.beginPath();
-      ctx.arc(bx, by, 6.5, 0, Math.PI * 2);
+      ctx.arc(bx, by, Math.min(6.5, Math.max(4, rowH / 2 - 1)), 0, Math.PI * 2);
       ctx.fillStyle = row.lineClosed ? CLOSED_GREY : row.line.bg;
       ctx.fill();
-      ctx.font = '700 7px system-ui, sans-serif';
+      ctx.font = `700 ${rowH < 15 ? 6 : 7}px system-ui, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = row.lineClosed ? '#fff' : row.line.fg;
-      ctx.fillText(id.label, bx, by + 0.5);
+      ctx.fillText(truncate(ctx, id.label, 12), bx, by + 0.5);
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
-      const tx = x + pad + 18;
-      const maxW = width - pad * 2 - 20;
+      const tx = cx + pad + 18;
+      const maxW = colWidth - pad * 2 - 20;
       ctx.font = '700 9.5px system-ui, sans-serif';
       ctx.fillStyle = row.lineClosed ? CLOSED_GREY : text;
-      ctx.fillText(truncate(ctx, id.displayName, maxW), tx, ry + 7);
-      ctx.font = '500 8px system-ui, sans-serif';
-      ctx.fillStyle = textSub;
-      const closedTrackText = row.closedTracks ? ` | ${row.closedTracks} closed` : '';
-      const stats = row.lineClosed
-        ? `closed · ${row.openCount + row.closedCount} st.`
-        : `${row.openCount} st.${row.closedCount ? ` · ${row.closedCount} closed` : ''}${closedTrackText}`;
-      ctx.fillText(truncate(ctx, stats, maxW), tx, ry + 17);
+      const nameY = compact ? ry + rowH / 2 + 3.5 : ry + rowH / 2 - 1.5;
+      ctx.fillText(truncate(ctx, id.displayName, maxW), tx, nameY);
+      if (!compact) {
+        ctx.font = '500 8px system-ui, sans-serif';
+        ctx.fillStyle = textSub;
+        const closedTrackText = row.closedTracks ? ` | ${row.closedTracks} closed` : '';
+        const stats = row.lineClosed
+          ? `closed · ${row.openCount + row.closedCount} st.`
+          : `${row.openCount} st.${row.closedCount ? ` · ${row.closedCount} closed` : ''}${closedTrackText}`;
+        ctx.fillText(truncate(ctx, stats, maxW), tx, ry + rowH / 2 + 7.5);
+      }
       ctx.globalAlpha = 1;
     });
-    if (legendRows.length > rows.length) {
-      ctx.font = '500 8px system-ui, sans-serif';
-      ctx.fillStyle = textSub;
-      ctx.fillText(`+${legendRows.length - rows.length} more`, x + pad, y + height - 3);
-    }
     ctx.restore();
   }
 

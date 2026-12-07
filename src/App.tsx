@@ -67,6 +67,7 @@ function cleanSettings(raw: unknown, legacyAppearance?: unknown): PlayerSettings
     showNames: typeof r.showNames === 'boolean' ? r.showNames : DEFAULT_PLAYER_SETTINGS.showNames,
     showLegend: typeof r.showLegend === 'boolean' ? r.showLegend : DEFAULT_PLAYER_SETTINGS.showLegend,
     showLineNumbers: typeof r.showLineNumbers === 'boolean' ? r.showLineNumbers : DEFAULT_PLAYER_SETTINGS.showLineNumbers,
+    showStationRipple: typeof r.showStationRipple === 'boolean' ? r.showStationRipple : DEFAULT_PLAYER_SETTINGS.showStationRipple,
     cameraMode: oneOf(r.cameraMode, ['follow', 'frame'] as const, DEFAULT_PLAYER_SETTINGS.cameraMode),
     playbackSpeed: cleanSpeed(r.playbackSpeed, DEFAULT_PLAYER_SETTINGS.playbackSpeed),
     trackGrowthSpeed: normalizeTrackGrowthSpeed(r.trackGrowthSpeed),
@@ -234,6 +235,21 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [closureDraft, showPlayback, tutorialOpen]);
 
+  // 1 / 2 switch the map click tool between stations and waypoints.
+  useEffect(() => {
+    if (showPlayback || tutorialOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key !== '1' && e.key !== '2') return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+      e.preventDefault();
+      setEditMode(e.key === '1' ? 'station' : 'waypoint');
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showPlayback, tutorialOpen]);
+
   const showToast = (msg: string) => {
     setToast({ msg, id: Date.now() });
     window.clearTimeout(toastTimer.current);
@@ -324,16 +340,53 @@ export default function App() {
   };
   const addStationToActiveLine = (sid: string) => {
     if (!activeLineId) return;
+    const interchangeDate = editorDate || null;
     setState((p) => {
       const line = p.lines[activeLineId];
       const st = p.stations[sid];
       if (!line || !st || line.nodes.some((n) => n.type === 'station' && n.id === sid)) return p;
       const idx = mapRef.current ? findInsertion(mapRef.current, p, line, st.latlng) : line.nodes.length - 1;
-      return { ...p, lines: { ...p.lines, [line.id]: { ...line, nodes: insertNode(line.nodes, { type: 'station', id: sid } as LineNode, idx) } } };
+      // Building an interchange: the station is already served by another line, so the
+      // transfer opening row starts on the current Event date (still editable afterwards).
+      const alreadyServed = Object.values(p.lines).some(
+        (l) => l.id !== line.id && l.nodes.some((n) => n.type === 'station' && n.id === sid),
+      );
+      const stations = alreadyServed && interchangeDate && !st.transferDate
+        ? { ...p.stations, [sid]: { ...st, transferDate: interchangeDate } }
+        : p.stations;
+      // The stop's "serves this station from" row also starts on the Event date of the build.
+      const stop: LineNode = { type: 'station', id: sid, ...(alreadyServed && interchangeDate ? { openDate: interchangeDate } : {}) };
+      return { ...p, stations, lines: { ...p.lines, [line.id]: { ...line, nodes: insertNode(line.nodes, stop, idx) } } };
     });
     setSelectedWaypointId(null);
     setSelectedStationId(sid);
-    showToast('Interchange added — set its Transfer opening date if it opens later');
+    showToast(`Interchange added · transfer opens ${interchangeDate || 'automatically'}`);
+  };
+  /** New pedestrian passage between two different stations; opening date = current Event date. */
+  const addTransfer = (a: string, b: string, openingDate: string | null = editorDate || null) => {
+    if (!a || !b || a === b || !state.stations[a] || !state.stations[b]) return;
+    const exists = Object.values(state.transfers ?? {}).some(
+      (t) => (t.a === a && t.b === b) || (t.a === b && t.b === a),
+    );
+    if (exists) {
+      showToast('These stations are already connected by a transfer');
+      return;
+    }
+    const id = genId();
+    setState((p) => (
+      p.stations[a] && p.stations[b]
+        ? { ...p, transfers: { ...(p.transfers ?? {}), [id]: { id, a, b, openDate: openingDate || null } } }
+        : p
+    ));
+    showToast(`Transfer to ${state.stations[b].name} added · opens ${openingDate || 'automatically'}`);
+  };
+  const deleteTransfer = (id: string) => {
+    setState((p) => {
+      const transfers = { ...(p.transfers ?? {}) };
+      delete transfers[id];
+      return { ...p, transfers };
+    });
+    showToast('Transfer removed');
   };
   const updateStation = (id: string, patch: Partial<Station>) => {
     setState((p) => {
@@ -1025,7 +1078,7 @@ export default function App() {
     ? '🚧 Closure selection — click track sections and stations on the map to toggle them (Esc = cancel)'
     : !activeLine
       ? 'Select or create a line, then click the map'
-      : `Line ${activeLine.label} — click to add ${editMode === 'waypoint' ? 'waypoints' : 'stations'} · drag markers to move`;
+      : `Line ${activeLine.label} — click to add ${editMode === 'waypoint' ? 'waypoints' : 'stations'} · 1 station · 2 waypoint · drag markers to move`;
 
   return (
     <div className="flex h-dvh w-screen overflow-hidden bg-[var(--bg)] text-[var(--text)]">
@@ -1088,6 +1141,7 @@ export default function App() {
         onAddStationRename={addStationRename} onUpdateStationRename={updateStationRename} onDeleteStationRename={deleteStationRename}
         onUpdateStationMoveDate={updateStationMoveDate} onDeleteStationMove={deleteStationMove}
         onUpdateStopDate={updateStopDate} onUpdateTransferDate={updateTransferDate} onUpdateTransferClosure={updateTransferClosure}
+        onAddTransfer={addTransfer} onDeleteTransfer={deleteTransfer}
         onAddStationToActiveLine={addStationToActiveLine}
         onDeleteStation={deleteStation} onFocusStation={focusStation}
         onStartClosurePick={startClosurePick} onEditClosure={editClosure} onUpdateClosureDraft={setClosureDraft}

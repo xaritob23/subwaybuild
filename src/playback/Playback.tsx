@@ -216,6 +216,7 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
                 <Toggle label="Show station names" checked={settings.showNames} onChange={(v) => set({ showNames: v })} />
                 <Toggle label="Show line legend" hint="Compact legend in the top-right corner" checked={settings.showLegend} onChange={(v) => set({ showLegend: v })} />
                 <Toggle label="Show line numbers" hint="The line's number as plain digits above the track" checked={settings.showLineNumbers} onChange={(v) => set({ showLineNumbers: v })} />
+                <Toggle label="Station ripple" hint="Spreading rings around stations that open, rename or move. Off = stations appear without the bloom." checked={settings.showStationRipple} onChange={(v) => set({ showStationRipple: v })} />
               </div>
               <div className="border-t border-[var(--border)] pt-2">
                 <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">🎥 Camera on openings</div>
@@ -512,7 +513,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
           simT: sample.simT, view: activeView, focusBeat: sample.focusBeat, focusAlpha: sample.focusAlpha,
           actionProgress: sample.actionProgress, eventProgress: sample.eventProgress, actionTs: sample.actionTs, showNames: p.settings.showNames, nowMs,
           stationScale: p.settings.stationScale, lineWidth: p.settings.lineWidth, nameScale: p.settings.nameScale,
-          showLineNumbers: p.settings.showLineNumbers, growthDistance: sample.growthDistance, actionMs: sample.focusBeat?.actionMs,
+          showLineNumbers: p.settings.showLineNumbers, showStationRipple: p.settings.showStationRipple,
+          growthDistance: sample.growthDistance, actionMs: sample.focusBeat?.actionMs,
         }, p.state);
       }
 

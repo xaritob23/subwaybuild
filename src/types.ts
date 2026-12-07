@@ -147,6 +147,8 @@ export interface PlayerSettings {
   showLegend: boolean;
   /** Line number drawn as plain digits above the track. */
   showLineNumbers: boolean;
+  /** Expanding rings around stations that open, rename or relocate. */
+  showStationRipple: boolean;
   /**
    * Camera on beats where track opens: 'follow' travels with the running opening point,
    * 'frame' shows the whole new section at once.
@@ -180,6 +182,7 @@ export const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   showNames: true,
   showLegend: true,
   showLineNumbers: true,
+  showStationRipple: true,
   cameraMode: 'follow',
   playbackSpeed: 1,
   trackGrowthSpeed: DEFAULT_TRACK_GROWTH_SPEED,

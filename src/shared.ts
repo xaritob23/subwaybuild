@@ -1,4 +1,4 @@
-import type { LineNode, SharedStretchNode, StationStop, WaypointNode } from './types';
+import type { LineNode, StationStop, WaypointNode } from './types';
 
 /**
  * Geometry of shared stretches ("this line runs along that line").
@@ -9,7 +9,6 @@ import type { LineNode, SharedStretchNode, StationStop, WaypointNode } from './t
 
 export const isStationNode = (n: LineNode): n is StationStop => n.type === 'station';
 export const isWaypointNode = (n: LineNode): n is WaypointNode => n.type === 'waypoint';
-export const isSharedNode = (n: LineNode): n is SharedStretchNode => n.type === 'shared';
 
 /** Normal (screen-space, x right / y down) of a polyline at every point. */
 function normalsOf(pts: { x: number; y: number }[]): { tx: number; ty: number; cum: number }[] {

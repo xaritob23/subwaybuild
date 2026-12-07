@@ -51,6 +51,8 @@ export interface PanelProps {
   onUpdateStopDate: (lineId: string, stationId: string, date: string | null) => void;
   onUpdateTransferDate: (id: string, date: string | null) => void;
   onUpdateTransferClosure: (id: string, patch: { closeDate?: string | null; reopenDate?: string | null }) => void;
+  onAddTransfer: (a: string, b: string, openingDate?: string | null) => void;
+  onDeleteTransfer: (id: string) => void;
   onAddStationToActiveLine: (sid: string) => void;
   onDeleteStation: (id: string) => void;
   onFocusStation: (id: string) => void;
@@ -96,6 +98,9 @@ export default function Panel(props: PanelProps) {
   const [nf, setNf] = useState({ label: '', title: '', bg: '#e53935', fg: '#ffffff', openDate: '' });
   const [nfDateTouched, setNfDateTouched] = useState(false);
   const [routeOpen, setRouteOpen] = useState(true);
+  const [transferTarget, setTransferTarget] = useState('');
+  /** Explicit opening date for the new passage; blank means "follow the Event date". */
+  const [transferOpenDate, setTransferOpenDate] = useState('');
 
   const activeLine = activeLineId ? state.lines[activeLineId] ?? null : null;
   /** Timeline date: line badges/colours in the panel match what the map shows on this day. */
@@ -253,6 +258,7 @@ export default function Panel(props: PanelProps) {
                     className={'flex-1 rounded-md border px-2 py-1.5 text-[11px] font-semibold ' +
                       (editMode === mode ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-2)]')}>
                     + {mode === 'station' ? 'Station' : 'Waypoint'}
+                    <span className="ml-1 rounded border border-current px-1 text-[9px] opacity-70">{mode === 'station' ? '1' : '2'}</span>
                   </button>
                 ))}
               </div>
@@ -534,33 +540,75 @@ export default function Panel(props: PanelProps) {
                         )}
                       </div>
                     )}
-                    {stationTransfers.map((transfer) => {
-                      const other = state.stations[transfer.a === selStation.id ? transfer.b : transfer.a];
-                      const invalid = Boolean(transfer.closeDate && transfer.reopenDate && !readClosurePeriod(transfer));
-                      return (
-                        <div key={transfer.id} className="space-y-1 rounded border border-[var(--border)] bg-[var(--panel)] p-2">
-                          <label className="block text-[10px] text-[var(--text-2)]">Passage to {other ? stationNameAt(other) : 'station'} — opening date
-                            <input type="date" aria-label={`Passage to ${other?.name ?? 'station'} opening date`} className={inputCls + ' mt-0.5'} value={transfer.openDate ?? ''} onChange={(e) => props.onUpdateTransferDate(transfer.id, e.target.value || null)} />
-                          </label>
-                          <div className="grid grid-cols-2 gap-2">
-                            <label className="min-w-0 text-[10px] text-[var(--text-2)]">Closing date
-                              <input type="date" aria-label={`Passage to ${other?.name ?? 'station'} closing date`} className={inputCls + ' mt-0.5'} value={transfer.closeDate ?? ''}
-                                onChange={(e) => props.onUpdateTransferClosure(transfer.id, { closeDate: e.target.value || null, reopenDate: e.target.value ? transfer.reopenDate : null })} />
-                            </label>
-                            <label className="min-w-0 text-[10px] text-[var(--text-2)]">Reopening date
-                              <input type="date" aria-label={`Passage to ${other?.name ?? 'station'} reopening date`} className={inputCls + ' mt-0.5'} disabled={!transfer.closeDate} value={transfer.reopenDate ?? ''}
-                                onChange={(e) => props.onUpdateTransferClosure(transfer.id, { reopenDate: e.target.value || null })} />
-                            </label>
-                          </div>
-                          <p className={'text-[10px] ' + (invalid ? 'text-[var(--danger)]' : 'text-[var(--text-2)]')}>
-                            {invalid ? 'Reopening must be after closing.' : 'Blank closing = passage always open after opening. Blank reopening = permanent closure.'}
-                          </p>
-                        </div>
-                      );
-                    })}
                   </div>
                 </details>
               )}
+              <details className="border-t border-[var(--border)] pt-2 text-[11px]" open>
+                <summary className="cursor-pointer font-semibold">⇄ Transfers and passages{stationTransfers.length ? ` (${stationTransfers.length})` : ''}</summary>
+                <div className="mt-2 space-y-2">
+                  <div className="rounded border border-dashed border-[var(--accent)] bg-[var(--accent-soft)] p-2">
+                    <p className="text-[10px] font-semibold text-[var(--accent)]">⇄ New passage to another station</p>
+                    <select aria-label="Station to connect by transfer" value={transferTarget} onChange={(e) => setTransferTarget(e.target.value)}
+                      className={inputCls + ' mt-1'}>
+                      <option value="">Select a station…</option>
+                      {Object.values(state.stations)
+                        .filter((s) => s.id !== selStation.id && !stationTransfers.some((t) => t.a === s.id || t.b === s.id))
+                        .sort((a, b) => stationNameAt(a).localeCompare(stationNameAt(b)))
+                        .map((s) => <option key={s.id} value={s.id}>{stationNameAt(s)}</option>)}
+                    </select>
+                    <label className="mt-1 block text-[10px] text-[var(--text-2)]">Opening date <span className="text-[var(--accent)]">(from Event date)</span>
+                      <input type="date" aria-label="New transfer opening date" className={inputCls + ' mt-0.5'}
+                        value={transferOpenDate || editorDate}
+                        onChange={(e) => setTransferOpenDate(e.target.value)} />
+                    </label>
+                    <p className="mt-1 text-[10px] leading-snug text-[var(--text-2)]">
+                      Pre-filled with the current <b className="text-[var(--text)]">Event date</b>
+                      {editorDate ? ` (${fmtDate(editorT)})` : ''}; change it here if the passage opens later.
+                    </p>
+                    <button type="button" disabled={!transferTarget}
+                      onClick={() => {
+                        props.onAddTransfer(selStation.id, transferTarget, transferOpenDate || editorDate || null);
+                        setTransferTarget('');
+                        setTransferOpenDate('');
+                      }}
+                      className="mt-1.5 w-full rounded-md border border-[var(--accent)] bg-[var(--accent)] py-1.5 text-[11px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40">
+                      ＋ Add transfer
+                    </button>
+                  </div>
+                  {stationTransfers.length === 0 && (
+                    <p className="text-[10px] leading-snug text-[var(--text-2)]">No passages yet. A transfer can link this station to any other station, even on another line or in another part of the network.</p>
+                  )}
+                  {stationTransfers.map((transfer) => {
+                    const other = state.stations[transfer.a === selStation.id ? transfer.b : transfer.a];
+                    const invalid = Boolean(transfer.closeDate && transfer.reopenDate && !readClosurePeriod(transfer));
+                    return (
+                      <div key={transfer.id} className="space-y-1 rounded border border-[var(--border)] bg-[var(--panel)] p-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="min-w-0 truncate text-[10px] font-semibold text-[var(--text)]">⇄ Passage to {other ? stationNameAt(other) : 'station'}</p>
+                          <button type="button" onClick={() => props.onDeleteTransfer(transfer.id)}
+                            className="flex-shrink-0 text-[10px] font-semibold text-[var(--danger)] hover:underline">Remove</button>
+                        </div>
+                        <label className="block text-[10px] text-[var(--text-2)]">Opening date
+                          <input type="date" aria-label={`Passage to ${other?.name ?? 'station'} opening date`} className={inputCls + ' mt-0.5'} value={transfer.openDate ?? ''} onChange={(e) => props.onUpdateTransferDate(transfer.id, e.target.value || null)} />
+                        </label>
+                        <div className="grid grid-cols-2 gap-2">
+                          <label className="min-w-0 text-[10px] text-[var(--text-2)]">Closing date
+                            <input type="date" aria-label={`Passage to ${other?.name ?? 'station'} closing date`} className={inputCls + ' mt-0.5'} value={transfer.closeDate ?? ''}
+                              onChange={(e) => props.onUpdateTransferClosure(transfer.id, { closeDate: e.target.value || null, reopenDate: e.target.value ? transfer.reopenDate : null })} />
+                          </label>
+                          <label className="min-w-0 text-[10px] text-[var(--text-2)]">Reopening date
+                            <input type="date" aria-label={`Passage to ${other?.name ?? 'station'} reopening date`} className={inputCls + ' mt-0.5'} disabled={!transfer.closeDate} value={transfer.reopenDate ?? ''}
+                              onChange={(e) => props.onUpdateTransferClosure(transfer.id, { reopenDate: e.target.value || null })} />
+                          </label>
+                        </div>
+                        <p className={'text-[10px] ' + (invalid ? 'text-[var(--danger)]' : 'text-[var(--text-2)]')}>
+                          {invalid ? 'Reopening must be after closing.' : 'Blank closing = passage always open after opening. Blank reopening = permanent closure.'}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </details>
               {activeLine && !activeStop && (
                 <button onClick={() => props.onAddStationToActiveLine(selStation.id)}
                   className="w-full rounded-md border border-[var(--accent)] bg-[var(--accent-soft)] py-1.5 text-[11px] font-semibold text-[var(--accent)]">
