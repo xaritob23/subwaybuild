@@ -637,16 +637,30 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       const lw = ctx.measureText(label).width + 10;
       const lh = fontPx + 4;
       const lx = pt.x;
-      const ly = pt.y + labelOffset + fontPx / 2;
-      const box = { x0: lx - lw / 2, y0: ly - lh / 2, x1: lx + lw / 2, y1: ly + lh / 2 };
-      if (placed.some((b) => box.x0 < b.x1 && box.x1 > b.x0 && box.y0 < b.y1 && box.y1 > b.y0)) return;
-      placed.push(box);
+      // Candidate positions in priority order: below, above, right, left.
+      // The first one that does not overlap an already placed label wins.
+      const candidates = [
+        { x: lx, y: pt.y + labelOffset + fontPx / 2 },
+        { x: lx, y: pt.y - labelOffset - fontPx / 2 },
+        { x: lx + lw / 2 + labelOffset, y: pt.y },
+        { x: lx - lw / 2 - labelOffset, y: pt.y },
+      ];
+      let chosen: { x: number; y: number } | null = null;
+      for (const cand of candidates) {
+        const box = { x0: cand.x - lw / 2, y0: cand.y - lh / 2, x1: cand.x + lw / 2, y1: cand.y + lh / 2 };
+        if (!placed.some((b) => box.x0 < b.x1 && box.x1 > b.x0 && box.y0 < b.y1 && box.y1 > b.y0)) {
+          chosen = cand;
+          break;
+        }
+      }
+      if (!chosen) return;
+      placed.push({ x0: chosen.x - lw / 2, y0: chosen.y - lh / 2, x1: chosen.x + lw / 2, y1: chosen.y + lh / 2 });
       ctx.globalAlpha = closed ? 0.6 * traceOpacity : 1;
       ctx.strokeStyle = dark ? 'rgba(20,22,25,0.9)' : 'rgba(255,255,255,0.92)';
       ctx.lineWidth = 4;
-      ctx.strokeText(label, lx, ly);
+      ctx.strokeText(label, chosen.x, chosen.y);
       ctx.fillStyle = closed ? CLOSED_GREY : text;
-      ctx.fillText(label, lx, ly);
+      ctx.fillText(label, chosen.x, chosen.y);
       ctx.globalAlpha = 1;
     });
   }
