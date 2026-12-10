@@ -66,6 +66,7 @@ function cleanSettings(raw: unknown, legacyAppearance?: unknown): PlayerSettings
     showMapBg: typeof r.showMapBg === 'boolean' ? r.showMapBg : DEFAULT_PLAYER_SETTINGS.showMapBg,
     showNames: typeof r.showNames === 'boolean' ? r.showNames : DEFAULT_PLAYER_SETTINGS.showNames,
     showLegend: typeof r.showLegend === 'boolean' ? r.showLegend : DEFAULT_PLAYER_SETTINGS.showLegend,
+    showLegendBg: typeof r.showLegendBg === 'boolean' ? r.showLegendBg : DEFAULT_PLAYER_SETTINGS.showLegendBg,
     showLineNumbers: typeof r.showLineNumbers === 'boolean' ? r.showLineNumbers : DEFAULT_PLAYER_SETTINGS.showLineNumbers,
     showStationRipple: typeof r.showStationRipple === 'boolean' ? r.showStationRipple : DEFAULT_PLAYER_SETTINGS.showStationRipple,
     cameraMode: oneOf(r.cameraMode, ['follow', 'frame'] as const, DEFAULT_PLAYER_SETTINGS.cameraMode),
@@ -181,7 +182,7 @@ function buildDemoState(): AppState {
 }
 
 export default function App() {
-  const [state, setState] = useState<AppState>({ stations: {}, lines: {}, transfers: {}, closures: {}, notes: {} });
+  const [state, setState] = useState<AppState>({ stations: {}, lines: {}, transfers: {}, closures: {}, notes: {}, captions: {} });
   const [activeLineId, setActiveLineId] = useState<string | null>(null);
   const [selectedStationId, setSelectedStationId] = useState<string | null>(null);
   const [selectedWaypointId, setSelectedWaypointId] = useState<string | null>(null);
@@ -307,7 +308,7 @@ export default function App() {
         const segments = cl.segments.filter((s) => s.lineId !== id && stations[s.fromStationId] && stations[s.toStationId]);
         if (stationIds.length || segments.length) closures[cl.id] = { ...cl, stationIds, segments };
       });
-      return { stations, lines, transfers, closures, notes: p.notes ?? {} };
+      return { stations, lines, transfers, closures, notes: p.notes ?? {}, captions: p.captions ?? {} };
     });
     if (activeLineId === id) setActiveLineId(null);
     setSelectedWaypointId(null);
@@ -485,7 +486,7 @@ export default function App() {
         const segments = cl.segments.filter((s) => s.fromStationId !== id && s.toStationId !== id);
         if (stationIds.length || segments.length) closures[cl.id] = { ...cl, stationIds, segments };
       });
-      return { stations, lines, transfers, closures, notes: p.notes ?? {} };
+      return { stations, lines, transfers, closures, notes: p.notes ?? {}, captions: p.captions ?? {} };
     });
     if (selectedStationId === id) setSelectedStationId(null);
     showToast('Station deleted');
@@ -762,6 +763,15 @@ export default function App() {
     });
     showToast('Note removed');
   };
+  const updateEventCaption = (date: string, text: string) => {
+    if (!date) return;
+    setState((p) => {
+      const captions = { ...(p.captions ?? {}) };
+      if (text) captions[date] = text;
+      else delete captions[date];
+      return { ...p, captions };
+    });
+  };
 
   // ---------- Auto dates & Demo ----------
   const autoAssignDates = () => {
@@ -818,7 +828,7 @@ export default function App() {
     const data = {
       version: 33,
       savedAt: new Date().toISOString(),
-      stations: state.stations, lines: state.lines, transfers: state.transfers ?? {}, closures: state.closures ?? {}, notes: state.notes ?? {},
+      stations: state.stations, lines: state.lines, transfers: state.transfers ?? {}, closures: state.closures ?? {}, notes: state.notes ?? {}, captions: state.captions ?? {},
       playerSettings: settings,
       settings: { dark, tilesKey, editorDate, recordMoves },
     };
@@ -1036,7 +1046,14 @@ export default function App() {
           notes[id] = { id, date: n.date, text: n.text };
         });
 
-        setState({ stations, lines, transfers, closures, notes });
+        const captions: Record<string, string> = {};
+        if (data.captions && typeof data.captions === 'object' && !Array.isArray(data.captions)) {
+          Object.entries(data.captions as Record<string, unknown>).forEach(([date, text]) => {
+            if (typeof text === 'string' && text.trim() && parseDate(date) !== null) captions[date] = text;
+          });
+        }
+
+        setState({ stations, lines, transfers, closures, notes, captions });
         setActiveLineId(null);
         setSelectedStationId(null);
         setSelectedWaypointId(null);
@@ -1065,7 +1082,7 @@ export default function App() {
 
   const clearAll = () => {
     if (!window.confirm('Clear the whole map?')) return;
-    setState({ stations: {}, lines: {}, transfers: {}, closures: {}, notes: {} });
+    setState({ stations: {}, lines: {}, transfers: {}, closures: {}, notes: {}, captions: {} });
     setActiveLineId(null);
     setSelectedStationId(null);
     setSelectedWaypointId(null);
@@ -1106,7 +1123,7 @@ export default function App() {
 
         {/* Timeline: the map shows the network on the selected date; ticks = planned dates, bold tick = today */}
         <div className="absolute inset-x-3 bottom-9 z-[760] mx-auto max-w-[980px]">
-          <Timeline state={state} value={editorDate} onChange={setEditorDate} />
+          <Timeline state={state} value={editorDate} onChange={setEditorDate} onUpdateEventCaption={updateEventCaption} />
         </div>
 
         <div className="pointer-events-none absolute inset-x-0 bottom-0 z-[750] flex items-center justify-between border-t border-[var(--border)] bg-[var(--panel)]/85 px-3 py-1 text-[10px] text-[var(--text-2)] backdrop-blur">
@@ -1152,6 +1169,7 @@ export default function App() {
         onSaveClosureDraft={saveClosureDraft} onCancelClosureDraft={() => setClosureDraft(null)} onDeleteClosure={deleteClosure}
         continuation={continuation} onContinueLine={continueLine} onStopContinuation={stopContinuation}
         onAddNote={addNote} onUpdateNote={updateNote} onDeleteNote={deleteNote}
+        onUpdateEventCaption={updateEventCaption}
         onUpdateWaypointEventDate={updateWaypointEventDate} onDeleteWaypointEvent={deleteWaypointEvent} onDeleteWaypoint={deleteWaypoint}
         onLoadDemo={loadDemo} onHelp={() => openTutorial(0)}
         onSave={saveToFile} onLoad={loadFromFile} onAnimate={() => setShowPlayback(true)} onClearAll={clearAll}
@@ -1159,6 +1177,7 @@ export default function App() {
 
       {showPlayback && (
         <Playback state={state} dark={dark} settings={settings} onSettingsChange={setSettings}
+          onUpdateEventCaption={updateEventCaption}
           onClose={() => setShowPlayback(false)} onAutoAssignDates={autoAssignDates} onHelp={() => openTutorial(6)} />
       )}
 

@@ -68,6 +68,7 @@ export interface PanelProps {
   onAddNote: () => void;
   onUpdateNote: (id: string, patch: { date?: string; text?: string }) => void;
   onDeleteNote: (id: string) => void;
+  onUpdateEventCaption: (date: string, text: string) => void;
   onUpdateWaypointEventDate: (lineId: string, wpId: string, idx: number, date: string | null) => void;
   onDeleteWaypointEvent: (lineId: string, wpId: string, idx: number) => void;
   onDeleteWaypoint: (lineId: string, wpId: string) => void;
@@ -467,6 +468,61 @@ export default function Panel(props: PanelProps) {
           })()}
         </div>
         </Collapsible>
+        </div>
+
+        {/* Event captions: optional text displayed at the bottom of the screen during an event */}
+        <div className="border-b border-[var(--border)]">
+          <Collapsible
+            title="💬 Event captions"
+            badge={Object.values(state.captions ?? {}).filter((v) => v.trim().length > 0).length || undefined}
+          >
+            <div className="px-3.5 pb-3">
+              <p className="mb-2 text-[10px] leading-snug text-[var(--text-2)]">
+                Optional caption shown at the bottom of the animation for any event date (leave blank for none).
+              </p>
+              {(() => {
+                const byDate = new Map<string, { date: string; ts: number; color: string; titles: string[] }>();
+                events.forEach((ev) => {
+                  const row = byDate.get(ev.date) ?? { date: ev.date, ts: ev.ts, color: ev.color, titles: [] };
+                  if (row.titles.length < 3) row.titles.push(ev.title);
+                  byDate.set(ev.date, row);
+                });
+                const rows = [...byDate.values()].sort((a, b) => a.ts - b.ts);
+                if (!rows.length) {
+                  return <div className="text-[11px] italic text-[var(--text-2)]">No dated events yet.</div>;
+                }
+                return (
+                  <div className="max-h-60 space-y-1.5 overflow-y-auto pr-0.5">
+                    {rows.map((row) => {
+                      const val = state.captions?.[row.date] ?? '';
+                      return (
+                        <div key={row.date} className="space-y-1 rounded-md border border-[var(--border)] bg-[var(--panel-2)] p-2">
+                          <button
+                            type="button"
+                            onClick={() => props.setEditorDate(row.date)}
+                            className="flex w-full items-center gap-1.5 text-left"
+                            title="Jump Timeline to this event date"
+                          >
+                            <span className="h-2 w-2 flex-shrink-0 rounded-full" style={{ background: row.color }} />
+                            <span className="text-[10px] font-bold text-[var(--text)]">{fmtDate(row.ts)}</span>
+                            <span className="min-w-0 flex-1 truncate text-[10px] text-[var(--text-2)]">· {row.titles.join(' / ')}</span>
+                          </button>
+                          <input
+                            type="text"
+                            aria-label={`Caption for ${row.date}`}
+                            placeholder="Caption shown at the bottom…"
+                            className={inputCls}
+                            value={val}
+                            onChange={(e) => props.onUpdateEventCaption(row.date, e.target.value)}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+            </div>
+          </Collapsible>
         </div>
 
         {/* Station inspector */}

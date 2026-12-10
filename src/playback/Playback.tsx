@@ -12,6 +12,7 @@ interface Props {
   dark: boolean;
   settings: PlayerSettings;
   onSettingsChange: (next: PlayerSettings) => void;
+  onUpdateEventCaption?: (date: string, text: string) => void;
   onClose: () => void;
   onAutoAssignDates: () => void;
   onHelp: () => void;
@@ -215,6 +216,9 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
                 <Toggle label="Show map background" hint="OpenStreetMap tiles; off = clean schematic grid" checked={settings.showMapBg} onChange={(v) => set({ showMapBg: v })} />
                 <Toggle label="Show station names" checked={settings.showNames} onChange={(v) => set({ showNames: v })} />
                 <Toggle label="Show line legend" hint="Compact legend in the top-right corner" checked={settings.showLegend} onChange={(v) => set({ showLegend: v })} />
+                {settings.showLegend && (
+                  <Toggle label="Legend background" hint="Off = line badges and names directly over the map without a box" checked={settings.showLegendBg} onChange={(v) => set({ showLegendBg: v })} />
+                )}
                 <Toggle label="Show line numbers" hint="The line's number as plain digits above the track" checked={settings.showLineNumbers} onChange={(v) => set({ showLineNumbers: v })} />
                 <Toggle label="Station ripple" hint="Spreading rings around stations that open, rename or move. Off = stations appear without the bloom." checked={settings.showStationRipple} onChange={(v) => set({ showStationRipple: v })} />
               </div>
@@ -373,7 +377,7 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
 
 /* ---------------- Player ---------------- */
 
-export default function Playback({ state, dark, settings, onSettingsChange, onClose, onAutoAssignDates, onHelp }: Props) {
+export default function Playback({ state, dark, settings, onSettingsChange, onUpdateEventCaption, onClose, onAutoAssignDates, onHelp }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -381,7 +385,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
   const followCamera = settings.cameraMode === 'follow';
   const timeline: BuiltTimeline = useMemo(
     () => buildTimeline(state, canvasSize.w, canvasSize.h, { follow: followCamera, trackGrowthSpeed: settings.trackGrowthSpeed }),
-    [state, canvasSize.w, canvasSize.h, followCamera, settings.trackGrowthSpeed],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [state.stations, state.lines, state.transfers, state.closures, state.notes, canvasSize.w, canvasSize.h, followCamera, settings.trackGrowthSpeed],
   );
 
   const [playing, setPlaying] = useState(true);
@@ -513,6 +518,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         drawScene(ctx, {
           w, h, dark: p.dark, showMapBg: p.settings.showMapBg, showLegend: p.settings.showLegend,
+          showLegendBg: p.settings.showLegendBg, overviewZoom: tl.overview.zoom,
           simT: sample.simT, view: activeView, focusBeat: sample.focusBeat, focusAlpha: sample.focusAlpha,
           actionProgress: sample.actionProgress, eventProgress: sample.eventProgress, actionTs: sample.actionTs, showNames: p.settings.showNames, nowMs,
           stationScale: p.settings.stationScale, lineWidth: p.settings.lineWidth, nameScale: p.settings.nameScale,
@@ -817,18 +823,39 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
           <div className="sticky top-0 z-10 border-b border-[var(--border)] bg-[var(--panel)] px-3 py-2 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">
             Stages ({timeline.beats.length})
           </div>
-          {timeline.beats.map((beat, i) => (
-            <button key={beat.id} onClick={() => jumpToBeat(beat)} disabled={recording}
-              className={'flex w-full items-start gap-2 border-b border-[var(--border-soft)] px-3 py-2 text-left transition-colors hover:bg-[var(--panel-2)] disabled:cursor-not-allowed ' +
-                (i === uiSample.activeBeatIdx ? 'bg-[var(--accent-soft)]' : '')}>
-              <span className="mt-1 h-2.5 w-2.5 flex-shrink-0 rounded-full" style={{ background: beat.color }} />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-xs font-semibold text-[var(--text)]">{KIND_ICON[beat.kind]} {beat.title}</span>
-                <span className="block truncate text-[10px] text-[var(--text-2)]">{beat.detail}</span>
-                <span className="block text-[10px] font-medium text-[var(--text-2)] opacity-80">{fmtDate(beat.ts)}</span>
-              </span>
-            </button>
-          ))}
+          {timeline.beats.map((beat, i) => {
+            const active = i === uiSample.activeBeatIdx;
+            const beatCaption = state.captions?.[beat.date] ?? '';
+            return (
+              <div key={beat.id} className={'border-b border-[var(--border-soft)] ' + (active ? 'bg-[var(--accent-soft)]' : '')}>
+                <button type="button" onClick={() => jumpToBeat(beat)} disabled={recording}
+                  className="flex w-full items-start gap-2 px-3 py-2 text-left transition-colors hover:bg-[var(--panel-2)]/60 disabled:cursor-not-allowed">
+                  <span className="mt-1 h-2.5 w-2.5 flex-shrink-0 rounded-full" style={{ background: beat.color }} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-xs font-semibold text-[var(--text)]">{KIND_ICON[beat.kind]} {beat.title}</span>
+                    <span className="block truncate text-[10px] text-[var(--text-2)]">{beat.detail}</span>
+                    {!active && beatCaption.trim() && (
+                      <span className="mt-0.5 block truncate text-[10px] font-medium text-[var(--accent)]">💬 {beatCaption}</span>
+                    )}
+                    <span className="block text-[10px] font-medium text-[var(--text-2)] opacity-80">{fmtDate(beat.ts)}</span>
+                  </span>
+                </button>
+                {active && onUpdateEventCaption && !recording && (
+                  <div className="px-3 pb-2">
+                    <input
+                      type="text"
+                      aria-label={`Bottom caption for ${beat.date}`}
+                      placeholder="💬 Add bottom caption…"
+                      value={beatCaption}
+                      onFocus={() => pauseForInspect()}
+                      onChange={(e) => onUpdateEventCaption(beat.date, e.target.value)}
+                      className="w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-[11px] text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </div>
 

@@ -159,6 +159,8 @@ export interface PlayerSettings {
   showMapBg: boolean;
   showNames: boolean;
   showLegend: boolean;
+  /** Translucent card behind the line legend; off = text & badges directly on the map. */
+  showLegendBg: boolean;
   /** Line number drawn as plain digits above the track. */
   showLineNumbers: boolean;
   /** Expanding rings around stations that open, rename or relocate. */
@@ -195,6 +197,7 @@ export const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   showMapBg: true,
   showNames: true,
   showLegend: true,
+  showLegendBg: true,
   showLineNumbers: true,
   showStationRipple: true,
   cameraMode: 'follow',
@@ -226,6 +229,8 @@ export interface AppState {
   transfers?: Record<string, Transfer>;
   closures?: Record<string, NetworkClosure>;
   notes?: Record<string, TimelineNote>;
+  /** Optional custom captions shown at the bottom of the animation, keyed by ISO date ('YYYY-MM-DD'). */
+  captions?: Record<string, string>;
 }
 
 export type EventKind =

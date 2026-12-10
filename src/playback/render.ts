@@ -1,6 +1,6 @@
 import type { AppState, Line, LineDrawStyle } from '../types';
 import {
-  catmullRom, closureActiveAt, fmtDate, HEAD_ID, interchangeStartedAt, lineClosureState, TAIL_ID,
+  catmullRom, closureActiveAt, HEAD_ID, interchangeStartedAt, lineClosureState, TAIL_ID,
   lineIdentityAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
   stationClosureOpacity, stationEffectiveDate, stationNameAt, stationPositionAt,
   stationRelocatedAt, stationRenamedAt, stationTrackAngle, stationVanishedAt, stationVisibleAt,
@@ -18,6 +18,10 @@ export interface DrawOpts {
   dark: boolean;
   showMapBg: boolean;
   showLegend: boolean;
+  /** Draw the translucent box behind the line legend (default true; false = text directly on the map). */
+  showLegendBg?: boolean;
+  /** Constant overview zoom of the network, used to anchor world-space track dash sizes cleanly. */
+  overviewZoom?: number;
   simT: number;
   view: View;
   focusBeat: TimelineBeat | null;
@@ -69,6 +73,28 @@ function truncate(ctx: CanvasRenderingContext2D, text: string, maxW: number): st
   let t = text;
   while (t.length > 1 && ctx.measureText(t + '…').width > maxW) t = t.slice(0, -1);
   return t + '…';
+}
+
+function wrapTextLines(ctx: CanvasRenderingContext2D, raw: string, maxW: number, maxLines = 3): string[] {
+  const words = raw.trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  const lines: string[] = [];
+  let cur = words[0];
+  for (let i = 1; i < words.length; i++) {
+    const cand = `${cur} ${words[i]}`;
+    if (ctx.measureText(cand).width <= maxW) {
+      cur = cand;
+    } else {
+      lines.push(cur);
+      cur = words[i];
+      if (lines.length === maxLines - 1) {
+        cur = words.slice(i).join(' ');
+        break;
+      }
+    }
+  }
+  lines.push(truncate(ctx, cur, maxW));
+  return lines;
 }
 
 /** Directional teardrop-arrow outline (centred at 0,0, pointing toward +x) for one-way stations. */
@@ -271,13 +297,19 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
    * to the track even while a section is still being drawn.
    */
   type StyledRun = { pts: Px[]; offset: number };
+  // Anchor dash units to city-beat zoom (constant for the whole animation so patterns never crawl
+  // during zoom, while staying compact — ~9 px rail ties at street zoom instead of 170+ px).
+  const dashRefZoom = o.overviewZoom !== undefined
+    ? Math.max(10.0, Math.min(14.3, o.overviewZoom + 1.8))
+    : 14.0;
+  const dashScale = Math.pow(2, view.zoom - dashRefZoom);
   const styleDash = (style: LineDrawStyle): number[] | null => {
-    const u = (n: number) => n * pathScale;
-    if (style === 'dashed') return [u(12), u(9)];
-    if (style === 'dotted') return [u(0.01), u(10)];
-    if (style === 'dashdot') return [u(14), u(8), u(0.01), u(8)];
-    if (style === 'rail') return [u(11), u(11)];
-    if (style === 'double-dashed') return [u(14), u(8)];
+    const u = (n: number) => Math.max(0.4, n * dashScale);
+    if (style === 'dashed') return [u(11), u(7.5)];
+    if (style === 'dotted') return [u(4), u(5)];
+    if (style === 'dashdot') return [u(12), u(5.5), u(3.5), u(5.5)];
+    if (style === 'rail') return [u(9), u(9)];
+    if (style === 'double-dashed') return [u(11), u(7)];
     return null;
   };
   const strokeRun = (pts: Px[]) => {
@@ -330,7 +362,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
         strokeRun(run.pts);
         ctx.stroke();
       } else {
-        ctx.lineCap = 'round';
+        ctx.lineCap = 'butt';
         ctx.strokeStyle = color;
         ctx.lineWidth = width;
         strokeRun(run.pts);
@@ -924,7 +956,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     });
   }
 
-  // ---- 7. Focus pulse rings & event card ----
+  // ---- 7. Focus pulse rings & optional custom event caption (no automatic framed box) ----
   const fb = o.focusBeat;
   if (fb && o.focusAlpha > 0.01) {
     if (o.showStationRipple) {
@@ -942,73 +974,67 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       ctx.globalAlpha = 1;
     }
 
-    const icon =
-      fb.kind === 'station' ? '🚉'
-      : fb.kind === 'line' ? '🚇'
-      : fb.kind === 'rename' ? '🏷️'
-      : fb.kind === 'relocate' ? '📍'
-      : fb.kind === 'wpmove' ? '🛠️'
-      : fb.kind === 'close' ? '🚧'
-      : fb.kind === 'reopen' ? '🔓'
-      : fb.kind === 'transfer' ? '⇄'
-      : fb.kind === 'note' ? '📝'
-      : '✨';
-    const title = icon ? `${icon} ${fb.title}` : fb.title;
-    // Closure plaques show no date/time (and no "vanishes after" text — see geo.ts).
-    const sub = fb.kind === 'close' ? fb.detail : `${fb.detail} · ${fmtDate(fb.ts)}`;
-    ctx.font = '700 11px system-ui, sans-serif';
-    const tw = ctx.measureText(title).width;
-    ctx.font = '500 9px system-ui, sans-serif';
-    const sw = ctx.measureText(sub).width;
-    const cw = Math.min(w - 24, Math.max(tw, sw) + 32);
-    const ch = 36;
-    const cx = w / 2 - cw / 2;
-    const cy = h - ch - 12;
-    ctx.save();
-    ctx.globalAlpha = o.focusAlpha;
-    roundRect(ctx, cx, cy, cw, ch, 8);
-    ctx.fillStyle = dark ? 'rgba(22, 25, 30, 0.9)' : 'rgba(255, 255, 255, 0.92)';
-    ctx.fill();
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = fb.color;
-    ctx.stroke();
-    ctx.fillStyle = fb.color;
-    ctx.beginPath();
-    ctx.arc(cx + 12, cy + ch / 2, 3.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
-    ctx.font = '700 11px system-ui, sans-serif';
-    ctx.fillStyle = text;
-    ctx.fillText(title, cx + 22, cy + 14.5, cw - 30);
-    ctx.font = '500 9px system-ui, sans-serif';
-    ctx.fillStyle = textSub;
-    ctx.fillText(sub, cx + 22, cy + 27, cw - 30);
-    ctx.restore();
+    const customCaption = state.captions?.[fb.date]?.trim() ?? '';
+    const noteFallback = fb.events
+      .filter((e) => e.kind === 'note' && e.id !== 'ev_today_overview')
+      .map((e) => e.title.trim())
+      .filter(Boolean)
+      .join(' · ');
+    const caption = customCaption || noteFallback;
+    if (caption) {
+      const capPx = Math.max(13, Math.min(19, Math.round(w * 0.0165)));
+      const lineH = Math.round(capPx * 1.32);
+      ctx.save();
+      ctx.globalAlpha = o.focusAlpha;
+      ctx.font = `700 ${capPx}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'alphabetic';
+      ctx.lineJoin = 'round';
+      const lines = wrapTextLines(ctx, caption, Math.max(180, w - 80), 3);
+      const baseY = h - 22 - (lines.length - 1) * lineH;
+      ctx.strokeStyle = dark ? 'rgba(14, 16, 20, 0.92)' : 'rgba(255, 255, 255, 0.95)';
+      ctx.lineWidth = 5;
+      ctx.fillStyle = text;
+      lines.forEach((ln, idx) => {
+        const ly = baseY + idx * lineH;
+        ctx.strokeText(ln, w / 2, ly);
+        ctx.fillText(ln, w / 2, ly);
+      });
+      ctx.restore();
+    }
   }
 
-  // ---- 8. HUD: date & counters ----
+  // ---- 8. HUD: date (big year, smaller month & day) & counters ----
   ctx.save();
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
-  ctx.font = '800 28px system-ui, sans-serif';
   ctx.lineJoin = 'round';
-  ctx.strokeStyle = dark ? 'rgba(0,0,0,0.72)' : 'rgba(255,255,255,0.88)';
-  ctx.lineWidth = 6;
-  const dateStr = fmtDate(simT);
-  ctx.strokeText(dateStr, 24, 44);
+  const simDate = new Date(simT);
+  const yearStr = String(simDate.getFullYear());
+  const restDateStr = simDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  ctx.strokeStyle = dark ? 'rgba(0,0,0,0.74)' : 'rgba(255,255,255,0.9)';
+  ctx.font = '800 36px system-ui, sans-serif';
+  ctx.lineWidth = 6.5;
+  ctx.strokeText(yearStr, 24, 46);
   ctx.fillStyle = text;
-  ctx.fillText(dateStr, 24, 44);
+  ctx.fillText(yearStr, 24, 46);
+  const yearW = ctx.measureText(yearStr).width;
+  ctx.font = '700 15px system-ui, sans-serif';
+  ctx.lineWidth = 4.5;
+  ctx.strokeText(restDateStr, 24 + yearW + 9, 45);
+  ctx.fillStyle = dark ? '#cfd4dc' : '#374151';
+  ctx.fillText(restDateStr, 24 + yearW + 9, 45);
   ctx.font = '600 12px system-ui, sans-serif';
   ctx.lineWidth = 4;
   const counters = `${openStationCount} station${openStationCount === 1 ? '' : 's'} · ${activeLineCount} line${activeLineCount === 1 ? '' : 's'} in service`;
-  ctx.strokeText(counters, 25, 64);
+  ctx.strokeText(counters, 25, 65);
   ctx.fillStyle = textSub;
-  ctx.fillText(counters, 25, 64);
+  ctx.fillText(counters, 25, 65);
   ctx.restore();
 
-  // ---- 9. Line legend (all lines, never truncated) ----
+  // ---- 9. Line legend (all lines, never truncated; optional background box) ----
   if (o.showLegend && legendRows.length) {
+    const hasBg = o.showLegendBg !== false;
     const pad = 8;
     const headerH = 12;
     const baseRowH = 22;
@@ -1041,16 +1067,25 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const height = pad * 2 + headerH + Math.min(perCol, legendRows.length) * rowH;
     const x = Math.max(8, w - width - 12);
     const y = 10;
+    const haloCol = dark ? 'rgba(20, 22, 25, 0.92)' : 'rgba(255, 255, 255, 0.95)';
     ctx.save();
-    roundRect(ctx, x, y, width, height, 8);
-    ctx.fillStyle = dark ? 'rgba(22, 25, 30, 0.86)' : 'rgba(255, 255, 255, 0.9)';
-    ctx.fill();
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = dark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.1)';
-    ctx.stroke();
+    ctx.lineJoin = 'round';
+    if (hasBg) {
+      roundRect(ctx, x, y, width, height, 8);
+      ctx.fillStyle = dark ? 'rgba(22, 25, 30, 0.86)' : 'rgba(255, 255, 255, 0.9)';
+      ctx.fill();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = dark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.1)';
+      ctx.stroke();
+    }
     ctx.textAlign = 'left';
     ctx.textBaseline = 'alphabetic';
     ctx.font = '700 8px system-ui, sans-serif';
+    if (!hasBg) {
+      ctx.strokeStyle = haloCol;
+      ctx.lineWidth = 3.2;
+      ctx.strokeText('LINES', x + pad, y + pad + 6);
+    }
     ctx.fillStyle = textSub;
     ctx.fillText('LINES', x + pad, y + pad + 6);
     const compact = rowH < 17;
@@ -1062,9 +1097,15 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       const id = lineIdentityAt(row.line, simT);
       const bx = cx + pad + 6;
       const by = ry + rowH / 2;
+      const br = Math.min(6.5, Math.max(4, rowH / 2 - 1));
       ctx.globalAlpha = row.lineClosed ? 0.55 : 1;
       ctx.beginPath();
-      ctx.arc(bx, by, Math.min(6.5, Math.max(4, rowH / 2 - 1)), 0, Math.PI * 2);
+      ctx.arc(bx, by, br, 0, Math.PI * 2);
+      if (!hasBg) {
+        ctx.strokeStyle = haloCol;
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+      }
       ctx.fillStyle = row.lineClosed ? CLOSED_GREY : row.line.bg;
       ctx.fill();
       ctx.font = `700 ${rowH < 15 ? 6 : 7}px system-ui, sans-serif`;
@@ -1077,17 +1118,32 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       const tx = cx + pad + 18;
       const maxW = colWidth - pad * 2 - 20;
       ctx.font = '700 9.5px system-ui, sans-serif';
-      ctx.fillStyle = row.lineClosed ? CLOSED_GREY : text;
+      const nameStr = truncate(ctx, id.displayName, maxW);
       const nameY = compact ? ry + rowH / 2 + 3.5 : ry + rowH / 2 - 1.5;
-      ctx.fillText(truncate(ctx, id.displayName, maxW), tx, nameY);
+      if (!hasBg) {
+        ctx.strokeStyle = haloCol;
+        ctx.lineWidth = 3.5;
+        ctx.strokeText(nameStr, tx, nameY);
+      }
+      ctx.fillStyle = row.lineClosed ? CLOSED_GREY : text;
+      ctx.fillText(nameStr, tx, nameY);
       if (!compact) {
         ctx.font = '500 8px system-ui, sans-serif';
-        ctx.fillStyle = textSub;
         const closedTrackText = row.closedTracks ? ` | ${row.closedTracks} closed` : '';
-        const stats = row.lineClosed
-          ? `closed · ${row.openCount + row.closedCount} st.`
-          : `${row.openCount} st.${row.closedCount ? ` · ${row.closedCount} closed` : ''}${closedTrackText}`;
-        ctx.fillText(truncate(ctx, stats, maxW), tx, ry + rowH / 2 + 7.5);
+        const stats = truncate(
+          ctx,
+          row.lineClosed
+            ? `closed · ${row.openCount + row.closedCount} st.`
+            : `${row.openCount} st.${row.closedCount ? ` · ${row.closedCount} closed` : ''}${closedTrackText}`,
+          maxW,
+        );
+        if (!hasBg) {
+          ctx.strokeStyle = haloCol;
+          ctx.lineWidth = 3;
+          ctx.strokeText(stats, tx, ry + rowH / 2 + 7.5);
+        }
+        ctx.fillStyle = textSub;
+        ctx.fillText(stats, tx, ry + rowH / 2 + 7.5);
       }
       ctx.globalAlpha = 1;
     });

@@ -23,9 +23,10 @@ export interface TimelineProps {
   /** 'YYYY-MM-DD' */
   value: string;
   onChange: (iso: string) => void;
+  onUpdateEventCaption?: (date: string, text: string) => void;
 }
 
-export default function Timeline({ state, value, onChange }: TimelineProps) {
+export default function Timeline({ state, value, onChange, onUpdateEventCaption }: TimelineProps) {
   const todayDate = startOfDay(Date.now());
   const todayTs = todayDate.getTime();
   const curDate = startOfDay(parseDate(value) ?? todayTs);
@@ -76,6 +77,16 @@ export default function Timeline({ state, value, onChange }: TimelineProps) {
           <span className="truncate text-[10px] text-[var(--text-2)]" title={onCurrentDay.titles.join(' · ')}>
             · {onCurrentDay.count} event{onCurrentDay.count === 1 ? '' : 's'}
           </span>
+        )}
+        {onCurrentDay && onUpdateEventCaption && (
+          <input
+            type="text"
+            aria-label={`Event caption for ${value}`}
+            placeholder="💬 Event caption (bottom)…"
+            value={state.captions?.[value] ?? ''}
+            onChange={(e) => onUpdateEventCaption(value, e.target.value)}
+            className="min-w-[140px] max-w-[240px] flex-1 rounded border border-[var(--border)] bg-[var(--input)] px-2 py-0.5 text-[11px] text-[var(--text)] outline-none focus:border-[var(--accent)]"
+          />
         )}
         <div className="ml-auto flex gap-1">
           <button type="button" onClick={() => prevMark && go(prevMark.ts)} disabled={!prevMark}

@@ -246,10 +246,10 @@ export default function MapView(props: MapViewProps) {
       const w = active ? 7 : 5;
       const op = active ? 1 : 0.85;
       const innerCol = props.dark ? '#1e2126' : '#ffffff';
-      // Dash lengths follow the map scale, not the stroke width, so the pattern stays
-      // glued to the track when the line is thickened or the map is zoomed.
-      const zScale = Math.pow(2, mapZoom - 13);
-      const dash = (...parts: number[]) => parts.map((n) => Math.max(0.6, n * zScale)).join(' ');
+      // Dash lengths follow the map scale (anchored at city zoom ~14.2), not the stroke width,
+      // so the pattern stays compact and glued to the track.
+      const zScale = Math.max(0.3, Math.min(3, Math.pow(2, mapZoom - 14.2)));
+      const dash = (...parts: number[]) => parts.map((n) => Math.max(0.5, n * zScale)).join(' ');
       const openLinks: LatLng[][] = [];
       lineLinksAt(base, props.state, t).forEach((link) => {
         if (link.pts.length < 2) return;
@@ -266,15 +266,15 @@ export default function MapView(props: MapViewProps) {
           if (style === 'solid') {
             L.polyline(pts, { color: line.bg, weight: w, opacity: op, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
           } else if (style === 'dashed') {
-            L.polyline(pts, { color: line.bg, weight: w, opacity: op, dashArray: dash(14, 10), lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
+            L.polyline(pts, { color: line.bg, weight: w, opacity: op, dashArray: dash(11, 7.5), lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
           } else if (style === 'dotted') {
-            L.polyline(pts, { color: line.bg, weight: w, opacity: op, dashArray: dash(0.8, 11), lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
+            L.polyline(pts, { color: line.bg, weight: w, opacity: op, dashArray: dash(4, 5), lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
           } else if (style === 'dashdot') {
-            L.polyline(pts, { color: line.bg, weight: w, opacity: op, dashArray: dash(16, 8, 0.8, 8), lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
+            L.polyline(pts, { color: line.bg, weight: w, opacity: op, dashArray: dash(12, 5.5, 3.5, 5.5), lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
           } else if (style === 'hollow' || style === 'rail') {
             L.polyline(pts, { color: line.bg, weight: w * 1.32, opacity: op, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
           } else if (style === 'double-dashed') {
-            L.polyline(pts, { color: line.bg, weight: w * 1.32, opacity: op, dashArray: dash(16, 9), lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
+            L.polyline(pts, { color: line.bg, weight: w * 1.32, opacity: op, dashArray: dash(11, 7), lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
           }
         });
         if (style === 'hollow' || style === 'rail' || style === 'double-dashed') {
@@ -282,9 +282,9 @@ export default function MapView(props: MapViewProps) {
             if (style === 'hollow') {
               L.polyline(pts, { color: innerCol, weight: w * 0.56, opacity: 1, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
             } else if (style === 'rail') {
-              L.polyline(pts, { color: innerCol, weight: w * 0.6, opacity: 1, dashArray: dash(12, 12), lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
+              L.polyline(pts, { color: innerCol, weight: w * 0.6, opacity: 1, dashArray: dash(9, 9), lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
             } else if (style === 'double-dashed') {
-              L.polyline(pts, { color: innerCol, weight: w * 0.56, opacity: 1, dashArray: dash(16, 9), lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
+              L.polyline(pts, { color: innerCol, weight: w * 0.56, opacity: 1, dashArray: dash(11, 7), lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
             }
           });
         }
