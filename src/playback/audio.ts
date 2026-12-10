@@ -191,6 +191,7 @@ export class AudioEngine {
   /** Play a user-uploaded audio file (data URL) looped through the music bus. */
   async startCustomMusic(id: string, dataUrl?: string): Promise<void> {
     if (!this.supported || !dataUrl) return;
+    if (this.customId === id && this.customSource) return; // already playing this track
     const token = ++this.customToken;
     this.stopGenerative();
     this.stopCustomSource();

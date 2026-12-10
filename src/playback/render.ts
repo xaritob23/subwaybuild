@@ -252,7 +252,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
 
   // ---- 2. Lines: plain stroke (no glow / highlight halo) ----
   /** Line numbers: anchor point on the track plus the unit normal pointing to its upper side. */
-  const midBadges: { line: Line; pt: Px; nx: number; ny: number; closed: boolean; traceOpacity: number }[] = [];
+  const midBadges: { line: Line; pt: Px; nx: number; ny: number; angle: number; closed: boolean; alpha: number }[] = [];
   const legendRows: LegendRow[] = [];
   let activeLineCount = 0;
   /**
@@ -260,6 +260,12 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
    * line reaches them. Value = arrival time as a fraction of the opening beat.
    */
   const stationReveal = new Map<string, number>();
+  /**
+   * Reach time for EVERY station touched by the current growth (including stations that were
+   * already visible). Used to delay transfers/interchange rings until the line actually reaches
+   * the station, so a transfer doesn't appear before the line arrives.
+   */
+  const stationReach = new Map<string, number>();
   const growth = o.focusBeat?.growth;
 
   Object.values(state.lines).forEach((baseLine) => {
@@ -330,11 +336,14 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
         const sid = sidAt(idx);
         if (seen.has(sid)) return;
         seen.add(sid);
-        if (stationVisibleAt(sid, state, actionTs - 1)) return; // already on the map before this beat
+        const wasVisible = stationVisibleAt(sid, state, actionTs - 1);
         let rel = idx - origin;
         if (closedLoop) { const n = subNodes.length; rel = ((rel % n) + n) % n; }
         const at = distances && longest > 0 ? Math.min(1,
           Math.max(0, startDistance - distances[rel * stepMul], distances[rel * stepMul] - endDistance) / longest) : 0;
+        const prevReach = stationReach.get(sid);
+        if (prevReach === undefined || at < prevReach) stationReach.set(sid, at);
+        if (wasVisible) return; // already on the map before this beat (no pop-in)
         const prev = stationReveal.get(sid);
         if (prev === undefined || at < prev) stationReveal.set(sid, at);
       });
@@ -450,23 +459,41 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     });
     strokePaths(openPaths, line.bg, 1, trackWidth);
 
-    if (drawTo - drawFrom >= maxVert * 0.45) {
-      const paths = openPaths.length ? openPaths : travelColor.length ? travelColor : closedPaths.length ? closedPaths : travelGrey.length ? travelGrey : transitions.map(({ px }) => px);
-      const path = paths[Math.floor(paths.length / 2)];
-      if (path && path.length) {
-        const mid = (path.length - 1) / 2;
-        const a = path[Math.floor(mid)];
-        const b = path[Math.ceil(mid)];
-        const pt = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-        // Normal of the track here, turned toward the top of the screen (to the right for a vertical track).
-        const t0 = path[Math.max(0, Math.floor(mid) - 1)];
-        const t1 = path[Math.min(path.length - 1, Math.ceil(mid) + 1)];
-        const tLen = Math.hypot(t1.x - t0.x, t1.y - t0.y);
-        let nx = tLen > 1e-6 ? (t1.y - t0.y) / tLen : 0;
-        let ny = tLen > 1e-6 ? -(t1.x - t0.x) / tLen : -1;
-        if (ny > 1e-6 || (Math.abs(ny) <= 1e-6 && nx < 0)) { nx = -nx; ny = -ny; }
-        const badgeTrace = hasOpenTrack ? 1 : Math.max(0, ...tracks.filter((t) => t.closed).map((t) => t.traceOpacity));
-        if (badgeTrace > 0.01 && onScreen(pt, 60)) midBadges.push({ line, pt, nx, ny, closed: !hasOpenTrack, traceOpacity: badgeTrace });
+    {
+      const drawnPx = slicePath(fullPx, drawFrom, drawTo);
+      if (drawnPx.length >= 2) {
+        const m = measurePath(drawnPx);
+        if (m.length > 28 * zoomScale) {
+          // Midpoint by arc length for smooth, stable placement (no jumps between segments).
+          const half = m.length / 2;
+          let lo = 0;
+          while (lo < m.distances.length - 1 && m.distances[lo + 1] < half) lo++;
+          const d0 = m.distances[lo];
+          const d1 = m.distances[lo + 1] ?? d0;
+          const tt = d1 > d0 ? (half - d0) / (d1 - d0) : 0;
+          const p0 = drawnPx[lo];
+          const p1 = drawnPx[Math.min(lo + 1, drawnPx.length - 1)];
+          const pt = { x: p0.x + (p1.x - p0.x) * tt, y: p0.y + (p1.y - p0.y) * tt };
+          // Tangent along the track, then a normal pointing "upward" on screen.
+          const ti = Math.max(0, Math.min(drawnPx.length - 2, lo));
+          const ta = drawnPx[Math.max(0, ti - 1)];
+          const tb = drawnPx[Math.min(drawnPx.length - 1, ti + 2)];
+          const dx = tb.x - ta.x;
+          const dy = tb.y - ta.y;
+          const tLen = Math.hypot(dx, dy) || 1;
+          let angle = Math.atan2(dy / tLen, dx / tLen);
+          if (angle > Math.PI / 2) angle -= Math.PI;
+          if (angle < -Math.PI / 2) angle += Math.PI;
+          // "Above the text" normal, consistent with the readable angle.
+          const nx = Math.sin(angle);
+          const ny = -Math.cos(angle);
+          const badgeTrace = hasOpenTrack ? 1 : Math.max(0, ...tracks.filter((t) => t.closed).map((t) => t.traceOpacity));
+          // Fade in smoothly as the drawn segment grows (avoids popping).
+          const appear = Math.max(0, Math.min(1, (m.length - 28 * zoomScale) / (36 * zoomScale)));
+          if (badgeTrace > 0.01 && appear > 0.01 && onScreen(pt, 60)) {
+            midBadges.push({ line, pt, nx, ny, angle, closed: !hasOpenTrack, alpha: badgeTrace * appear });
+          }
+        }
       }
     }
   });
@@ -494,8 +521,22 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     const s2 = state.stations[tr.b];
     if (!s1 || !s2) return;
     if (stationVanishedAt(tr.a, state, simT) || stationVanishedAt(tr.b, state, simT)) return;
+    // Don't show a transfer before the growing line actually reaches its station.
+    // (Fixes the case where a transfer and a station share the same opening date.)
+    const aReveal = stationReveal.get(tr.a);
+    const bReveal = stationReveal.get(tr.b);
+    const aReach = stationReach.get(tr.a);
+    const bReach = stationReach.get(tr.b);
+    const gate = (v: number | undefined) => v !== undefined && actionProgress < 1 && actionProgress <= v;
+    if (gate(aReveal) || gate(bReveal) || gate(aReach) || gate(bReach)) return;
+    const revealAt = Math.max(aReveal ?? -1, bReveal ?? -1, aReach ?? -1, bReach ?? -1);
+    let transferAlphaMul = 1;
+    if (revealAt >= 0 && actionProgress < 1) {
+      const win = Math.max(0.012, Math.max(0.08, Math.min(0.3, 1 - revealAt)) * popScale);
+      transferAlphaMul = Math.max(0, Math.min(1, (actionProgress - revealAt) / win));
+    }
     const closed = stationClosedAt(tr.a, state, simT) || stationClosedAt(tr.b, state, simT) || transferClosedAt(tr, state, simT);
-    if (!closed) { linkedStations.add(tr.a); linkedStations.add(tr.b); }
+    if (!closed && transferAlphaMul > 0.5) { linkedStations.add(tr.a); linkedStations.add(tr.b); }
     const p1 = sx(projectLL(stationPositionAt(s1, simT, actionTs, eventProgress), view.zoom));
     const p2 = sx(projectLL(stationPositionAt(s2, simT, actionTs, eventProgress), view.zoom));
     if (!onScreen(p1) && !onScreen(p2)) return;
@@ -503,14 +544,14 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     ctx.moveTo(p1.x, p1.y);
     ctx.lineTo(p2.x, p2.y);
     ctx.strokeStyle = closed ? CLOSED_GREY : dark ? '#ffffff' : '#111111';
-    ctx.globalAlpha = closed ? 0.45 : 1;
+    ctx.globalAlpha = (closed ? 0.45 : 1) * transferAlphaMul;
     ctx.lineWidth = 4.2 * zoomScale * lineWidth;
     ctx.lineCap = 'round';
     ctx.stroke();
     ctx.globalAlpha = 1;
   });
 
-  // ---- 4. Line numbers: plain digits in the line's colour, set just above the track ----
+  // ---- 4. Line numbers: plain digits in the line's colour, parallel to the track ----
   if (o.showLineNumbers && midBadges.length) {
     const numPx = Math.max(10, Math.round(14.5 * zoomScale * Math.max(0.85, Math.min(1.25, Math.sqrt(lineWidth)))));
     ctx.save();
@@ -518,18 +559,22 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
-    midBadges.forEach(({ line, pt, nx, ny, closed, traceOpacity }) => {
+    midBadges.forEach(({ line, pt, nx, ny, angle, closed, alpha }) => {
       const label = lineIdentityAt(line, simT).label;
-      // clear the track: half its width, a small gap, then half of the text box along the normal
-      const off = trackWidth / 2 + 4 + Math.abs(nx) * (ctx.measureText(label).width / 2) + Math.abs(ny) * (numPx * 0.5);
+      // Offset along the upward normal: clear the track + small gap + half the text height.
+      const off = trackWidth / 2 + 4 + numPx * 0.55;
       const x = pt.x + nx * off;
       const y = pt.y + ny * off;
-      ctx.globalAlpha = closed ? 0.6 * traceOpacity : 1;
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(angle);
+      ctx.globalAlpha = (closed ? 0.6 : 1) * alpha;
       ctx.strokeStyle = dark ? 'rgba(20,22,25,0.92)' : 'rgba(255,255,255,0.95)';
       ctx.lineWidth = 4;
-      ctx.strokeText(label, x, y);
+      ctx.strokeText(label, 0, 0);
       ctx.fillStyle = closed ? CLOSED_GREY : line.bg;
-      ctx.fillText(label, x, y);
+      ctx.fillText(label, 0, 0);
+      ctx.restore();
     });
     ctx.restore();
   }
@@ -572,7 +617,11 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   const labelOffset = stationRadius * 2.05 + 6;
   drawn.forEach(({ st, pt, scale, isEvent, closed, traceOpacity }) => {
     const lids = linesOfStation(state, st.id, simT).filter((id) => !closureActiveAt(state.lines[id], simT));
-    const hasTransfer = (lids.length > 1 && interchangeStartedAt(st.id, state, simT)) || linkedStations.has(st.id);
+    const interchangeActive = lids.length > 1 && interchangeStartedAt(st.id, state, simT);
+    const interchangeJustActivated = interchangeActive && actionTs !== null && !interchangeStartedAt(st.id, state, actionTs - 1);
+    const reach = stationReach.get(st.id);
+    const interchangeReachPending = interchangeJustActivated && reach !== undefined && actionProgress < 1 && actionProgress <= reach;
+    const hasTransfer = (interchangeActive && !interchangeReachPending) || linkedStations.has(st.id);
     const r = stationRadius * scale;
 
     if (o.showStationRipple && isEvent && eventProgress < 1) {

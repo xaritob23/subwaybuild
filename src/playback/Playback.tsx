@@ -286,6 +286,9 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
                 <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Format</div>
                 <Segmented options={[{ value: 'mp4', label: 'MP4 (H.264)' }, { value: 'webm', label: 'WebM' }]} value={effFormat} onChange={(v) => set({ videoFormat: v })} />
                 {!formats.includes('mp4') && <p className="mt-1 text-[10px] text-[var(--text-2)]">MP4 is not supported by this browser; WebM will be used.</p>}
+                {formats.includes('mp4') && settings.audioEnabled && (settings.musicTrack !== 'none' || settings.sfxEnabled) && (
+                  <p className="mt-1 text-[10px] text-[var(--text-2)]">Some browsers can't mux sound into MP4. If that happens, the recording automatically falls back to WebM so the sound is preserved.</p>
+                )}
               </div>
               <div>
                 <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Quality</div>
@@ -599,6 +602,22 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timeline, settingsOpen]);
 
+  // Sync audio engine with playback/settings (music in preview + sfx).
+  useEffect(() => {
+    if (recording) return; // recording manages audio itself
+    audioEngine.setEnabled(settings.audioEnabled);
+    audioEngine.setSfxEnabled(settings.sfxEnabled);
+    audioEngine.setSfxVolume(settings.sfxVolume);
+    audioEngine.setMusicVolume(settings.musicVolume);
+    if (settingsOpen) return; // let the settings dialog preview control music
+    if (playing && settings.audioEnabled && settings.musicTrack !== 'none') {
+      const cid = customTrackId(settings.musicTrack);
+      void audioEngine.startMusic(settings.musicTrack, cid ? settings.customTracks.find((t) => t.id === cid)?.dataUrl : undefined);
+    } else {
+      audioEngine.stopMusic();
+    }
+  }, [playing, recording, settingsOpen, settings.audioEnabled, settings.musicTrack, settings.musicVolume, settings.sfxEnabled, settings.sfxVolume, settings.customTracks]);
+
   const pauseForInspect = () => {
     if (recRef.current) return;
     playingRef.current = false;
@@ -666,8 +685,9 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
       setPreparing(false);
     }
 
+    let session!: VideoSession;
     try {
-      recRef.current = recordCanvas(canvas, {
+      session = recordCanvas(canvas, {
         format: effFormat, quality: settings.videoQuality, fps: settings.videoFps, bitrateKbps: settings.videoBitrateKbps, audioStream,
       }, (result) => {
         recRef.current = null;
@@ -677,7 +697,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
         if ('error' in result) { setVideoError(result.error); return; }
         const url = URL.createObjectURL(result.file);
         videoUrlRef.current = url;
-        const name = `subway-timeline.${effFormat}`;
+        const name = `subway-timeline.${session.format}`;
         setVideoFile({ url, name });
         const link = document.createElement('a');
         link.href = url;
@@ -691,8 +711,14 @@ export default function Playback({ state, dark, settings, onSettingsChange, onCl
       setVideoError(error instanceof Error ? error.message : 'Could not start video recording.');
       return;
     }
-    const sz = recRef.current.size();
-    setRecInfo(`${sz.w}×${sz.h} · ${settings.videoFps} fps · ${(settings.videoBitrateKbps / 1000).toFixed(1)} Mbps${audioStream ? (musicFailed ? ' · sound (song failed to load)' : ' · sound') : ''}`);
+    recRef.current = session;
+    const sz = session.size();
+    const actualFmt = session.format;
+    const audioNote = session.hasAudio
+      ? (musicFailed ? ' · sound (song failed to load)' : ' · sound')
+      : (audioStream ? ` · no sound (${actualFmt.toUpperCase()} audio not supported)` : '');
+    const fallbackNote = actualFmt !== effFormat ? ` · fell back to ${actualFmt.toUpperCase()}` : '';
+    setRecInfo(`${sz.w}×${sz.h} · ${settings.videoFps} fps · ${(settings.videoBitrateKbps / 1000).toFixed(1)} Mbps${audioNote}${fallbackNote}`);
     setRecording(true);
     setSettingsOpen(false);
     manualViewRef.current = null;
