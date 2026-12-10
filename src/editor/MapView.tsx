@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import type { AppState, ClosureSegment, LatLng, Line } from '../types';
@@ -123,6 +123,7 @@ export default function MapView(props: MapViewProps) {
   const stMarkers = useRef(new Map<string, L.Marker>());
   const wpMarkers = useRef(new Map<string, L.Marker>());
   const previewRef = useRef<L.Polyline | null>(null);
+  const [mapZoom, setMapZoom] = useState(4);
   const stationDragOrigin = useRef<{ id: string; latlng: LatLng } | null>(null);
   const draggedMarker = useRef<L.Marker | null>(null);
   const propsRef = useRef(props);
@@ -184,6 +185,8 @@ export default function MapView(props: MapViewProps) {
       }
     });
     map.on('mouseout', clearPreview);
+    setMapZoom(map.getZoom());
+    map.on('zoom', () => setMapZoom(map.getZoom()));
     propsRef.current.onMapReady(map);
     const ro = new ResizeObserver(() => map.invalidateSize());
     if (divRef.current) ro.observe(divRef.current);
@@ -243,6 +246,10 @@ export default function MapView(props: MapViewProps) {
       const w = active ? 7 : 5;
       const op = active ? 1 : 0.85;
       const innerCol = props.dark ? '#1e2126' : '#ffffff';
+      // Dash lengths follow the map scale, not the stroke width, so the pattern stays
+      // glued to the track when the line is thickened or the map is zoomed.
+      const zScale = Math.pow(2, mapZoom - 13);
+      const dash = (...parts: number[]) => parts.map((n) => Math.max(0.6, n * zScale)).join(' ');
       const openLinks: LatLng[][] = [];
       lineLinksAt(base, props.state, t).forEach((link) => {
         if (link.pts.length < 2) return;
@@ -259,15 +266,15 @@ export default function MapView(props: MapViewProps) {
           if (style === 'solid') {
             L.polyline(pts, { color: line.bg, weight: w, opacity: op, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
           } else if (style === 'dashed') {
-            L.polyline(pts, { color: line.bg, weight: w, opacity: op, dashArray: `${Math.round(w * 2.2)} ${Math.round(w * 1.8)}`, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
+            L.polyline(pts, { color: line.bg, weight: w, opacity: op, dashArray: dash(14, 10), lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
           } else if (style === 'dotted') {
-            L.polyline(pts, { color: line.bg, weight: w, opacity: op, dashArray: `1 ${Math.round(w * 1.85)}`, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
+            L.polyline(pts, { color: line.bg, weight: w, opacity: op, dashArray: dash(0.8, 11), lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
           } else if (style === 'dashdot') {
-            L.polyline(pts, { color: line.bg, weight: w, opacity: op, dashArray: `${Math.round(w * 2.4)} ${Math.round(w * 1.5)} 1 ${Math.round(w * 1.5)}`, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
+            L.polyline(pts, { color: line.bg, weight: w, opacity: op, dashArray: dash(16, 8, 0.8, 8), lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
           } else if (style === 'hollow' || style === 'rail') {
             L.polyline(pts, { color: line.bg, weight: w * 1.32, opacity: op, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
           } else if (style === 'double-dashed') {
-            L.polyline(pts, { color: line.bg, weight: w * 1.32, opacity: op, dashArray: `${Math.round(w * 2.6)} ${Math.round(w * 1.5)}`, lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
+            L.polyline(pts, { color: line.bg, weight: w * 1.32, opacity: op, dashArray: dash(16, 9), lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
           }
         });
         if (style === 'hollow' || style === 'rail' || style === 'double-dashed') {
@@ -275,9 +282,9 @@ export default function MapView(props: MapViewProps) {
             if (style === 'hollow') {
               L.polyline(pts, { color: innerCol, weight: w * 0.56, opacity: 1, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
             } else if (style === 'rail') {
-              L.polyline(pts, { color: innerCol, weight: w * 0.6, opacity: 1, dashArray: `${Math.round(w * 1.9)} ${Math.round(w * 1.9)}`, lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
+              L.polyline(pts, { color: innerCol, weight: w * 0.6, opacity: 1, dashArray: dash(12, 12), lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
             } else if (style === 'double-dashed') {
-              L.polyline(pts, { color: innerCol, weight: w * 0.56, opacity: 1, dashArray: `${Math.round(w * 2.6)} ${Math.round(w * 1.5)}`, lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
+              L.polyline(pts, { color: innerCol, weight: w * 0.56, opacity: 1, dashArray: dash(16, 9), lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
             }
           });
         }
@@ -297,7 +304,7 @@ export default function MapView(props: MapViewProps) {
         dashArray: closed ? '2 7' : undefined, lineCap: 'round', interactive: false,
       }).addTo(map));
     });
-  }, [props.state, props.activeLineId, props.dark, props.simT]);
+  }, [props.state, props.activeLineId, props.dark, props.simT, mapZoom]);
 
   // ---- clickable track segments for the closure picker ----
   useEffect(() => {

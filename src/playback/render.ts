@@ -264,68 +264,79 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     ctx.stroke();
     ctx.restore();
   };
-  /** Stroke active line paths with the line's chosen visual style (solid, dashed, hollow, rail, etc.). */
-  const strokeStyledPaths = (paths: Px[][], color: string, alpha: number, width: number, style: LineDrawStyle = 'solid') => {
-    if (!paths.length || alpha <= 0.005) return;
-    if (style === 'solid') { strokePaths(paths, color, alpha, width); return; }
+  /**
+   * Dash pattern in screen pixels, scaled exactly like the track geometry (`pathScale`)
+   * and independent of line thickness — so changing width or zoom never slides the pattern.
+   * `offset` is the distance along the full line to this run's start, which keeps the phase glued
+   * to the track even while a section is still being drawn.
+   */
+  type StyledRun = { pts: Px[]; offset: number };
+  const styleDash = (style: LineDrawStyle): number[] | null => {
+    const u = (n: number) => n * pathScale;
+    if (style === 'dashed') return [u(12), u(9)];
+    if (style === 'dotted') return [u(0.01), u(10)];
+    if (style === 'dashdot') return [u(14), u(8), u(0.01), u(8)];
+    if (style === 'rail') return [u(11), u(11)];
+    if (style === 'double-dashed') return [u(14), u(8)];
+    return null;
+  };
+  const strokeRun = (pts: Px[]) => {
+    ctx.beginPath();
+    pts.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
+  };
+  const strokeStyledPaths = (runs: StyledRun[], color: string, alpha: number, width: number, style: LineDrawStyle = 'solid') => {
+    const live = runs.filter((r) => r.pts.length >= 2);
+    if (!live.length || alpha <= 0.005) return;
+    if (style === 'solid') { strokePaths(live.map((r) => r.pts), color, alpha, width); return; }
+    const dash = styleDash(style);
     ctx.save();
     ctx.globalAlpha = alpha;
     ctx.lineJoin = 'round';
-    if (style === 'dashed') {
-      ctx.lineCap = 'round';
-      ctx.setLineDash([width * 2.2, width * 1.8]);
-      ctx.strokeStyle = color;
-      ctx.lineWidth = width;
-      tracePaths(paths);
-      ctx.stroke();
-    } else if (style === 'dotted') {
-      ctx.lineCap = 'round';
-      ctx.setLineDash([0.01, width * 1.85]);
-      ctx.strokeStyle = color;
-      ctx.lineWidth = width;
-      tracePaths(paths);
-      ctx.stroke();
-    } else if (style === 'dashdot') {
-      ctx.lineCap = 'round';
-      ctx.setLineDash([width * 2.4, width * 1.5, 0.01, width * 1.5]);
-      ctx.strokeStyle = color;
-      ctx.lineWidth = width;
-      tracePaths(paths);
-      ctx.stroke();
-    } else if (style === 'hollow') {
-      ctx.lineCap = 'round';
-      ctx.strokeStyle = color;
-      ctx.lineWidth = width * 1.28;
-      tracePaths(paths);
-      ctx.stroke();
-      ctx.strokeStyle = innerBg;
-      ctx.lineWidth = width * 0.56;
-      tracePaths(paths);
-      ctx.stroke();
-    } else if (style === 'rail') {
-      ctx.lineCap = 'round';
-      ctx.strokeStyle = color;
-      ctx.lineWidth = width * 1.28;
-      tracePaths(paths);
-      ctx.stroke();
-      ctx.lineCap = 'butt';
-      ctx.setLineDash([width * 1.9, width * 1.9]);
-      ctx.strokeStyle = innerBg;
-      ctx.lineWidth = width * 0.6;
-      tracePaths(paths);
-      ctx.stroke();
-    } else if (style === 'double-dashed') {
-      ctx.lineCap = 'butt';
-      ctx.setLineDash([width * 2.6, width * 1.5]);
-      ctx.strokeStyle = color;
-      ctx.lineWidth = width * 1.28;
-      tracePaths(paths);
-      ctx.stroke();
-      ctx.strokeStyle = innerBg;
-      ctx.lineWidth = width * 0.56;
-      tracePaths(paths);
-      ctx.stroke();
-    }
+    live.forEach((run) => {
+      ctx.lineDashOffset = run.offset;
+      ctx.setLineDash(dash ?? []);
+      if (style === 'hollow') {
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width * 1.28;
+        strokeRun(run.pts);
+        ctx.stroke();
+        ctx.strokeStyle = innerBg;
+        ctx.lineWidth = width * 0.56;
+        strokeRun(run.pts);
+        ctx.stroke();
+      } else if (style === 'rail') {
+        ctx.lineCap = 'round';
+        ctx.setLineDash([]);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width * 1.28;
+        strokeRun(run.pts);
+        ctx.stroke();
+        ctx.lineCap = 'butt';
+        ctx.setLineDash(dash ?? []);
+        ctx.lineDashOffset = run.offset;
+        ctx.strokeStyle = innerBg;
+        ctx.lineWidth = width * 0.6;
+        strokeRun(run.pts);
+        ctx.stroke();
+      } else if (style === 'double-dashed') {
+        ctx.lineCap = 'butt';
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width * 1.28;
+        strokeRun(run.pts);
+        ctx.stroke();
+        ctx.strokeStyle = innerBg;
+        ctx.lineWidth = width * 0.56;
+        strokeRun(run.pts);
+        ctx.stroke();
+      } else {
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width;
+        strokeRun(run.pts);
+        ctx.stroke();
+      }
+    });
     ctx.restore();
   };
 
@@ -511,12 +522,18 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
         Math.max(prev.y, point.y) > -180 && Math.min(prev.y, point.y) < h + 180;
     })) return;
 
-    const openPaths: Px[][] = [];
+    const openPaths: StyledRun[] = [];
     const closedPaths: Px[][] = [];
-    const transitions: { px: Px[]; closeMix: number; traceOpacity: number }[] = [];
+    const transitions: { px: Px[]; offset: number; closeMix: number; traceOpacity: number }[] = [];
     // Travelling stripes: the grey trace is always drawn first, unchanged
     const travelGrey: Px[][] = [];
-    const travelColor: Px[][] = [];
+    const travelColor: StyledRun[] = [];
+    const fullDist = measurePath(fullPx).distances;
+    const distAt = (vertex: number) => {
+      const i = Math.max(0, Math.min(fullDist.length - 1, Math.floor(vertex)));
+      const next = Math.min(fullDist.length - 1, i + 1);
+      return fullDist[i] + (fullDist[next] - fullDist[i]) * (vertex - Math.floor(vertex));
+    };
 
     for (let i = 0; i < tracks.length; ) {
       const seg = tracks[i];
@@ -552,7 +569,11 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
           }
           travelGrey.push(chainPx);
           const band = slicePxByArc(chainPx, cFrom, cTo);
-          if (band.length >= 2) travelColor.push(band);
+          if (band.length >= 2) {
+            let chainLen = 0;
+            for (let k = 1; k < chainPx.length; k++) chainLen += Math.hypot(chainPx[k].x - chainPx[k - 1].x, chainPx[k].y - chainPx[k - 1].y);
+            travelColor.push({ pts: band, offset: distAt(chainLo) + cFrom * chainLen });
+          }
         }
         i = j + 1;
         continue;
@@ -567,9 +588,10 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       if (px.length < 2) continue;
 
       const closeMix = seg.wasClosed === seg.closed ? Number(seg.closed) : seg.closed ? easedEvent : 1 - easedEvent;
-      if (closeMix <= 0) openPaths.push(px);
+      const offset = distAt(lo);
+      if (closeMix <= 0) openPaths.push({ pts: px, offset });
       else if (closeMix >= 1 && seg.traceOpacity >= 0.999) closedPaths.push(px);
-      else transitions.push({ px, closeMix, traceOpacity: seg.traceOpacity });
+      else transitions.push({ px, offset, closeMix, traceOpacity: seg.traceOpacity });
     }
 
     const drawStyle = line.lineStyle ?? 'solid';
@@ -577,8 +599,8 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     // grey under the travelling stripe, then the stripe itself
     strokePaths(travelGrey, CLOSED_GREY, 0.42, trackWidth);
     strokeStyledPaths(travelColor, line.bg, 1, trackWidth, drawStyle);
-    transitions.forEach(({ px, closeMix, traceOpacity }) => {
-      if (closeMix < 1) strokeStyledPaths([px], line.bg, 1 - closeMix, trackWidth, drawStyle);
+    transitions.forEach(({ px, offset, closeMix, traceOpacity }) => {
+      if (closeMix < 1) strokeStyledPaths([{ pts: px, offset }], line.bg, 1 - closeMix, trackWidth, drawStyle);
       strokePaths([px], CLOSED_GREY, 0.42 * closeMix * traceOpacity, trackWidth);
     });
     strokeStyledPaths(openPaths, line.bg, 1, trackWidth, drawStyle);
@@ -632,7 +654,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       // On the closing beat the coloured stripe retreats toward the open station.
       if (inAction && actionTs === tr.start) {
         const band = slicePxByArc(px, 0, 1 - easedEvent);
-        if (band.length >= 2) strokeStyledPaths([band], line.bg, 1, trackWidth, line.lineStyle ?? 'solid');
+        if (band.length >= 2) strokeStyledPaths([{ pts: band, offset: 0 }], line.bg, 1, trackWidth, line.lineStyle ?? 'solid');
       }
     });
   });

@@ -330,8 +330,6 @@ export default function Panel(props: PanelProps) {
               <label className="flex items-center justify-between text-[11px] text-[var(--text)]">〜 Smooth
                 <input type="checkbox" checked={activeLine.smooth} onChange={(e) => props.onUpdateLine(activeLine.id, { smooth: e.target.checked })} />
               </label>
-              <LineStylePicker value={activeLine.lineStyle ?? 'solid'} color={lineStyleAt(activeLine, editorT).bg} dark={dark}
-                onChange={(lineStyle) => props.onUpdateLine(activeLine.id, { lineStyle })} />
 
               <details className="text-[11px]">
                 <summary className="cursor-pointer font-semibold text-[var(--text-2)]">✎ Edit line settings</summary>
@@ -404,6 +402,8 @@ export default function Panel(props: PanelProps) {
                     <input type="color" aria-label="Line background colour" className="h-7 flex-1 cursor-pointer rounded border border-[var(--border)]" value={activeLine.bg} onChange={(e) => props.onUpdateLine(activeLine.id, { bg: e.target.value })} />
                     <input type="color" aria-label="Line text colour" className="h-7 flex-1 cursor-pointer rounded border border-[var(--border)]" value={activeLine.fg} onChange={(e) => props.onUpdateLine(activeLine.id, { fg: e.target.value })} />
                   </div>
+                  <LineStylePicker value={activeLine.lineStyle ?? 'solid'} color={lineStyleAt(activeLine, editorT).bg} dark={dark}
+                    onChange={(lineStyle) => props.onUpdateLine(activeLine.id, { lineStyle })} />
                   <label className="block text-[10px] text-[var(--text-2)]">Description (shown in the animation legend)
                     <input className={inputCls + ' mt-0.5'} placeholder="e.g. North–south trunk through the centre" value={activeLine.description ?? ''}
                       onChange={(e) => props.onUpdateLine(activeLine.id, { description: e.target.value })} />

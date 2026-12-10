@@ -105,20 +105,12 @@ export function computeOverviewView(state: AppState, w: number, h: number): View
   return { lat: c[0], lng: c[1], zoom: fitZoom(b, w, h, pad) };
 }
 
-function flyBetween(a: View, b: View, t: number, overviewZoom: number, w: number, h: number): View {
+function flyBetween(a: View, b: View, t: number, _overviewZoom: number, _w: number, _h: number): View {
   const e = easeInOutCubic(Math.max(0, Math.min(1, t)));
   const pA = projectLL([a.lat, a.lng], Z_REF);
   const pB = projectLL([b.lat, b.lng], Z_REF);
   const [lat, lng] = unprojectLL({ x: pA.x + (pB.x - pA.x) * e, y: pA.y + (pB.y - pA.y) * e }, Z_REF);
-  const zAvg = (a.zoom + b.zoom) * 0.5;
-  const distPx = Math.hypot(pB.x - pA.x, pB.y - pA.y) * Math.pow(2, zAvg - Z_REF);
-  const diag = Math.max(320, Math.hypot(w, h));
-  let dip = 0;
-  if (distPx > diag * 0.65) {
-    const needed = zAvg - Math.log2(distPx / (diag * 0.65));
-    dip = Math.max(0, Math.min(2.4, zAvg - Math.max(overviewZoom - 0.2, needed)));
-  }
-  return { lat, lng, zoom: Math.max(1.5, Math.min(18, a.zoom + (b.zoom - a.zoom) * e - dip * Math.sin(Math.PI * e))) };
+  return { lat, lng, zoom: Math.max(1.5, Math.min(18, a.zoom + (b.zoom - a.zoom) * e)) };
 }
 
 function collectBeatFramingPoints(evs: MapEvent[], ts: number, state: AppState): { focusPts: LatLng[]; highlightPts: LatLng[] } {
@@ -254,10 +246,10 @@ function camOut(b: TimelineBeat): View {
   return viewAtPoint(points[points.length - 1], b.follow.zoom);
 }
 
-/** View the camera actually leaves a beat from (framed beats drift in slightly during the hold). */
+/** View the camera leaves a beat from. Zoom stays put for the whole event — no pull-back, no slow zoom-in. */
 function leaveView(b: TimelineBeat): View {
   if (b.follow) return camOut(b);
-  return { lat: b.view.lat, lng: b.view.lng, zoom: Math.min(17.5, b.view.zoom + 0.12) };
+  return b.view;
 }
 
 export function buildTimeline(state: AppState, w: number, h: number, opts: TimelineOptions = {}): BuiltTimeline {
@@ -422,7 +414,7 @@ export function evaluateTimeline(tl: BuiltTimeline, uMs: number, w: number, h: n
         const point = trailingPoint(b.follow.path, distance, b.follow.smoothingMs * b.growth.distancePerMs);
         view = viewAtPoint(point, b.follow.zoom);
       } else {
-        view = { lat: b.view.lat, lng: b.view.lng, zoom: Math.min(17.5, b.view.zoom + 0.12 * (elapsed / Math.max(1, b.holdEndMs - b.holdStartMs))) };
+        view = b.view;
       }
       return {
         uMs: u, simT: b.ts, activeBeatIdx: i, focusBeat: b,
