@@ -19,6 +19,8 @@ export interface WaypointNode {
    * its last open station instead.
    */
   retiredBy?: string;
+  /** Continuation cut: from this date the link immediately before this node no longer exists. */
+  breakFrom?: string | null;
   /** Waypoint added while continuing a line after a closure: absent from the line before this date. */
   branchFrom?: string | null;
 }
@@ -137,6 +139,24 @@ export interface Station extends ClosureDates {
   oneWay?: StationOneWay | null;
 }
 
+/**
+ * A permanently closed end (or cut link interior) moved out of `line.nodes` when the line
+ * was continued from its last open station. Re-attached automatically before `closeDate`,
+ * and drawn as a retreating stripe / grey trace from `closeDate` until it vanishes.
+ */
+export interface RetiredBranch {
+  id: string;
+  closureId: string;
+  /** Station on the active line where this branch was attached. */
+  anchorId: string;
+  /** 'tail' = followed anchorId toward the end; 'head' = preceded anchorId toward the start. */
+  side: 'tail' | 'head';
+  /** Nodes ordered outward from `anchorId` (does NOT include `anchorId`). */
+  nodes: LineNode[];
+  /** When set, this branch only stores the interior waypoints of a middle cut between `anchorId` and `farId`. */
+  farId?: string;
+}
+
 export interface Line extends ClosureDates {
   id: string;
   label: string; // 1-4 chars badge
@@ -152,6 +172,8 @@ export interface Line extends ClosureDates {
   circular: boolean;
   smooth: boolean;
   nodes: LineNode[];
+  /** Permanently closed tails/heads retired from `nodes` when continuing the line. */
+  retiredBranches?: RetiredBranch[];
 }
 
 export interface Transfer extends ClosureDates {

@@ -3,8 +3,8 @@ import type {
   AppState, ClosureSegment, Line, LineDrawStyle, MapEvent, NetworkClosure, Station, StationStop, WaypointNode,
 } from '../types';
 import {
-  countWaypointMoves, fmtDate, interchangeEffectiveDate, interchangeNaturalDate, LINE_DRAW_STYLES, lineEffectiveDate,
-  lineIdentityAt, parseDate, readClosurePeriod, sortStationMoves, stationEffectiveDate,
+  allLineNodes, countWaypointMoves, fmtDate, interchangeEffectiveDate, interchangeNaturalDate, LINE_DRAW_STYLES, lineEffectiveDate,
+  lineIdentityAt, parseDate, permanentClosuresForStation, readClosurePeriod, sortStationMoves, stationEffectiveDate,
   stationNameAt, stationNeighbors, stopEffectiveStart, stopNaturalStart, lineStyleAt,
 } from '../geo';
 import { ClosureDateFields, ClosurePickerSection, type ClosureDraft } from './ClosureEditor';
@@ -37,8 +37,9 @@ export interface PanelProps {
   onUpdateLine: (id: string, patch: Partial<Line>) => void;
   onAddLineRename: (lineId: string) => void;
   onUpdateLineRename: (lineId: string, renameId: string, patch: { date?: string; title?: string; label?: string; bg?: string | undefined; fg?: string | undefined }) => void;
-  continuation?: { lineId: string; afterStationId: string } | null;
+  continuation?: { lineId: string; afterStationId: string; originStationId?: string } | null;
   onContinueLine?: (segment: ClosureSegment, fromStationId: string) => void;
+  onBuildFromStation?: (lineId: string, stationId: string, dir?: 'after' | 'before') => void;
   onStopContinuation?: () => void;
   onDeleteLineRename: (lineId: string, renameId: string) => void;
   onDeleteLine: (id: string) => void;
@@ -190,8 +191,9 @@ export default function Panel(props: PanelProps) {
     setAddOpen(false);
   };
 
-  const activeStop = activeLine?.nodes.find((n): n is StationStop => n.type === 'station' && n.id === selStation?.id);
-  const stationLines = selStation ? Object.values(state.lines).filter((line) => line.nodes.some((node) => node.type === 'station' && node.id === selStation.id)) : [];
+  const activeStop = activeLine ? allLineNodes(activeLine).find((n): n is StationStop => n.type === 'station' && n.id === selStation?.id) : undefined;
+  const activeNodeIdx = activeLine && selStation ? activeLine.nodes.findIndex((n) => n.type === 'station' && n.id === selStation.id) : -1;
+  const stationLines = selStation ? Object.values(state.lines).filter((line) => allLineNodes(line).some((node) => node.type === 'station' && node.id === selStation.id)) : [];
   const stationTransfers = selStation ? Object.values(state.transfers ?? {}).filter((t) => t.a === selStation.id || t.b === selStation.id) : [];
   const stationMoves = selStation ? sortStationMoves(selStation.moves ?? []) : [];
   const transferInfo = selStation
@@ -331,6 +333,17 @@ export default function Panel(props: PanelProps) {
               <label className="flex items-center justify-between text-[11px] text-[var(--text)]">〜 Smooth
                 <input type="checkbox" checked={activeLine.smooth} onChange={(e) => props.onUpdateLine(activeLine.id, { smooth: e.target.checked })} />
               </label>
+              {props.continuation && props.continuation.lineId === activeLine.id && props.onStopContinuation && (() => {
+                const orig = state.stations[props.continuation.originStationId ?? props.continuation.afterStationId];
+                return (
+                  <div className="flex items-start gap-2 rounded border border-[var(--accent)] bg-[var(--accent-soft)] px-2 py-1.5 text-[10px] text-[var(--text)]">
+                    <span className="min-w-0 flex-1">
+                      ↪ Building from <b>{orig ? stationNameAt(orig, editorT) : 'selected station'}</b>. Click the map to chain stations or waypoints.
+                    </span>
+                    <button type="button" onClick={props.onStopContinuation} className="font-bold text-[var(--text-2)] hover:text-[var(--text)]" title="Stop building from this station">✕</button>
+                  </div>
+                );
+              })()}
 
               <details className="text-[11px]">
                 <summary className="cursor-pointer font-semibold text-[var(--text-2)]">✎ Edit line settings</summary>
@@ -540,6 +553,55 @@ export default function Panel(props: PanelProps) {
                 <input type="date" className={inputCls + ' mt-0.5'} value={selStation.openDate ?? ''} onChange={(e) => props.onUpdateStation(selStation.id, { openDate: e.target.value || null })} />
               </label>
 
+              {/* Direct build / continue past closure from the selected station */}
+              {(() => {
+                const targetLine = activeLine && activeNodeIdx >= 0
+                  ? activeLine
+                  : stationLines.find((l) => l.nodes.some((n) => n.type === 'station' && n.id === selStation.id)) ?? null;
+                if (!targetLine) return null;
+                const closureActions = props.onContinueLine ? permanentClosuresForStation(state, targetLine.id, selStation.id) : [];
+                const stopIndices = targetLine.nodes.flatMap((n, i) => (n.type === 'station' && state.stations[n.id] ? [i] : []));
+                const myNodeIdx = targetLine.nodes.findIndex((n) => n.type === 'station' && n.id === selStation.id);
+                const isFirst = stopIndices.length > 0 && myNodeIdx === stopIndices[0];
+                const isLast = stopIndices.length > 0 && myNodeIdx === stopIndices[stopIndices.length - 1];
+                const lineLbl = lineIdentityAt(targetLine, editorT).label;
+                return (
+                  <div className="space-y-1">
+                    {closureActions.map(({ closure, seg }) => (
+                      <button key={closure.id} type="button"
+                        onClick={() => props.onContinueLine?.(seg, selStation.id)}
+                        className="w-full rounded-md border border-[var(--accent)] bg-[var(--accent)] py-1.5 text-[11px] font-semibold text-white hover:opacity-90">
+                        ↪ Continue Line {lineLbl} from {stationNameAt(selStation, editorT)}
+                      </button>
+                    ))}
+                    {props.onBuildFromStation && closureActions.length === 0 && (
+                      isFirst && !isLast ? (
+                        <button type="button" onClick={() => props.onBuildFromStation?.(targetLine.id, selStation.id, 'before')}
+                          className="w-full rounded-md border border-[var(--accent)] bg-[var(--accent-soft)] py-1.5 text-[11px] font-semibold text-[var(--accent)]">
+                          ↪ Extend Line {lineLbl} from {stationNameAt(selStation, editorT)}
+                        </button>
+                      ) : isLast ? (
+                        <button type="button" onClick={() => props.onBuildFromStation?.(targetLine.id, selStation.id, 'after')}
+                          className="w-full rounded-md border border-[var(--accent)] bg-[var(--accent-soft)] py-1.5 text-[11px] font-semibold text-[var(--accent)]">
+                          ↪ Extend Line {lineLbl} from {stationNameAt(selStation, editorT)}
+                        </button>
+                      ) : (
+                        <div className="grid grid-cols-2 gap-1">
+                          <button type="button" onClick={() => props.onBuildFromStation?.(targetLine.id, selStation.id, 'before')}
+                            className="rounded-md border border-[var(--border)] bg-[var(--panel)] py-1 text-[10px] font-semibold text-[var(--accent)] hover:border-[var(--accent)]">
+                            ← Build before
+                          </button>
+                          <button type="button" onClick={() => props.onBuildFromStation?.(targetLine.id, selStation.id, 'after')}
+                            className="rounded-md border border-[var(--border)] bg-[var(--panel)] py-1 text-[10px] font-semibold text-[var(--accent)] hover:border-[var(--accent)]">
+                            Build after →
+                          </button>
+                        </div>
+                      )
+                    )}
+                  </div>
+                );
+              })()}
+
               {/* One-way station */}
               {(() => {
                 const isOneWay = selStation.oneWay === 'forward' || selStation.oneWay === 'backward';
@@ -667,7 +729,7 @@ export default function Panel(props: PanelProps) {
                   <summary className="cursor-pointer font-semibold">{stationLines.length > 1 ? '⇄ Service and transfer' : 'Service by line'}</summary>
                   <div className="mt-2 space-y-2">
                     {stationLines.map((line, idx) => {
-                      const stop = line.nodes.find((n): n is StationStop => n.type === 'station' && n.id === selStation.id);
+                      const stop = allLineNodes(line).find((n): n is StationStop => n.type === 'station' && n.id === selStation.id);
                       const natural = stopNaturalStart(line.id, selStation.id, state);
                       const effective = stopEffectiveStart(line.id, selStation.id, state);
                       const id = lineIdentityAt(line);
@@ -867,6 +929,24 @@ export default function Panel(props: PanelProps) {
                     );
                   })}
                   {activeLine.circular && <div className="mt-1 text-center text-[10px] text-[var(--text-2)]">⟳ circular line</div>}
+                  {(activeLine.retiredBranches?.length ?? 0) > 0 && (
+                    <div className="mt-2 border-t border-[var(--border)] pt-1.5 text-[10px] text-[var(--text-2)]">
+                      {(activeLine.retiredBranches ?? []).map((rb) => {
+                        const cl = state.closures?.[rb.closureId];
+                        const anchor = state.stations[rb.anchorId];
+                        const stNames = rb.nodes
+                          .filter((n): n is StationStop => n.type === 'station' && Boolean(state.stations[n.id]))
+                          .map((n) => stationNameAt(state.stations[n.id], editorT));
+                        return (
+                          <div key={rb.id} className="truncate">
+                            🚧 Retired from {anchor ? stationNameAt(anchor, editorT) : 'station'}
+                            {stNames.length ? `: ${stNames.join(' → ')}` : ' (waypoints)'}
+                            {cl?.closeDate ? ` · ${cl.closeDate}` : ''}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

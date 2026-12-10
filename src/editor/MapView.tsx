@@ -3,8 +3,10 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import type { AppState, ClosureSegment, LatLng, Line } from '../types';
 import {
-  HEAD_ID, lineEffectiveDate, lineElementarySegments, lineLinksAt, lineStyleAt, sameClosureSegment, stationClosedAt, TAIL_ID,
-  stationNameAt, stationPositionAt, stationTrackAngle, stationVisibleAt, transferClosedAt, transferStartedAt, validStationMoves, waypointVisibleAt, wrapLatLng,
+  allLineNodes, findPermanentClosedEndsAt, HEAD_ID, lineEffectiveDate, lineElementarySegments, lineLinksAt, lineStyleAt,
+  sameClosureSegment, stationClosedAt, stationVanishedAt, TAIL_ID,
+  stationNameAt, stationPositionAt, stationTrackAngle, stationVisibleAt, transferClosedAt, transferStartedAt, validStationMoves,
+  waypointVisibleAt, wpPositionAt, wrapLatLng,
   retiredTracesAt, waypointRetiredAt, waypointRetireTs, isRetiredId, parseDate,
 } from '../geo';
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
@@ -76,36 +78,98 @@ function rawProjectT(map: L.Map, A: LatLng, B: LatLng, P: LatLng): number {
   return lenSq === 0 ? 0 : ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq;
 }
 
+interface EditableNode {
+  idx: number;
+  pt: LatLng;
+  /** True when a `breakFrom` cut precedes this node at `simT` (no segment links the previous node to it). */
+  cutBefore: boolean;
+}
+
+/**
+ * Nodes of `line.nodes` that are live & editable at `simT`: excludes legacy retired waypoints,
+ * future branch nodes, and permanently closed tail/head ends so clicking past the last open
+ * station cleanly extends from that station instead of snapping onto dead/vanished track.
+ */
+function editableLineNodes(state: AppState, line: Line, simT?: number): EditableNode[] {
+  const closedEnds = simT !== undefined ? findPermanentClosedEndsAt(line, state, simT) : {};
+  const minIdx = closedEnds.head ? closedEnds.head.anchorIdx : 0;
+  const maxIdx = closedEnds.tail ? closedEnds.tail.anchorIdx : line.nodes.length - 1;
+  const collect = (filterByTime: boolean): EditableNode[] => {
+    const out: EditableNode[] = [];
+    let pendingCut = false;
+    line.nodes.forEach((n, i) => {
+      if (i < minIdx || i > maxIdx) return;
+      const bTs = parseDate(n.breakFrom);
+      if (bTs !== null && (simT === undefined || bTs <= simT)) pendingCut = true;
+      if (simT !== undefined) {
+        const br = parseDate(n.branchFrom);
+        if (br !== null && br > simT) return;
+      }
+      let pt: LatLng | null = null;
+      if (n.type === 'station') {
+        const st = state.stations[n.id];
+        if (!st) return;
+        if (filterByTime && simT !== undefined && !stationVisibleAt(st.id, state, simT)) return;
+        pt = simT !== undefined ? stationPositionAt(st, simT) : st.latlng;
+      } else {
+        if (waypointRetireTs(n, state) !== null) return;
+        if (filterByTime && simT !== undefined && !waypointVisibleAt(n, simT)) return;
+        pt = simT !== undefined ? wpPositionAt(n, simT) : n.latlng;
+      }
+      if (pt) {
+        out.push({ idx: i, pt, cutBefore: out.length > 0 && pendingCut });
+        pendingCut = false;
+      }
+    });
+    return out;
+  };
+  const live = collect(true);
+  return live.length ? live : collect(false);
+}
+
 /** Index in line.nodes AFTER which a new node should be inserted (-1 = before start). */
-export function findInsertion(map: L.Map, state: AppState, line: Line, P: LatLng): number {
-  const valid: { idx: number; pt: LatLng }[] = [];
-  line.nodes.forEach((n, i) => {
-    // retired waypoints (a closed-for-good open end) are no longer part of the line
-    const pt = n.type === 'station' ? state.stations[n.id]?.latlng ?? null : waypointRetireTs(n, state) === null ? n.latlng : null;
-    if (pt) valid.push({ idx: i, pt });
-  });
+export function findInsertion(map: L.Map, state: AppState, line: Line, P: LatLng, simT?: number): number {
+  const valid = editableLineNodes(state, line, simT);
   if (!valid.length) return -1;
   if (valid.length < 2) return valid[0].idx;
+  const hasCuts = valid.some((v) => v.cutBefore);
+  const circular = Boolean(line.circular && !hasCuts);
   let best = Infinity;
-  let bestSeg = 0;
+  let bestSeg = -1;
   let bestT = 0;
-  const segCount = line.circular ? valid.length : valid.length - 1;
+  const segCount = circular ? valid.length : valid.length - 1;
   for (let i = 0; i < segCount; i++) {
-    const r = segProject(map, valid[i].pt, valid[(i + 1) % valid.length].pt, P);
+    const next = (i + 1) % valid.length;
+    if (next > 0 && valid[next].cutBefore) continue; // never snap across a cut link!
+    const r = segProject(map, valid[i].pt, valid[next].pt, P);
     if (r.dist < best) { best = r.dist; bestSeg = i; bestT = r.t; }
   }
-  if (!line.circular) {
-    const pl = L.latLng(P[0], P[1]);
+  const pl = L.latLng(P[0], P[1]);
+  if (bestSeg < 0) {
+    // Every pair was cut (single-node pieces): attach after the closest node.
+    let nearest = valid[0];
+    let nd = Infinity;
+    for (const v of valid) {
+      const d = pl.distanceTo(L.latLng(v.pt[0], v.pt[1]));
+      if (d < nd) { nd = d; nearest = v; }
+    }
+    return nearest.idx;
+  }
+  if (!circular) {
     const dFirst = pl.distanceTo(L.latLng(valid[0].pt[0], valid[0].pt[1]));
     const dLast = pl.distanceTo(L.latLng(valid[valid.length - 1].pt[0], valid[valid.length - 1].pt[1]));
-    if (bestSeg === 0 && bestT < 0.15 && dFirst <= dLast) return -1;
-    if (bestSeg === valid.length - 2 && bestT > 0.85 && dLast < dFirst) return valid[valid.length - 1].idx;
-    // Clicked beyond an end of the line: extend it there (e.g. a new waypoint after a station-less tail).
     const lastLink = valid.length - 2;
-    if (bestSeg === lastLink && rawProjectT(map, valid[lastLink].pt, valid[lastLink + 1].pt, P) > 1 && dLast < dFirst) return valid[valid.length - 1].idx;
-    if (bestSeg === 0 && rawProjectT(map, valid[0].pt, valid[1].pt, P) < 0 && dFirst <= dLast) return -1;
+    if (bestSeg === 0 && bestT < 0.15 && dFirst <= dLast) return valid[0].idx === 0 ? -1 : valid[0].idx - 1;
+    if (bestSeg === lastLink && bestT > 0.85 && dLast < dFirst) return valid[valid.length - 1].idx;
+    // Clicked beyond an end of the line: extend it there (e.g. a new waypoint after a station-less tail).
+    if (bestSeg === lastLink && !valid[lastLink + 1].cutBefore && rawProjectT(map, valid[lastLink].pt, valid[lastLink + 1].pt, P) > 1 && dLast < dFirst) {
+      return valid[valid.length - 1].idx;
+    }
+    if (bestSeg === 0 && !valid[1].cutBefore && rawProjectT(map, valid[0].pt, valid[1].pt, P) < 0 && dFirst <= dLast) {
+      return valid[0].idx === 0 ? -1 : valid[0].idx - 1;
+    }
     const th = best * 0.7;
-    if (dFirst < th && dFirst <= dLast) return -1;
+    if (dFirst < th && dFirst <= dLast) return valid[0].idx === 0 ? -1 : valid[0].idx - 1;
     if (dLast < th && dLast < dFirst) return valid[valid.length - 1].idx;
   }
   return valid[bestSeg].idx;
@@ -154,7 +218,7 @@ export default function MapView(props: MapViewProps) {
       const line = p.activeLineId ? p.state.lines[p.activeLineId] : null;
       if (!line) return;
       const ll = toLL(e.latlng);
-      const idx = findInsertion(map, p.state, line, ll);
+      const idx = findInsertion(map, p.state, line, ll, p.simT);
       if (p.editMode === 'station') p.onAddStation(ll, idx);
       else p.onAddWaypoint(ll, idx);
     });
@@ -164,23 +228,30 @@ export default function MapView(props: MapViewProps) {
       const line = p.activeLineId ? p.state.lines[p.activeLineId] : null;
       if (!line) { clearPreview(); return; }
       const P = toLL(e.latlng);
-      // While a line is being continued, the next point attaches to the last one added — show exactly that.
+      // While extending/continuing from a chosen station/node, the next point attaches straight to it.
       const anchorNode = p.continuationAnchorId ? line.nodes.find((n) => n.id === p.continuationAnchorId) : undefined;
-      const anchorPt: LatLng | null = anchorNode ? (anchorNode.type === 'station' ? p.state.stations[anchorNode.id]?.latlng ?? null : anchorNode.latlng) : null;
-      const valid: { idx: number; pt: LatLng }[] = [];
-      line.nodes.forEach((n, i) => {
-        const pt = n.type === 'station' ? p.state.stations[n.id]?.latlng ?? null : waypointRetireTs(n, p.state) === null ? n.latlng : null;
-        if (pt) valid.push({ idx: i, pt });
-      });
-      const idx = findInsertion(map, p.state, line, P);
-      let seg = -1;
-      for (let i = 0; i < valid.length; i++) if (valid[i].idx === idx) seg = i;
-      const prevPt = seg >= 0 ? valid[seg].pt : null;
-      const nextPt = seg >= 0 ? (line.circular ? valid[(seg + 1) % valid.length].pt : valid[seg + 1]?.pt ?? null) : valid[0]?.pt ?? null;
+      const anchorPt: LatLng | null = anchorNode
+        ? (anchorNode.type === 'station'
+          ? (p.state.stations[anchorNode.id] ? stationPositionAt(p.state.stations[anchorNode.id], p.simT) : null)
+          : wpPositionAt(anchorNode, p.simT))
+        : null;
       const segPts: LatLng[] = [];
       if (anchorPt) {
         segPts.push(anchorPt, P);
       } else {
+        const valid = editableLineNodes(p.state, line, p.simT);
+        const idx = findInsertion(map, p.state, line, P, p.simT);
+        const circular = Boolean(line.circular && !valid.some((v) => v.cutBefore));
+        let seg = -1;
+        for (let i = 0; i < valid.length; i++) if (valid[i].idx === idx) seg = i;
+        const prevPt = seg >= 0 ? valid[seg].pt : null;
+        let nextPt: LatLng | null = null;
+        if (seg >= 0) {
+          const next = circular ? valid[(seg + 1) % valid.length] : valid[seg + 1];
+          if (next && !next.cutBefore) nextPt = next.pt;
+        } else if (valid.length) {
+          nextPt = valid[0].pt;
+        }
         if (prevPt) segPts.push(prevPt);
         segPts.push(P);
         if (nextPt) segPts.push(nextPt);
@@ -241,7 +312,7 @@ export default function MapView(props: MapViewProps) {
     const group = linesGroup.current ?? (linesGroup.current = L.layerGroup().addTo(map));
     group.clearLayers();
     Object.values(props.state.lines).forEach((base) => {
-      if (base.nodes.length < 2) return;
+      if (base.nodes.length < 2 && !(base.retiredBranches?.length)) return;
       const opening = lineEffectiveDate(base, props.state);
       // Before the line opens neither its stations nor the waypoint silhouette exist on the map.
       if (opening !== null && opening > t) return;
@@ -331,7 +402,7 @@ export default function MapView(props: MapViewProps) {
       const opening = lineEffectiveDate(line, props.state);
       if (opening !== null && opening > props.simT) return;
       const circular = Boolean(line.circular && line.nodes.filter((n) => n.type === 'station').length >= 3);
-      lineElementarySegments(line, props.state).forEach((seg) => {
+      lineElementarySegments(line, props.state, props.simT).forEach((seg) => {
         const isSelected = selected.some((s) => sameClosureSegment(s, seg, circular));
         if (isSelected) {
           L.polyline(seg.pts, { color: '#111827', weight: 10, opacity: 0.85, lineCap: 'round', lineJoin: 'round', interactive: false }).addTo(group);
@@ -361,11 +432,12 @@ export default function MapView(props: MapViewProps) {
     const t = props.simT;
     if (stHistoryLayer.current) { map.removeLayer(stHistoryLayer.current); stHistoryLayer.current = null; }
     const lineOf: Record<string, string[]> = {};
-    Object.values(lines).forEach((l) => l.nodes.forEach((n) => { if (n.type === 'station') (lineOf[n.id] ||= []).push(l.id); }));
+    Object.values(lines).forEach((l) => allLineNodes(l).forEach((n) => { if (n.type === 'station') (lineOf[n.id] ||= []).push(l.id); }));
     const picking = Boolean(props.closureSelection);
     const seen = new Set<string>();
     Object.values(stations).forEach((st) => {
       if (!stationVisibleAt(st.id, props.state, t)) return; // not built yet on this date
+      if (!picking && stationVanishedAt(st.id, props.state, t)) return; // permanently vanished on this date
       seen.add(st.id);
       const pos = stationPositionAt(st, t);
       const closed = stationClosedAt(st.id, props.state, t);
@@ -469,6 +541,7 @@ export default function MapView(props: MapViewProps) {
     if (activeId && line) {
       line.nodes.forEach((n) => {
         if (n.type !== 'waypoint') return;
+        if (waypointRetiredAt(n, props.state, props.simT)) return; // legacy retired waypoint: hidden after closure
         seen.add(n.id);
         const sel = n.id === props.selectedWaypointId;
         const moved = n.events.length > 1;
@@ -503,7 +576,8 @@ export default function MapView(props: MapViewProps) {
           dot.style.borderColor = moved ? line.bg : '#777';
           dot.style.opacity = present ? '' : '0.4'; // not built yet on the Timeline date
         }
-        if (draggedMarker.current !== m && !m.getLatLng().equals(n.latlng)) m.setLatLng(n.latlng);
+        const wpPos = wpPositionAt(n, props.simT);
+        if (draggedMarker.current !== m && !m.getLatLng().equals(wpPos)) m.setLatLng(wpPos);
         const base = moved ? `Waypoint · ${n.events.length - 1} route change${n.events.length > 2 ? 's' : ''} (click to edit)` : 'Waypoint (drag to move, click for route history)';
         m.setTooltipContent(appears ? `${base} · appears ${appears}${present ? '' : ' (not yet)'}` : base);
         if (sel && moved) {

@@ -1,11 +1,11 @@
 import type { AppState, LatLng, MapEvent } from '../types';
 import {
   allPoints, boundsCenter, boundsOfPoints, DAY, deriveEvents, fitZoom, lineIdentityAt,
-  maxClosureVanishDate, nodePos, projectLL, stopStartedAt, unprojectLL,
+  lineNodesAt, maxClosureVanishDate, nodePos, projectLL, stopStartedAt, unprojectLL,
 } from '../geo';
 import { normalizeTrackGrowthSpeed } from '../playerSettings';
 import { integratePath, measurePath, PATH_REF_ZOOM, trailingPoint, type IntegratedPath, type PathPoint } from './path';
-import { branchGrowthAt, closureRunsAt, growthTracksAt } from './track';
+import { closureRunsAt, growthTracksAt } from './track';
 
 export interface View {
   lat: number;
@@ -121,22 +121,23 @@ function collectBeatFramingPoints(evs: MapEvent[], ts: number, state: AppState):
     if (ev.stationId) {
       const sid = ev.stationId;
       Object.values(state.lines).forEach((line) => {
+        const nodes = lineNodesAt(line, state, ts);
         const open: number[] = [];
-        line.nodes.forEach((n, idx) => {
+        nodes.forEach((n, idx) => {
           if (n.type === 'station' && stopStartedAt(line.id, n.id, state, ts)) open.push(idx);
         });
-        const my = line.nodes.findIndex((n) => n.type === 'station' && n.id === sid);
+        const my = nodes.findIndex((n) => n.type === 'station' && n.id === sid);
         const pos = open.indexOf(my);
         if (my < 0) return;
         if (pos > 0) {
           for (let k = open[pos - 1]; k <= my; k++) {
-            const p = nodePos(line.nodes[k], state, ts);
+            const p = nodePos(nodes[k], state, ts);
             if (p) focusPts.push(p);
           }
         }
         if (pos >= 0 && pos < open.length - 1) {
           for (let k = my; k <= open[pos + 1]; k++) {
-            const p = nodePos(line.nodes[k], state, ts);
+            const p = nodePos(nodes[k], state, ts);
             if (p) focusPts.push(p);
           }
         }
@@ -208,14 +209,6 @@ function planGrowth(state: AppState, ts: number, view: View, overview: View, w: 
     if (headLength > length) {
       length = headLength;
       longestPoints = path.points.slice(0, oldStart + 1).reverse();
-    }
-  }
-  for (const branch of branchGrowthAt(state, ts)) {
-    const remaining = branch.path.length - branch.oldDistance;
-    if (remaining > length) {
-      length = remaining;
-      longestPoints = branch.path.points.slice(Math.floor(branch.oldDistance > 0 ?
-        branch.path.distances.findIndex((d) => d >= branch.oldDistance) : 0));
     }
   }
   // Closing track runs back toward the open section, reopening track grows away from it —

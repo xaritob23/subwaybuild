@@ -10,7 +10,7 @@ import {
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
 import { measurePath, PATH_REF_ZOOM, projectPath, slicePath, vertexAtDistance } from './path';
 import type { TimelineBeat, View } from './timeline';
-import { branchGrowthAt, chainAnchor, closureTracks, lineTrackAt, trackSegments } from './track';
+import { chainAnchor, closureTracks, lineTracksAt, trackSegments } from './track';
 
 export interface DrawOpts {
   w: number;
@@ -399,273 +399,239 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   /** Exact screen-space forward track angle at each station (for one-way directional markers). */
   const stationAngle = new Map<string, number>();
   const growth = o.focusBeat?.growth;
-  const branchRuns = actionTs !== null && actionProgress < 1 ? branchGrowthAt(state, actionTs) : [];
-  const branchesByLine = new Map<string, typeof branchRuns>();
-  branchRuns.forEach((branch) => {
-    branchesByLine.set(branch.lineId, [...(branchesByLine.get(branch.lineId) ?? []), branch]);
-    branch.arrivals.forEach((distance, sid) => {
-      const at = Math.min(1, distance / Math.max(growth?.length ?? branch.path.length, 1e-6));
-      if (!stationVisibleAt(sid, state, actionTs! - 1)) {
-        stationReveal.set(sid, at);
-        onGrowingLine.add(sid);
-        if ((o.growthDistance ?? 0) >= distance) reachedByLine.add(sid);
-      }
-      const prev = newServiceReach.get(sid);
-      if (prev === undefined || prev < at) newServiceReach.set(sid, at);
-    });
-  });
 
   Object.values(state.lines).forEach((baseLine) => {
     // colours (and badge/title below) follow the rename history at this moment
     const line = styledLineAt(baseLine, simT);
-    // Track geometry is shared with the follow camera.
-    const track = lineTrackAt(line, state, simT, actionTs, actionProgress, eventProgress);
-    if (!track) return;
-    const { validNodes, visStIdx, closedLoop, subNodes, stepMul, prevVisible, fullPath, maxVert, origin } = track;
-
     const closures = lineClosureState(line, state, simT);
     if (closures.wholeLineVanished) return;
-    const projected = projectPath(fullPath);
+    const chainTracks = lineTracksAt(line, state, simT, actionTs, actionProgress, eventProgress);
+    if (!chainTracks.length) return;
     const previousClosures = closureActive && actionTs !== null ? lineClosureState(line, state, actionTs - 1) : null;
     const lineClosed = closures.wholeLine;
-    const sidAt = (idx: number) => (validNodes[idx] as { id: string }).id;
+    const drawStyle = line.lineStyle ?? 'solid';
+
     let openCount = 0;
     let closedCount = 0;
-    visStIdx.forEach((idx) => {
-      const sid = sidAt(idx);
-      if (stationVanishedAt(sid, state, simT)) return;
-      if (lineClosed || stationClosedAt(sid, state, simT)) closedCount++;
-      else openCount++;
-    });
+    let closedTracks = 0;
+    let hasOpenTrack = false;
+    let hasVisibleTrack = false;
+    let bestBadge: { line: Line; pt: Px; nx: number; ny: number; angle: number; closed: boolean; alpha: number; len: number } | null = null;
+    const countedStations = new Set<string>();
 
-    const posOf = (n: (typeof subNodes)[number], time: number) =>
-      n.type === 'station' ? stationPositionAt(state.stations[n.id], time) : wpPositionAt(n, time);
-
-    // Fading dashed ghost of the previous alignment during a waypoint realignment
-    if (inAction && actionTs !== null && prevVisible.length >= 2) {
-      const moved = subNodes.some((d) => d.type === 'waypoint' && d.events.some((ev, i) => i > 0 && parseDate(ev.date) === actionTs));
-      if (moved) {
-        const oldPx = catmullRom(subNodes.map((d) => posOf(d, actionTs - 1)), closedLoop).map((p) => sx(projectLL(p, view.zoom)));
-        if (oldPx.some((p) => onScreen(p))) {
-          ctx.save();
-          ctx.beginPath();
-          oldPx.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
-          ctx.setLineDash([8 * zoomScale, 6 * zoomScale]);
-          ctx.strokeStyle = line.bg;
-          ctx.globalAlpha = 0.5 * (1 - eventProgress * 0.75);
-          ctx.lineWidth = 4 * zoomScale * lineWidth;
-          ctx.lineCap = 'round';
-          ctx.lineJoin = 'round';
-          ctx.stroke();
-          ctx.restore();
-        }
-      }
-    }
-
-    let drawFrom = 0;
-    let drawTo = maxVert;
-    if (inGrowth && actionTs !== null) {
-      const { oldStart, oldEnd } = track;
-      const distances = oldStart > 0 || oldEnd < maxVert ?
-        growth?.distancesByLine.get(line.id) ?? measurePath(projected).distances : null;
-      const startDistance = distances?.[oldStart] ?? 0;
-      const endDistance = distances?.[oldEnd] ?? 0;
-      const longest = growth?.length ?? Math.max(startDistance, (distances?.[maxVert] ?? 0) - endDistance);
-      if (distances) {
-        const travelled = o.growthDistance ?? actionProgress * longest;
-        // Both ends advance by the same distance; a shorter run simply finishes sooner.
-        drawFrom = travelled > 0 ? vertexAtDistance(distances, startDistance - travelled) : oldStart;
-        drawTo = travelled > 0 ? vertexAtDistance(distances, endDistance + travelled) : oldEnd;
-      }
-
-      const seen = new Set<string>();
+    chainTracks.forEach((track) => {
+      const { validNodes, visStIdx, closedLoop, subNodes, stepMul, prevVisible, fullPath, maxVert, origin } = track;
+      const projected = projectPath(fullPath);
+      const sidAt = (idx: number) => (validNodes[idx] as { id: string }).id;
       visStIdx.forEach((idx) => {
         const sid = sidAt(idx);
-        if (seen.has(sid)) return;
-        seen.add(sid);
-        // Interior branch growth has its own clock; the ordinary head/tail clock must not
-        // overwrite its arrival fraction with zero or reveal the station via the old line.
-        if (branchesByLine.get(line.id)?.some((branch) => branch.arrivals.has(sid))) return;
-        const wasVisible = stationVisibleAt(sid, state, actionTs - 1);
-        const wasServed = stopStartedAt(line.id, sid, state, actionTs - 1);
+        if (countedStations.has(sid)) return;
+        countedStations.add(sid);
+        if (stationVanishedAt(sid, state, simT)) return;
+        if (lineClosed || stationClosedAt(sid, state, simT)) closedCount++;
+        else openCount++;
+      });
+
+      const posOf = (n: (typeof subNodes)[number], time: number) =>
+        n.type === 'station' ? stationPositionAt(state.stations[n.id], time) : wpPositionAt(n, time);
+
+      // Fading dashed ghost of the previous alignment during a waypoint realignment
+      if (inAction && actionTs !== null && prevVisible.length >= 2) {
+        const moved = subNodes.some((d) => d.type === 'waypoint' && d.events.some((ev, i) => i > 0 && parseDate(ev.date) === actionTs));
+        if (moved) {
+          const oldPx = catmullRom(subNodes.map((d) => posOf(d, actionTs - 1)), closedLoop).map((p) => sx(projectLL(p, view.zoom)));
+          if (oldPx.some((p) => onScreen(p))) {
+            ctx.save();
+            ctx.beginPath();
+            oldPx.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
+            ctx.setLineDash([8 * zoomScale, 6 * zoomScale]);
+            ctx.strokeStyle = line.bg;
+            ctx.globalAlpha = 0.5 * (1 - eventProgress * 0.75);
+            ctx.lineWidth = 4 * zoomScale * lineWidth;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+      }
+
+      let drawFrom = 0;
+      let drawTo = maxVert;
+      if (inGrowth && actionTs !== null) {
+        const { oldStart, oldEnd } = track;
+        const distances = oldStart > 0 || oldEnd < maxVert ?
+          growth?.distancesByLine.get(track.key) ?? measurePath(projected).distances : null;
+        const startDistance = distances?.[oldStart] ?? 0;
+        const endDistance = distances?.[oldEnd] ?? 0;
+        const longest = growth?.length ?? Math.max(startDistance, (distances?.[maxVert] ?? 0) - endDistance);
+        if (distances) {
+          const travelled = o.growthDistance ?? actionProgress * longest;
+          // Both ends advance by the same distance; a shorter run simply finishes sooner.
+          drawFrom = travelled > 0 ? vertexAtDistance(distances, startDistance - travelled) : oldStart;
+          drawTo = travelled > 0 ? vertexAtDistance(distances, endDistance + travelled) : oldEnd;
+        }
+
+        const seen = new Set<string>();
+        visStIdx.forEach((idx) => {
+          const sid = sidAt(idx);
+          if (seen.has(sid)) return;
+          seen.add(sid);
+          const wasVisible = stationVisibleAt(sid, state, actionTs - 1);
+          const wasServed = stopStartedAt(line.id, sid, state, actionTs - 1);
+          let rel = idx - origin;
+          if (closedLoop) { const n = subNodes.length; rel = ((rel % n) + n) % n; }
+          const v = rel * stepMul;
+          const at = distances && longest > 0 ? Math.min(1,
+            Math.max(0, startDistance - (distances[v] ?? 0), (distances[v] ?? 0) - endDistance) / longest) : 0;
+          if (!wasServed) {
+            const prevNew = newServiceReach.get(sid);
+            if (prevNew === undefined || at > prevNew) newServiceReach.set(sid, at);
+          }
+          if (wasVisible) return; // already on the map before this beat (no pop-in)
+          if (distances) {
+            onGrowingLine.add(sid);
+            if (v >= drawFrom - 1e-4 && v <= drawTo + 1e-4) reachedByLine.add(sid);
+          }
+          const prev = stationReveal.get(sid);
+          if (prev === undefined || at < prev) stationReveal.set(sid, at);
+        });
+      }
+
+      const tracks = closureTracks(trackSegments(track), closures, previousClosures, closureActive);
+      closedTracks += tracks.filter((seg) => seg.closed && seg.traceOpacity > 0).length;
+      const chainHasOpen = tracks.some((seg) => !seg.closed);
+      if (chainHasOpen) hasOpenTrack = true;
+      if (tracks.some((seg) => !seg.closed || seg.traceOpacity > 0)) hasVisibleTrack = true;
+
+      const fullPx = projected.map(({ x, y }) => sx({ x: x * pathScale, y: y * pathScale }));
+      // Record forward tangent angles at each station vertex for one-way station markers.
+      const tangentDelta = line.smooth ? Math.min(3, stepMul) : 1;
+      visStIdx.forEach((idx) => {
+        const sid = sidAt(idx);
+        if (stationAngle.has(sid)) return;
         let rel = idx - origin;
         if (closedLoop) { const n = subNodes.length; rel = ((rel % n) + n) % n; }
         const v = rel * stepMul;
-        const at = distances && longest > 0 ? Math.min(1,
-          Math.max(0, startDistance - (distances[v] ?? 0), (distances[v] ?? 0) - endDistance) / longest) : 0;
-        if (!wasServed) {
-          const prevNew = newServiceReach.get(sid);
-          if (prevNew === undefined || at > prevNew) newServiceReach.set(sid, at);
+        const cur = fullPx[Math.min(maxVert, v)];
+        if (!cur) return;
+        const prevIdx = v >= tangentDelta ? v - tangentDelta : closedLoop ? maxVert - tangentDelta : -1;
+        const nextIdx = v + tangentDelta <= maxVert ? v + tangentDelta : closedLoop ? tangentDelta : -1;
+        let tx = 0;
+        let ty = 0;
+        if (prevIdx >= 0 && prevIdx <= maxVert) {
+          const dx = cur.x - fullPx[prevIdx].x;
+          const dy = cur.y - fullPx[prevIdx].y;
+          const len = Math.hypot(dx, dy);
+          if (len > 1e-5) { tx += dx / len; ty += dy / len; }
         }
-        if (wasVisible) return; // already on the map before this beat (no pop-in)
-        if (distances) {
-          onGrowingLine.add(sid);
-          if (v >= drawFrom - 1e-4 && v <= drawTo + 1e-4) reachedByLine.add(sid);
+        if (nextIdx >= 0 && nextIdx <= maxVert) {
+          const dx = fullPx[nextIdx].x - cur.x;
+          const dy = fullPx[nextIdx].y - cur.y;
+          const len = Math.hypot(dx, dy);
+          if (len > 1e-5) { tx += dx / len; ty += dy / len; }
         }
-        const prev = stationReveal.get(sid);
-        if (prev === undefined || at < prev) stationReveal.set(sid, at);
+        if (Math.hypot(tx, ty) < 1e-5 && nextIdx >= 0 && nextIdx <= maxVert) {
+          tx = fullPx[nextIdx].x - cur.x;
+          ty = fullPx[nextIdx].y - cur.y;
+        }
+        if (Math.hypot(tx, ty) > 1e-5) stationAngle.set(sid, Math.atan2(ty, tx));
       });
-    }
 
-    // Links of the track; on beats where a link closes or reopens, the coloured stripe TRAVELS along
-    // the contiguous changed chain toward the open station (closure) or away from it (reopening)
-    // while the grey trace underneath stays put.
-    const tracks = closureTracks(trackSegments(line, state, track, simT), closures, previousClosures, closureActive);
-    const closedTracks = tracks.filter((seg) => seg.closed && seg.traceOpacity > 0).length;
-    if (!tracks.some((seg) => !seg.closed || seg.traceOpacity > 0) && openCount === 0 && closedCount === 0) return;
-    const hasOpenTrack = tracks.some((seg) => !seg.closed);
-    legendRows.push({ line, openCount, closedCount, lineClosed: !hasOpenTrack, closedTracks });
-    if (hasOpenTrack && openCount >= 2) activeLineCount++;
-    const fullPx = projected.map(({ x, y }) => sx({ x: x * pathScale, y: y * pathScale }));
-    // Record forward tangent angles at each station vertex for one-way station markers.
-    const tangentDelta = line.smooth ? Math.min(3, stepMul) : 1;
-    visStIdx.forEach((idx) => {
-      const sid = sidAt(idx);
-      if (stationAngle.has(sid)) return;
-      let rel = idx - origin;
-      if (closedLoop) { const n = subNodes.length; rel = ((rel % n) + n) % n; }
-      const v = rel * stepMul;
-      const cur = fullPx[Math.min(maxVert, v)];
-      if (!cur) return;
-      const prevIdx = v >= tangentDelta ? v - tangentDelta : closedLoop ? maxVert - tangentDelta : -1;
-      const nextIdx = v + tangentDelta <= maxVert ? v + tangentDelta : closedLoop ? tangentDelta : -1;
-      let tx = 0;
-      let ty = 0;
-      if (prevIdx >= 0 && prevIdx <= maxVert) {
-        const dx = cur.x - fullPx[prevIdx].x;
-        const dy = cur.y - fullPx[prevIdx].y;
-        const len = Math.hypot(dx, dy);
-        if (len > 1e-5) { tx += dx / len; ty += dy / len; }
-      }
-      if (nextIdx >= 0 && nextIdx <= maxVert) {
-        const dx = fullPx[nextIdx].x - cur.x;
-        const dy = fullPx[nextIdx].y - cur.y;
-        const len = Math.hypot(dx, dy);
-        if (len > 1e-5) { tx += dx / len; ty += dy / len; }
-      }
-      if (Math.hypot(tx, ty) < 1e-5 && nextIdx >= 0 && nextIdx <= maxVert) {
-        tx = fullPx[nextIdx].x - cur.x;
-        ty = fullPx[nextIdx].y - cur.y;
-      }
-      if (Math.hypot(tx, ty) > 1e-5) stationAngle.set(sid, Math.atan2(ty, tx));
-    });
-    // A sparse straight segment can cross the viewport with both endpoints offscreen.
-    if (!fullPx.some((point, i) => {
-      const prev = fullPx[i - 1];
-      return prev && Math.max(prev.x, point.x) > -180 && Math.min(prev.x, point.x) < w + 180 &&
-        Math.max(prev.y, point.y) > -180 && Math.min(prev.y, point.y) < h + 180;
-    })) return;
+      const fullDist = measurePath(fullPx).distances;
+      const distAt = (vertex: number) => {
+        const i = Math.max(0, Math.min(fullDist.length - 1, Math.floor(vertex)));
+        const next = Math.min(fullDist.length - 1, i + 1);
+        return fullDist[i] + (fullDist[next] - fullDist[i]) * (vertex - Math.floor(vertex));
+      };
 
-    const openPaths: StyledRun[] = [];
-    const closedPaths: Px[][] = [];
-    const transitions: { px: Px[]; offset: number; closeMix: number; traceOpacity: number }[] = [];
-    // Travelling stripes: the grey trace is always drawn first, unchanged
-    const travelGrey: Px[][] = [];
-    const travelColor: StyledRun[] = [];
-    const fullDist = measurePath(fullPx).distances;
-    const distAt = (vertex: number) => {
-      const i = Math.max(0, Math.min(fullDist.length - 1, Math.floor(vertex)));
-      const next = Math.min(fullDist.length - 1, i + 1);
-      return fullDist[i] + (fullDist[next] - fullDist[i]) * (vertex - Math.floor(vertex));
-    };
+      const openPaths: StyledRun[] = [];
+      const closedPaths: Px[][] = [];
+      const transitions: { px: Px[]; offset: number; closeMix: number; traceOpacity: number }[] = [];
+      const travelGrey: Px[][] = [];
+      const travelColor: StyledRun[] = [];
 
-    for (let i = 0; i < tracks.length; ) {
-      const seg = tracks[i];
-      if (seg.changed) {
-        // Group consecutive changed links with the same closed/open transition into one chain
-        let j = i;
-        while (j + 1 < tracks.length && tracks[j + 1].changed && tracks[j + 1].closed === seg.closed) j++;
-        const anchor = chainAnchor(tracks, i, j, state, actionTs!, closures, previousClosures);
+      for (let i = 0; i < tracks.length; ) {
+        const seg = tracks[i];
+        if (seg.changed) {
+          let j = i;
+          while (j + 1 < tracks.length && tracks[j + 1].changed && tracks[j + 1].closed === seg.closed) j++;
+          const anchor = chainAnchor(tracks, i, j, state, actionTs!, closures, previousClosures);
 
-        const chainLo = Math.max(tracks[i].v0, drawFrom);
-        const chainHi = Math.min(tracks[j].v1, drawTo);
-        const chainPx = slicePath(fullPx, chainLo, chainHi);
-        if (chainPx.length >= 2) {
-          let chainLen = 0;
-          for (let k = 1; k < chainPx.length; k++) chainLen += Math.hypot(chainPx[k].x - chainPx[k - 1].x, chainPx[k].y - chainPx[k - 1].y);
-          // Fraction of the chain the stripe has covered: constant pace, like an opening.
-          const travelT = travelledPx !== null && chainLen > 0 ? Math.max(0, Math.min(1, travelledPx / chainLen)) : easedEvent;
-          let cFrom: number;
-          let cTo: number;
-          if (seg.closed) {
-            if (anchor === 'start') { cFrom = 0; cTo = 1 - travelT; }
-            else { cFrom = travelT; cTo = 1; }
-          } else {
-            if (anchor === 'start') { cFrom = 0; cTo = travelT; }
-            else { cFrom = 1 - travelT; cTo = 1; }
+          const chainLo = Math.max(tracks[i].v0, drawFrom);
+          const chainHi = Math.min(tracks[j].v1, drawTo);
+          const chainPx = slicePath(fullPx, chainLo, chainHi);
+          if (chainPx.length >= 2) {
+            let chainLen = 0;
+            for (let k = 1; k < chainPx.length; k++) chainLen += Math.hypot(chainPx[k].x - chainPx[k - 1].x, chainPx[k].y - chainPx[k - 1].y);
+            const travelT = travelledPx !== null && chainLen > 0 ? Math.max(0, Math.min(1, travelledPx / chainLen)) : easedEvent;
+            let cFrom: number;
+            let cTo: number;
+            if (seg.closed) {
+              if (anchor === 'start') { cFrom = 0; cTo = 1 - travelT; }
+              else { cFrom = travelT; cTo = 1; }
+            } else {
+              if (anchor === 'start') { cFrom = 0; cTo = travelT; }
+              else { cFrom = 1 - travelT; cTo = 1; }
+            }
+            travelGrey.push(chainPx);
+            const band = slicePxByArc(chainPx, cFrom, cTo);
+            if (band.length >= 2) travelColor.push({ pts: band, offset: distAt(chainLo) + cFrom * chainLen });
+            // Stations on the chain change state exactly when the travelling stripe passes them.
+            const base = distAt(tracks[i].v0);
+            const total = distAt(tracks[j].v1) - base;
+            const flipAt = (vertex: number) => {
+              const d = distAt(vertex) - base;
+              const fromStart = anchor === 'start' ? d : total - d;
+              return seg.closed ? total - fromStart : fromStart;
+            };
+            for (let k = i; k <= j; k++) {
+              [[tracks[k].a, tracks[k].v0], [tracks[k].b, tracks[k].v1]].forEach(([sid, vertex]) => {
+                if (typeof sid !== 'string' || !state.stations[sid]) return;
+                const at = flipAt(vertex as number);
+                const prev = stationFlip.get(sid);
+                if (!prev || at < prev.at) stationFlip.set(sid, { at, closing: seg.closed });
+              });
+            }
           }
-          travelGrey.push(chainPx);
-          const band = slicePxByArc(chainPx, cFrom, cTo);
-          if (band.length >= 2) travelColor.push({ pts: band, offset: distAt(chainLo) + cFrom * chainLen });
-          // Stations on the chain change state exactly when the stripe passes them.
-          const base = distAt(tracks[i].v0);
-          const total = distAt(tracks[j].v1) - base;
-          const flipAt = (vertex: number) => {
-            const d = distAt(vertex) - base;
-            const fromStart = anchor === 'start' ? d : total - d; // distance away from the anchor
-            return seg.closed ? total - fromStart : fromStart;
-          };
-          for (let k = i; k <= j; k++) {
-            [[tracks[k].a, tracks[k].v0], [tracks[k].b, tracks[k].v1]].forEach(([sid, vertex]) => {
-              if (typeof sid !== 'string' || !state.stations[sid]) return;
-              const at = flipAt(vertex as number);
-              const prev = stationFlip.get(sid);
-              if (!prev || at < prev.at) stationFlip.set(sid, { at, closing: seg.closed });
-            });
-          }
+          i = j + 1;
+          continue;
         }
-        i = j + 1;
-        continue;
+
+        i++;
+        if (seg.closed && seg.traceOpacity <= 0) continue;
+        const lo = Math.max(seg.v0, drawFrom);
+        const hi = Math.min(seg.v1, drawTo);
+        const px = slicePath(fullPx, lo, hi);
+        if (px.length < 2) continue;
+
+        const closeMix = seg.wasClosed === seg.closed ? Number(seg.closed) : seg.closed ? easedEvent : 1 - easedEvent;
+        const offset = distAt(lo);
+        if (closeMix <= 0) openPaths.push({ pts: px, offset });
+        else if (closeMix >= 1 && seg.traceOpacity >= 0.999) closedPaths.push(px);
+        else transitions.push({ px, offset, closeMix, traceOpacity: seg.traceOpacity });
       }
 
-      i++;
-      if (seg.cut) {
-        if (seg.hang && !branchesByLine.get(line.id)?.some((branch) => branch.farId === seg.a || branch.farId === seg.b)) {
-          const hLo = Math.max(seg.hang.v0, drawFrom);
-          const hHi = Math.min(seg.hang.v1, drawTo);
-          const hPx = slicePath(fullPx, hLo, hHi);
-          if (hPx.length >= 2) openPaths.push({ pts: hPx, offset: distAt(hLo) });
-        }
-        continue;
-      }
-      if (seg.closed && seg.traceOpacity <= 0) continue;
-      if (branchesByLine.get(line.id)?.some((branch) => branch.stationIds.has(seg.a) && branch.stationIds.has(seg.b))) continue;
-      const lo = Math.max(seg.v0, drawFrom);
-      const hi = Math.min(seg.v1, drawTo);
-      const px = slicePath(fullPx, lo, hi);
-      if (px.length < 2) continue;
+      if (!fullPx.some((point, i) => {
+        const prev = fullPx[i - 1];
+        return prev && Math.max(prev.x, point.x) > -180 && Math.min(prev.x, point.x) < w + 180 &&
+          Math.max(prev.y, point.y) > -180 && Math.min(prev.y, point.y) < h + 180;
+      })) return;
 
-      const closeMix = seg.wasClosed === seg.closed ? Number(seg.closed) : seg.closed ? easedEvent : 1 - easedEvent;
-      const offset = distAt(lo);
-      if (closeMix <= 0) openPaths.push({ pts: px, offset });
-      else if (closeMix >= 1 && seg.traceOpacity >= 0.999) closedPaths.push(px);
-      else transitions.push({ px, offset, closeMix, traceOpacity: seg.traceOpacity });
-    }
+      strokePaths(closedPaths, CLOSED_GREY, 0.42, trackWidth);
+      strokePaths(travelGrey, CLOSED_GREY, 0.42, trackWidth);
+      strokeStyledPaths(travelColor, line.bg, 1, trackWidth, drawStyle);
+      transitions.forEach(({ px, offset, closeMix, traceOpacity }) => {
+        if (closeMix < 1) strokeStyledPaths([{ pts: px, offset }], line.bg, 1 - closeMix, trackWidth, drawStyle);
+        strokePaths([px], CLOSED_GREY, 0.42 * closeMix * traceOpacity, trackWidth);
+      });
+      strokeStyledPaths(openPaths, line.bg, 1, trackWidth, drawStyle);
 
-    const drawStyle = line.lineStyle ?? 'solid';
-    strokePaths(closedPaths, CLOSED_GREY, 0.42, trackWidth);
-    // grey under the travelling stripe, then the stripe itself
-    strokePaths(travelGrey, CLOSED_GREY, 0.42, trackWidth);
-    strokeStyledPaths(travelColor, line.bg, 1, trackWidth, drawStyle);
-    transitions.forEach(({ px, offset, closeMix, traceOpacity }) => {
-      if (closeMix < 1) strokeStyledPaths([{ pts: px, offset }], line.bg, 1 - closeMix, trackWidth, drawStyle);
-      strokePaths([px], CLOSED_GREY, 0.42 * closeMix * traceOpacity, trackWidth);
-    });
-    strokeStyledPaths(openPaths, line.bg, 1, trackWidth, drawStyle);
-    for (const branch of branchesByLine.get(line.id) ?? []) {
-      const distance = Math.min(branch.path.length, branch.oldDistance + (o.growthDistance ?? 0));
-      const pixels = branch.path.points.map((p) => sx({ x: p.x * pathScale, y: p.y * pathScale }));
-      const end = vertexAtDistance(branch.path.distances, distance);
-      const shown = slicePath(pixels, 0, end);
-      if (shown.length >= 2) strokeStyledPaths([{ pts: shown, offset: 0 }], line.bg, 1, trackWidth, drawStyle);
-    }
-
-    {
+      // Line number badge on the longest visible chain
       const drawnPx = slicePath(fullPx, drawFrom, drawTo);
       if (drawnPx.length >= 2) {
         const m = measurePath(drawnPx);
-        if (m.length > 28 * zoomScale) {
-          // Midpoint by arc length for smooth, stable placement (no jumps between segments).
+        if (m.length > 28 * zoomScale && (!bestBadge || m.length > bestBadge.len)) {
           const half = m.length / 2;
           let lo = 0;
           while (lo < m.distances.length - 1 && m.distances[lo + 1] < half) lo++;
@@ -675,7 +641,6 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
           const p0 = drawnPx[lo];
           const p1 = drawnPx[Math.min(lo + 1, drawnPx.length - 1)];
           const pt = { x: p0.x + (p1.x - p0.x) * tt, y: p0.y + (p1.y - p0.y) * tt };
-          // Tangent along the track, then a normal pointing "upward" on screen.
           const ti = Math.max(0, Math.min(drawnPx.length - 2, lo));
           const ta = drawnPx[Math.max(0, ti - 1)];
           const tb = drawnPx[Math.min(drawnPx.length - 1, ti + 2)];
@@ -685,32 +650,45 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
           let angle = Math.atan2(dy / tLen, dx / tLen);
           if (angle > Math.PI / 2) angle -= Math.PI;
           if (angle < -Math.PI / 2) angle += Math.PI;
-          // "Above the text" normal, consistent with the readable angle.
           const nx = Math.sin(angle);
           const ny = -Math.cos(angle);
-          const badgeTrace = hasOpenTrack ? 1 : Math.max(0, ...tracks.filter((t) => t.closed).map((t) => t.traceOpacity));
-          // Fade in smoothly as the drawn segment grows (avoids popping).
+          const badgeTrace = chainHasOpen ? 1 : Math.max(0, ...tracks.filter((t) => t.closed).map((t) => t.traceOpacity));
           const appear = Math.max(0, Math.min(1, (m.length - 28 * zoomScale) / (36 * zoomScale)));
           if (badgeTrace > 0.01 && appear > 0.01 && onScreen(pt, 60)) {
-            midBadges.push({ line, pt, nx, ny, angle, closed: !hasOpenTrack, alpha: badgeTrace * appear });
+            bestBadge = { line, pt, nx, ny, angle, closed: !chainHasOpen, alpha: badgeTrace * appear, len: m.length };
           }
         }
       }
-    }
+    });
+
+    if (!hasVisibleTrack && openCount === 0 && closedCount === 0) return;
+    legendRows.push({ line, openCount, closedCount, lineClosed: !hasOpenTrack, closedTracks });
+    if (hasOpenTrack && openCount >= 2) activeLineCount++;
+    if (bestBadge) midBadges.push(bestBadge);
   });
 
-  // ---- 2b. Grey traces of retired open ends (the line continues from its last open station) ----
+  // ---- 2b. Grey traces of retired branches (permanently closed ends / cut links) ----
   Object.values(state.lines).forEach((baseLine) => {
     const line = styledLineAt(baseLine, simT);
     retiredTracesAt(baseLine, state, simT).forEach((tr) => {
       const px = tr.pts.map((p) => sx(projectLL(p, view.zoom)));
+      const trDist = measurePath(px).distances;
+      const trLen = trDist[trDist.length - 1] ?? 0;
+      // Record station flip distances even if offscreen so stations along the retiring branch
+      // flip to closed in exact physical sequence as the retreating coloured stripe passes them.
+      if (closureActive && actionTs === tr.start && trLen > 0) {
+        tr.stationVerts.forEach(({ id, vertex }) => {
+          const dFromAnchor = trDist[Math.max(0, Math.min(trDist.length - 1, vertex))] ?? 0;
+          const at = Math.max(0, trLen - dFromAnchor);
+          const prev = stationFlip.get(id);
+          if (!prev || at < prev.at) stationFlip.set(id, { at, closing: true });
+        });
+      }
       if (!px.some((p) => onScreen(p))) return;
       strokePaths([px], CLOSED_GREY, 0.42 * tr.opacity, trackWidth);
-      // On the closing beat the coloured stripe retreats toward the open station at the same
-      // constant pace as an opening (distance-based, not a short fixed-time wipe).
+      // On the closing beat the coloured stripe retreats toward the open anchor station at the
+      // exact same constant screen-space pace as an opening.
       if (closureActive && actionTs === tr.start) {
-        let trLen = 0;
-        for (let k = 1; k < px.length; k++) trLen += Math.hypot(px[k].x - px[k - 1].x, px[k].y - px[k - 1].y);
         const frac = travelledPx !== null && trLen > 0 ? Math.max(0, Math.min(1, travelledPx / trLen)) : easedEvent;
         const band = slicePxByArc(px, 0, 1 - frac);
         if (band.length >= 2) strokeStyledPaths([{ pts: band, offset: 0 }], line.bg, 1, trackWidth, line.lineStyle ?? 'solid');

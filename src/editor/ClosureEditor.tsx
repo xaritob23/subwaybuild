@@ -1,9 +1,9 @@
 import { useId } from 'react';
 import {
-  DISAPPEAR_DELAY_OPTIONS, fmtDate, formatDisappearDelay, lineIdentityAt, parseDate, readClosurePeriod,
-  HEAD_ID, isRetiredId, segmentKey, stationNameAt, summarizeNetworkClosure, TAIL_ID,
+  DISAPPEAR_DELAY_OPTIONS, findRetiredBranch, fmtDate, formatDisappearDelay, lineIdentityAt, parseDate, readClosurePeriod,
+  HEAD_ID, isOpenEndId, isRetiredId, RETIRED_PREFIX, segmentKey, stationNameAt, summarizeNetworkClosure, TAIL_ID,
 } from '../geo';
-import type { AppState, ClosureDates, ClosureSegment, DisappearDelayMonths, Line, NetworkClosure } from '../types';
+import type { AppState, ClosureDates, ClosureSegment, DisappearDelayMonths, Line, NetworkClosure, StationStop } from '../types';
 
 const fieldClass =
   'mt-1 w-full min-w-0 rounded-md border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-xs text-[var(--text)] disabled:opacity-50';
@@ -178,10 +178,19 @@ export function ClosurePickerSection({ state, activeLine, draft, onStartPick, on
                 })}
                 {draft.segments.map((seg) => {
                   const line = state.lines[seg.lineId];
-                  const a = state.stations[seg.fromStationId];
-                  const b = seg.toStationId === TAIL_ID || seg.toStationId === HEAD_ID ? undefined : state.stations[seg.toStationId];
-                  if (!line || (seg.fromStationId !== HEAD_ID && !a) || (seg.toStationId !== TAIL_ID && seg.toStationId !== HEAD_ID && !b)) return null;
-                  const endLabel = (id: string) => id === HEAD_ID ? 'start of line' : id === TAIL_ID || isRetiredId(id) ? 'end of line' : state.stations[id] ? stationNameAt(state.stations[id]) : id;
+                  const a = isOpenEndId(seg.fromStationId) ? undefined : state.stations[seg.fromStationId];
+                  const b = isOpenEndId(seg.toStationId) ? undefined : state.stations[seg.toStationId];
+                  if (!line || (!isOpenEndId(seg.fromStationId) && !a) || (!isOpenEndId(seg.toStationId) && !b)) return null;
+                  const endLabel = (id: string) => {
+                    if (id === HEAD_ID) return 'start of line';
+                    if (id === TAIL_ID) return 'end of line';
+                    if (isRetiredId(id)) {
+                      const rb = findRetiredBranch(line, id.slice(RETIRED_PREFIX.length));
+                      const lastSt = rb ? [...rb.nodes].reverse().find((n): n is StationStop => n.type === 'station' && Boolean(state.stations[n.id])) : undefined;
+                      return lastSt ? `${stationNameAt(state.stations[lastSt.id])} (retired)` : 'end of line (retired)';
+                    }
+                    return state.stations[id] ? stationNameAt(state.stations[id]) : id;
+                  };
                   const title = `${endLabel(seg.fromStationId)} – ${endLabel(seg.toStationId)}`;
                   return (
                     <div key={segmentKey(seg.lineId, seg.fromStationId, seg.toStationId)} className="flex items-center justify-between gap-1.5 rounded bg-[var(--panel-2)] px-2 py-1 text-[11px]">
@@ -225,46 +234,41 @@ export function ClosurePickerSection({ state, activeLine, draft, onStartPick, on
                       : ` → ${fmtDate(period.end)}`}
                   </div>
                 )}
-                {period && period.end === null && onContinueLine && (
-                  <div className="mt-1.5 space-y-1">
-                    {cl.segments.map((seg) => {
-                      const line = state.lines[seg.lineId];
-                      if (!line) return null;
-                      // Open end (no station at the far end): continue from its station.
-                      const openFar = seg.toStationId === TAIL_ID || seg.toStationId === HEAD_ID ? seg.toStationId
-                        : seg.fromStationId === TAIL_ID || seg.fromStationId === HEAD_ID ? seg.fromStationId : null;
-                      if (openFar) {
-                        const sid = openFar === seg.toStationId ? seg.fromStationId : seg.toStationId;
+                {period && period.end === null && onContinueLine && (() => {
+                  // Offer clean continuation buttons only from open boundary stations (deduplicated per line+station).
+                  const seenBtn = new Set<string>();
+                  const actions: { key: string; line: Line; sid: string; seg: ClosureSegment; retired: boolean }[] = [];
+                  cl.segments.forEach((seg) => {
+                    const line = state.lines[seg.lineId];
+                    if (!line) return;
+                    const retired = isRetiredId(seg.fromStationId) || isRetiredId(seg.toStationId);
+                    const candidates = [seg.fromStationId, seg.toStationId].filter((id) => !isOpenEndId(id) && Boolean(state.stations[id]));
+                    const openCandidates = candidates.filter((id) => !cl.stationIds.includes(id));
+                    const chosen = openCandidates.length ? openCandidates : (retired ? candidates : []);
+                    chosen.forEach((sid) => {
+                      const k = `${line.id}:${sid}`;
+                      if (seenBtn.has(k)) return;
+                      seenBtn.add(k);
+                      actions.push({ key: k, line, sid, seg, retired });
+                    });
+                  });
+                  if (!actions.length) return null;
+                  return (
+                    <div className="mt-1.5 flex flex-wrap gap-1.5 text-[10px]">
+                      {actions.map(({ key, line, sid, seg, retired }) => {
                         const s = state.stations[sid];
                         if (!s) return null;
                         return (
-                          <div key={segmentKey(seg.lineId, seg.fromStationId, seg.toStationId)} className="flex flex-wrap gap-1.5 text-[10px]">
-                            <span className="text-[var(--text-2)]">Line {lineIdentityAt(line).label}:</span>
-                            <button type="button" onClick={() => onContinueLine(seg, sid)} className="rounded border border-[var(--border)] bg-[var(--panel)] px-1.5 py-0.5 font-semibold text-[var(--accent)] hover:border-[var(--accent)]"
-                              title="The closed track becomes a grey trace; new waypoints and stations start from this station">↪ continue from {stationNameAt(s)}</button>
-                          </div>
+                          <button key={key} type="button" onClick={() => onContinueLine(seg, sid)}
+                            className="rounded border border-[var(--border)] bg-[var(--panel)] px-1.5 py-0.5 font-semibold text-[var(--accent)] hover:border-[var(--accent)]"
+                            title={retired ? 'Resume building this continued route from its current end' : 'Retire the closed track to a grey trace and build a new route from this station'}>
+                            ↪ Line {lineIdentityAt(line).label}: {retired ? 'resume' : 'continue'} from {stationNameAt(s)}
+                          </button>
                         );
-                      }
-                      if (isRetiredId(seg.fromStationId) || isRetiredId(seg.toStationId)) {
-                        return (
-                          <div key={segmentKey(seg.lineId, seg.fromStationId, seg.toStationId)} className="text-[10px] text-[var(--text-2)]">
-                            Line {lineIdentityAt(line).label}: continued from its last open station
-                          </div>
-                        );
-                      }
-                      const a = state.stations[seg.fromStationId];
-                      const b = state.stations[seg.toStationId];
-                      if (!a || !b) return null;
-                      return (
-                        <div key={segmentKey(seg.lineId, seg.fromStationId, seg.toStationId)} className="flex flex-wrap gap-1.5 text-[10px]">
-                          <span className="text-[var(--text-2)]">Line {lineIdentityAt(line).label}:</span>
-                          <button type="button" onClick={() => onContinueLine(seg, seg.fromStationId)} className="rounded border border-[var(--border)] bg-[var(--panel)] px-1.5 py-0.5 font-semibold text-[var(--accent)] hover:border-[var(--accent)]">↪ from {stationNameAt(a)}</button>
-                          <button type="button" onClick={() => onContinueLine(seg, seg.toStationId)} className="rounded border border-[var(--border)] bg-[var(--panel)] px-1.5 py-0.5 font-semibold text-[var(--accent)] hover:border-[var(--accent)]">↪ from {stationNameAt(b)}</button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
+                      })}
+                    </div>
+                  );
+                })()}
                 <div className="mt-1.5 flex gap-3 text-[10px]">
                   <button type="button" aria-label={`Edit closure: ${sum.title}`} onClick={() => onEditClosure(cl)} className="font-semibold text-[var(--accent)] hover:underline">Edit on map</button>
                   <button type="button" aria-label={`Remove closure: ${sum.title}`} onClick={() => onDeleteClosure(cl.id)} className="font-semibold text-[var(--danger)] hover:underline">Remove</button>
