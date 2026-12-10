@@ -1,11 +1,11 @@
 import { useState } from 'react';
 import type {
-  AppState, ClosureSegment, Line, MapEvent, NetworkClosure, Station, StationStop, WaypointNode,
+  AppState, ClosureSegment, Line, LineDrawStyle, MapEvent, NetworkClosure, Station, StationStop, WaypointNode,
 } from '../types';
 import {
-  countWaypointMoves, fmtDate, interchangeEffectiveDate, interchangeNaturalDate, lineEffectiveDate,
+  countWaypointMoves, fmtDate, interchangeEffectiveDate, interchangeNaturalDate, LINE_DRAW_STYLES, lineEffectiveDate,
   lineIdentityAt, parseDate, readClosurePeriod, sortStationMoves, stationEffectiveDate,
-  stationNameAt, stopEffectiveStart, stopNaturalStart, lineStyleAt,
+  stationNameAt, stationNeighbors, stopEffectiveStart, stopNaturalStart, lineStyleAt,
 } from '../geo';
 import { ClosureDateFields, ClosurePickerSection, type ClosureDraft } from './ClosureEditor';
 import Collapsible from './Collapsible';
@@ -33,7 +33,7 @@ export interface PanelProps {
   onToggleDark: () => void;
   onToggleMobile: () => void;
   onSearch: (q: string) => void;
-  onAddLine: (def: { label: string; title: string; bg: string; fg: string; openDate: string | null }) => void;
+  onAddLine: (def: { label: string; title: string; bg: string; fg: string; lineStyle: LineDrawStyle; openDate: string | null }) => void;
   onUpdateLine: (id: string, patch: Partial<Line>) => void;
   onAddLineRename: (lineId: string) => void;
   onUpdateLineRename: (lineId: string, renameId: string, patch: { date?: string; title?: string; label?: string; bg?: string | undefined; fg?: string | undefined }) => void;
@@ -88,6 +88,65 @@ function SectionTitle({ children }: { children: React.ReactNode }) {
   return <div className="mb-2 text-[10px] font-bold uppercase tracking-widest text-[var(--text-2)]">{children}</div>;
 }
 
+function LineStyleSwatch({ style, color, dark }: { style: LineDrawStyle; color: string; dark: boolean }) {
+  const inner = dark ? '#1e2126' : '#ffffff';
+  return (
+    <svg viewBox="0 0 36 10" className="h-2.5 w-9 flex-shrink-0" aria-hidden="true">
+      {style === 'solid' && <line x1="3" y1="5" x2="33" y2="5" stroke={color} strokeWidth="4" strokeLinecap="round" />}
+      {style === 'dashed' && <line x1="3" y1="5" x2="33" y2="5" stroke={color} strokeWidth="4" strokeLinecap="round" strokeDasharray="7 6" />}
+      {style === 'dotted' && <line x1="3" y1="5" x2="33" y2="5" stroke={color} strokeWidth="4" strokeLinecap="round" strokeDasharray="0.1 7" />}
+      {style === 'dashdot' && <line x1="3" y1="5" x2="33" y2="5" stroke={color} strokeWidth="4" strokeLinecap="round" strokeDasharray="8 5 0.1 5" />}
+      {style === 'hollow' && (
+        <>
+          <line x1="3" y1="5" x2="33" y2="5" stroke={color} strokeWidth="5.2" strokeLinecap="round" />
+          <line x1="3" y1="5" x2="33" y2="5" stroke={inner} strokeWidth="2.3" strokeLinecap="round" />
+        </>
+      )}
+      {style === 'rail' && (
+        <>
+          <line x1="3" y1="5" x2="33" y2="5" stroke={color} strokeWidth="5.2" strokeLinecap="round" />
+          <line x1="3" y1="5" x2="33" y2="5" stroke={inner} strokeWidth="2.4" strokeLinecap="butt" strokeDasharray="6 6" />
+        </>
+      )}
+      {style === 'double-dashed' && (
+        <>
+          <line x1="2" y1="5" x2="34" y2="5" stroke={color} strokeWidth="5.2" strokeLinecap="butt" strokeDasharray="9 5" />
+          <line x1="2" y1="5" x2="34" y2="5" stroke={inner} strokeWidth="2.3" strokeLinecap="butt" strokeDasharray="9 5" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+function LineStylePicker({ value, color, dark, onChange }: {
+  value: LineDrawStyle;
+  color: string;
+  dark: boolean;
+  onChange: (next: LineDrawStyle) => void;
+}) {
+  return (
+    <div>
+      <div className="mb-1 text-[10px] font-semibold text-[var(--text-2)]">Line style</div>
+      <div className="grid grid-cols-2 gap-1" role="radiogroup" aria-label="Line style">
+        {LINE_DRAW_STYLES.map((opt) => {
+          const active = value === opt.id;
+          return (
+            <button key={opt.id} type="button" role="radio" aria-checked={active}
+              onClick={() => onChange(opt.id)}
+              className={'flex items-center gap-1.5 rounded border px-2 py-1 text-left text-[10px] font-semibold transition-colors ' +
+                (active
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-[var(--border)] bg-[var(--panel)] text-[var(--text-2)] hover:text-[var(--text)]')}>
+              <LineStyleSwatch style={opt.id} color={color} dark={dark} />
+              <span className="min-w-0 truncate">{opt.label}</span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export default function Panel(props: PanelProps) {
   const {
     state, events, activeLineId, selectedStationId, selectedWaypointId, editMode, dark, editorDate,
@@ -95,7 +154,9 @@ export default function Panel(props: PanelProps) {
   } = props;
   const [searchQ, setSearchQ] = useState('');
   const [addOpen, setAddOpen] = useState(false);
-  const [nf, setNf] = useState({ label: '', title: '', bg: '#e53935', fg: '#ffffff', openDate: '' });
+  const [nf, setNf] = useState<{ label: string; title: string; bg: string; fg: string; lineStyle: LineDrawStyle; openDate: string }>({
+    label: '', title: '', bg: '#e53935', fg: '#ffffff', lineStyle: 'solid', openDate: '',
+  });
   const [nfDateTouched, setNfDateTouched] = useState(false);
   const [routeOpen, setRouteOpen] = useState(true);
   const [transferTarget, setTransferTarget] = useState('');
@@ -122,8 +183,8 @@ export default function Panel(props: PanelProps) {
 
   const addLine = () => {
     if (!nf.label.trim()) return;
-    props.onAddLine({ label: nf.label.trim().slice(0, 4), title: nf.title.trim() || nf.label.trim(), bg: nf.bg, fg: nf.fg, openDate: effectiveNewLineDate || null });
-    setNf({ label: '', title: '', bg: '#0b5fd1', fg: '#ffffff', openDate: '' });
+    props.onAddLine({ label: nf.label.trim().slice(0, 4), title: nf.title.trim() || nf.label.trim(), bg: nf.bg, fg: nf.fg, lineStyle: nf.lineStyle, openDate: effectiveNewLineDate || null });
+    setNf({ label: '', title: '', bg: '#0b5fd1', fg: '#ffffff', lineStyle: 'solid', openDate: '' });
     setNfDateTouched(false);
     setAddOpen(false);
   };
@@ -230,6 +291,7 @@ export default function Panel(props: PanelProps) {
                   <input type="color" className="mt-0.5 h-7 w-full cursor-pointer rounded border border-[var(--border)]" value={nf.fg} onChange={(e) => setNf({ ...nf, fg: e.target.value })} />
                 </label>
               </div>
+              <LineStylePicker value={nf.lineStyle} color={nf.bg} dark={dark} onChange={(lineStyle) => setNf({ ...nf, lineStyle })} />
               <label className="block text-[10px] text-[var(--text-2)]">
                 Line opening date (defaults to the event date)
                 <input type="date" aria-label="New line opening date" className={inputCls + ' mt-0.5'} value={effectiveNewLineDate}
@@ -268,6 +330,8 @@ export default function Panel(props: PanelProps) {
               <label className="flex items-center justify-between text-[11px] text-[var(--text)]">〜 Smooth
                 <input type="checkbox" checked={activeLine.smooth} onChange={(e) => props.onUpdateLine(activeLine.id, { smooth: e.target.checked })} />
               </label>
+              <LineStylePicker value={activeLine.lineStyle ?? 'solid'} color={lineStyleAt(activeLine, editorT).bg} dark={dark}
+                onChange={(lineStyle) => props.onUpdateLine(activeLine.id, { lineStyle })} />
 
               <details className="text-[11px]">
                 <summary className="cursor-pointer font-semibold text-[var(--text-2)]">✎ Edit line settings</summary>
@@ -419,6 +483,50 @@ export default function Panel(props: PanelProps) {
               <label className="block text-[10px] text-[var(--text-2)]">Opening date
                 <input type="date" className={inputCls + ' mt-0.5'} value={selStation.openDate ?? ''} onChange={(e) => props.onUpdateStation(selStation.id, { openDate: e.target.value || null })} />
               </label>
+
+              {/* One-way station */}
+              {(() => {
+                const isOneWay = selStation.oneWay === 'forward' || selStation.oneWay === 'backward';
+                const { prevName, nextName } = stationNeighbors(state, selStation.id, editorT);
+                return (
+                  <div className="rounded border border-[var(--border)] bg-[var(--panel)] p-2">
+                    <label className="flex cursor-pointer items-center justify-between text-[11px] font-semibold text-[var(--text)]">
+                      <span>➤ One-way station</span>
+                      <input type="checkbox" aria-label="One-way station" checked={isOneWay}
+                        onChange={(e) => props.onUpdateStation(selStation.id, { oneWay: e.target.checked ? 'forward' : null })} />
+                    </label>
+                    {isOneWay && (
+                      <div className="mt-2 space-y-1.5">
+                        <div className="grid grid-cols-2 gap-1" role="radiogroup" aria-label="One-way direction">
+                          <button type="button" role="radio" aria-checked={selStation.oneWay === 'forward'}
+                            onClick={() => props.onUpdateStation(selStation.id, { oneWay: 'forward' })}
+                            className={'rounded border px-2 py-1 text-left text-[10px] font-semibold ' +
+                              (selStation.oneWay === 'forward'
+                                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                                : 'border-[var(--border)] text-[var(--text-2)] hover:text-[var(--text)]')}>
+                            <span className="block">→ Forward</span>
+                            {nextName && <span className="block truncate font-normal opacity-80">to {nextName}</span>}
+                          </button>
+                          <button type="button" role="radio" aria-checked={selStation.oneWay === 'backward'}
+                            onClick={() => props.onUpdateStation(selStation.id, { oneWay: 'backward' })}
+                            className={'rounded border px-2 py-1 text-left text-[10px] font-semibold ' +
+                              (selStation.oneWay === 'backward'
+                                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                                : 'border-[var(--border)] text-[var(--text-2)] hover:text-[var(--text)]')}>
+                            <span className="block">← Backward</span>
+                            {prevName && <span className="block truncate font-normal opacity-80">to {prevName}</span>}
+                          </button>
+                        </div>
+                        <button type="button"
+                          onClick={() => props.onUpdateStation(selStation.id, { oneWay: selStation.oneWay === 'backward' ? 'forward' : 'backward' })}
+                          className={btnCls + ' w-full !py-1 !text-[10px]'}>
+                          ⇄ Flip direction
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Name history */}
               <div className="border-t border-[var(--border)] pt-2">
@@ -684,6 +792,11 @@ export default function Panel(props: PanelProps) {
                           <span className="h-3 w-3 flex-shrink-0 rounded-full border-2 bg-[var(--panel)]" style={{ borderColor: lineStyleAt(activeLine, editorT).bg }} />
                           <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--text)]">
                             {latest !== st.name ? `${st.name} → ${latest}` : st.name}
+                            {st.oneWay && (
+                              <span className="ml-1 text-[10px] font-bold text-[var(--accent)]" title={`One-way (${st.oneWay})`}>
+                                {st.oneWay === 'backward' ? '↑' : '↓'}
+                              </span>
+                            )}
                             {closure && (
                               <span className="block truncate text-[10px] text-[var(--text-2)]">
                                 Closes {fmtDate(closure.start)}{closure.end !== null ? ` | Reopens ${fmtDate(closure.end)}` : ''}

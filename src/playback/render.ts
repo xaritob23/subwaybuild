@@ -1,10 +1,11 @@
-import type { AppState, Line } from '../types';
+import type { AppState, Line, LineDrawStyle } from '../types';
 import {
   catmullRom, closureActiveAt, fmtDate, HEAD_ID, interchangeStartedAt, lineClosureState, TAIL_ID,
   lineIdentityAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
   stationClosureOpacity, stationEffectiveDate, stationNameAt, stationPositionAt,
-  stationRelocatedAt, stationRenamedAt, stationVanishedAt, stationVisibleAt,
-  lineStyleAt, retiredTracesAt, transferClosedAt, transferStartedAt, wpPositionAt,
+  stationRelocatedAt, stationRenamedAt, stationTrackAngle, stationVanishedAt, stationVisibleAt,
+  stopStartedAt, lineStyleAt, retiredTracesAt, transferClosedAt, transferEffectiveDate,
+  transferStartedAt, wpPositionAt,
 } from '../geo';
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
 import { measurePath, PATH_REF_ZOOM, projectPath, slicePath, vertexAtDistance } from './path';
@@ -68,6 +69,15 @@ function truncate(ctx: CanvasRenderingContext2D, text: string, maxW: number): st
   let t = text;
   while (t.length > 1 && ctx.measureText(t + '…').width > maxW) t = t.slice(0, -1);
   return t + '…';
+}
+
+/** Directional teardrop-arrow outline (centred at 0,0, pointing toward +x) for one-way stations. */
+function traceOneWayShape(ctx: CanvasRenderingContext2D, r: number) {
+  ctx.beginPath();
+  ctx.arc(0, 0, r, Math.PI / 2, -Math.PI / 2, false);
+  ctx.quadraticCurveTo(r * 0.78, -r, r * 1.55, 0);
+  ctx.quadraticCurveTo(r * 0.78, r, 0, r);
+  ctx.closePath();
 }
 
 function slicePxByArc(pts: { x: number; y: number }[], f0: number, f1: number): { x: number; y: number }[] {
@@ -237,20 +247,89 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   // Station pop-ins last the same real time whether the run takes 0.75 s or several seconds.
   const popScale = Math.min(1, 750 / Math.max(750, o.actionMs ?? 750));
 
-  const strokePaths = (paths: Px[][], color: string, alpha: number, width: number) => {
-    if (!paths.length || alpha <= 0.005) return;
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
+  const innerBg = dark ? '#181b20' : '#ffffff';
+  const tracePaths = (paths: Px[][]) => {
     ctx.beginPath();
     paths.forEach((px) => px.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y))));
+  };
+  const strokePaths = (paths: Px[][], color: string, alpha: number, width: number) => {
+    if (!paths.length || alpha <= 0.005) return;
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    tracePaths(paths);
     ctx.strokeStyle = color;
     ctx.globalAlpha = alpha;
     ctx.lineWidth = width;
     ctx.stroke();
-    ctx.globalAlpha = 1;
+    ctx.restore();
+  };
+  /** Stroke active line paths with the line's chosen visual style (solid, dashed, hollow, rail, etc.). */
+  const strokeStyledPaths = (paths: Px[][], color: string, alpha: number, width: number, style: LineDrawStyle = 'solid') => {
+    if (!paths.length || alpha <= 0.005) return;
+    if (style === 'solid') { strokePaths(paths, color, alpha, width); return; }
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.lineJoin = 'round';
+    if (style === 'dashed') {
+      ctx.lineCap = 'round';
+      ctx.setLineDash([width * 2.2, width * 1.8]);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      tracePaths(paths);
+      ctx.stroke();
+    } else if (style === 'dotted') {
+      ctx.lineCap = 'round';
+      ctx.setLineDash([0.01, width * 1.85]);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      tracePaths(paths);
+      ctx.stroke();
+    } else if (style === 'dashdot') {
+      ctx.lineCap = 'round';
+      ctx.setLineDash([width * 2.4, width * 1.5, 0.01, width * 1.5]);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      tracePaths(paths);
+      ctx.stroke();
+    } else if (style === 'hollow') {
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width * 1.28;
+      tracePaths(paths);
+      ctx.stroke();
+      ctx.strokeStyle = innerBg;
+      ctx.lineWidth = width * 0.56;
+      tracePaths(paths);
+      ctx.stroke();
+    } else if (style === 'rail') {
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width * 1.28;
+      tracePaths(paths);
+      ctx.stroke();
+      ctx.lineCap = 'butt';
+      ctx.setLineDash([width * 1.9, width * 1.9]);
+      ctx.strokeStyle = innerBg;
+      ctx.lineWidth = width * 0.6;
+      tracePaths(paths);
+      ctx.stroke();
+    } else if (style === 'double-dashed') {
+      ctx.lineCap = 'butt';
+      ctx.setLineDash([width * 2.6, width * 1.5]);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width * 1.28;
+      tracePaths(paths);
+      ctx.stroke();
+      ctx.strokeStyle = innerBg;
+      ctx.lineWidth = width * 0.56;
+      tracePaths(paths);
+      ctx.stroke();
+    }
+    ctx.restore();
   };
 
-  // ---- 2. Lines: plain stroke (no glow / highlight halo) ----
+  // ---- 2. Lines ----
   /** Line numbers: anchor point on the track plus the unit normal pointing to its upper side. */
   const midBadges: { line: Line; pt: Px; nx: number; ny: number; angle: number; closed: boolean; alpha: number }[] = [];
   const legendRows: LegendRow[] = [];
@@ -261,11 +340,15 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
    */
   const stationReveal = new Map<string, number>();
   /**
-   * Reach time for EVERY station touched by the current growth (including stations that were
-   * already visible). Used to delay transfers/interchange rings until the line actually reaches
-   * the station, so a transfer doesn't appear before the line arrives.
+   * Arrival fraction for lines that NEWLY begin serving a station on `actionTs` (never overwritten
+   * by already-existing lines at `0`). Delays transfers & interchange rings until the line arrives.
    */
-  const stationReach = new Map<string, number>();
+  const newServiceReach = new Map<string, number>();
+  /** Tracks whether a growing line's drawn span has reached a station's vertex on this frame. */
+  const onGrowingLine = new Set<string>();
+  const reachedByLine = new Set<string>();
+  /** Exact screen-space forward track angle at each station (for one-way directional markers). */
+  const stationAngle = new Map<string, number>();
   const growth = o.focusBeat?.growth;
 
   Object.values(state.lines).forEach((baseLine) => {
@@ -337,13 +420,21 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
         if (seen.has(sid)) return;
         seen.add(sid);
         const wasVisible = stationVisibleAt(sid, state, actionTs - 1);
+        const wasServed = stopStartedAt(line.id, sid, state, actionTs - 1);
         let rel = idx - origin;
         if (closedLoop) { const n = subNodes.length; rel = ((rel % n) + n) % n; }
+        const v = rel * stepMul;
         const at = distances && longest > 0 ? Math.min(1,
-          Math.max(0, startDistance - distances[rel * stepMul], distances[rel * stepMul] - endDistance) / longest) : 0;
-        const prevReach = stationReach.get(sid);
-        if (prevReach === undefined || at < prevReach) stationReach.set(sid, at);
+          Math.max(0, startDistance - (distances[v] ?? 0), (distances[v] ?? 0) - endDistance) / longest) : 0;
+        if (!wasServed) {
+          const prevNew = newServiceReach.get(sid);
+          if (prevNew === undefined || at > prevNew) newServiceReach.set(sid, at);
+        }
         if (wasVisible) return; // already on the map before this beat (no pop-in)
+        if (distances) {
+          onGrowingLine.add(sid);
+          if (v >= drawFrom - 1e-4 && v <= drawTo + 1e-4) reachedByLine.add(sid);
+        }
         const prev = stationReveal.get(sid);
         if (prev === undefined || at < prev) stationReveal.set(sid, at);
       });
@@ -381,6 +472,38 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     legendRows.push({ line, openCount, closedCount, lineClosed: !hasOpenTrack, closedTracks });
     if (hasOpenTrack && openCount >= 2) activeLineCount++;
     const fullPx = projected.map(({ x, y }) => sx({ x: x * pathScale, y: y * pathScale }));
+    // Record forward tangent angles at each station vertex for one-way station markers.
+    const tangentDelta = line.smooth ? Math.min(3, stepMul) : 1;
+    visStIdx.forEach((idx) => {
+      const sid = sidAt(idx);
+      if (stationAngle.has(sid)) return;
+      let rel = idx - origin;
+      if (closedLoop) { const n = subNodes.length; rel = ((rel % n) + n) % n; }
+      const v = rel * stepMul;
+      const cur = fullPx[Math.min(maxVert, v)];
+      if (!cur) return;
+      const prevIdx = v >= tangentDelta ? v - tangentDelta : closedLoop ? maxVert - tangentDelta : -1;
+      const nextIdx = v + tangentDelta <= maxVert ? v + tangentDelta : closedLoop ? tangentDelta : -1;
+      let tx = 0;
+      let ty = 0;
+      if (prevIdx >= 0 && prevIdx <= maxVert) {
+        const dx = cur.x - fullPx[prevIdx].x;
+        const dy = cur.y - fullPx[prevIdx].y;
+        const len = Math.hypot(dx, dy);
+        if (len > 1e-5) { tx += dx / len; ty += dy / len; }
+      }
+      if (nextIdx >= 0 && nextIdx <= maxVert) {
+        const dx = fullPx[nextIdx].x - cur.x;
+        const dy = fullPx[nextIdx].y - cur.y;
+        const len = Math.hypot(dx, dy);
+        if (len > 1e-5) { tx += dx / len; ty += dy / len; }
+      }
+      if (Math.hypot(tx, ty) < 1e-5 && nextIdx >= 0 && nextIdx <= maxVert) {
+        tx = fullPx[nextIdx].x - cur.x;
+        ty = fullPx[nextIdx].y - cur.y;
+      }
+      if (Math.hypot(tx, ty) > 1e-5) stationAngle.set(sid, Math.atan2(ty, tx));
+    });
     // A sparse straight segment can cross the viewport with both endpoints offscreen.
     if (!fullPx.some((point, i) => {
       const prev = fullPx[i - 1];
@@ -449,15 +572,16 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       else transitions.push({ px, closeMix, traceOpacity: seg.traceOpacity });
     }
 
+    const drawStyle = line.lineStyle ?? 'solid';
     strokePaths(closedPaths, CLOSED_GREY, 0.42, trackWidth);
     // grey under the travelling stripe, then the stripe itself
     strokePaths(travelGrey, CLOSED_GREY, 0.42, trackWidth);
-    strokePaths(travelColor, line.bg, 1, trackWidth);
+    strokeStyledPaths(travelColor, line.bg, 1, trackWidth, drawStyle);
     transitions.forEach(({ px, closeMix, traceOpacity }) => {
-      if (closeMix < 1) strokePaths([px], line.bg, 1 - closeMix, trackWidth);
+      if (closeMix < 1) strokeStyledPaths([px], line.bg, 1 - closeMix, trackWidth, drawStyle);
       strokePaths([px], CLOSED_GREY, 0.42 * closeMix * traceOpacity, trackWidth);
     });
-    strokePaths(openPaths, line.bg, 1, trackWidth);
+    strokeStyledPaths(openPaths, line.bg, 1, trackWidth, drawStyle);
 
     {
       const drawnPx = slicePath(fullPx, drawFrom, drawTo);
@@ -508,41 +632,85 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       // On the closing beat the coloured stripe retreats toward the open station.
       if (inAction && actionTs === tr.start) {
         const band = slicePxByArc(px, 0, 1 - easedEvent);
-        if (band.length >= 2) strokePaths([band], line.bg, 1, trackWidth);
+        if (band.length >= 2) strokeStyledPaths([band], line.bg, 1, trackWidth, line.lineStyle ?? 'solid');
       }
     });
   });
 
-  // ---- 3. Transfer passages ----
+  // ---- 3a. Compute revealed stations FIRST so transfer passages can NEVER appear before their stations ----
+  interface DrawnStation {
+    st: AppState['stations'][string];
+    pt: Px;
+    scale: number;
+    popProgress: number;
+    isEvent: boolean;
+    closed: boolean;
+    traceOpacity: number;
+  }
+  const revealedStations = new Map<string, DrawnStation>();
+  const drawn: DrawnStation[] = [];
+  let openStationCount = 0;
+  Object.values(state.stations).forEach((st) => {
+    if (!stationVisibleAt(st.id, state, simT)) return;
+    const closed = stationClosedAt(st.id, state, simT);
+    const traceOpacity = closed ? stationClosureOpacity(st.id, state, simT) : 1;
+    if (closed && traceOpacity <= 0) return;
+    // The station only appears once the growing stripe of its line has physically reached it.
+    if (inGrowth && onGrowingLine.has(st.id) && !reachedByLine.has(st.id)) return;
+    const reveal = stationReveal.get(st.id);
+    let revealScale: number | null = null;
+    let popProgress = 1;
+    if (reveal !== undefined && actionProgress < 1) {
+      const win = Math.max(0.012, Math.max(0.08, Math.min(0.3, 1 - reveal)) * popScale);
+      const local = (actionProgress - reveal) / win;
+      if (local <= 0) return;
+      popProgress = Math.min(1, local);
+      revealScale = Math.max(0.05, easeOutBack(popProgress));
+    }
+    if (!closed) openStationCount++;
+    const pt = sx(projectLL(stationPositionAt(st, simT, actionTs, eventProgress), view.zoom));
+    const eff = stationEffectiveDate(st.id, state);
+    const isNew = actionTs !== null && (eff === actionTs || (!closed && stationClosedAt(st.id, state, actionTs - 1)));
+    const isRenamed = stationRenamedAt(st, actionTs);
+    const isRelocated = stationRelocatedAt(st, actionTs);
+    let scale = 1;
+    if (revealScale !== null) {
+      scale = revealScale;
+    } else if (isNew && eventProgress < 1) {
+      popProgress = eventProgress;
+      scale = Math.max(0.05, easeOutBack(eventProgress));
+    }
+    const entry: DrawnStation = { st, pt, scale, popProgress, isEvent: isNew || isRenamed || isRelocated, closed, traceOpacity };
+    revealedStations.set(st.id, entry);
+    if (onScreen(pt)) drawn.push(entry);
+  });
+
+  // ---- 3b. Transfer passages (guaranteed never to render before both endpoint stations are revealed & reached) ----
   const linkedStations = new Set<string>();
+  const reachPop = (sid: string): number => {
+    const at = newServiceReach.get(sid);
+    if (at === undefined || actionProgress >= 1) return 1;
+    if (actionProgress <= at) return 0;
+    const win = Math.max(0.012, Math.max(0.08, Math.min(0.3, 1 - at)) * popScale);
+    return Math.max(0, Math.min(1, (actionProgress - at) / win));
+  };
   Object.values(state.transfers ?? {}).forEach((tr) => {
     if (!transferStartedAt(tr, state, simT)) return;
-    const s1 = state.stations[tr.a];
-    const s2 = state.stations[tr.b];
-    if (!s1 || !s2) return;
     if (stationVanishedAt(tr.a, state, simT) || stationVanishedAt(tr.b, state, simT)) return;
-    // Don't show a transfer before the growing line actually reaches its station.
-    // (Fixes the case where a transfer and a station share the same opening date.)
-    const aReveal = stationReveal.get(tr.a);
-    const bReveal = stationReveal.get(tr.b);
-    const aReach = stationReach.get(tr.a);
-    const bReach = stationReach.get(tr.b);
-    const gate = (v: number | undefined) => v !== undefined && actionProgress < 1 && actionProgress <= v;
-    if (gate(aReveal) || gate(bReveal) || gate(aReach) || gate(bReach)) return;
-    const revealAt = Math.max(aReveal ?? -1, bReveal ?? -1, aReach ?? -1, bReach ?? -1);
-    let transferAlphaMul = 1;
-    if (revealAt >= 0 && actionProgress < 1) {
-      const win = Math.max(0.012, Math.max(0.08, Math.min(0.3, 1 - revealAt)) * popScale);
-      transferAlphaMul = Math.max(0, Math.min(1, (actionProgress - revealAt) / win));
-    }
-    const closed = stationClosedAt(tr.a, state, simT) || stationClosedAt(tr.b, state, simT) || transferClosedAt(tr, state, simT);
-    if (!closed && transferAlphaMul > 0.5) { linkedStations.add(tr.a); linkedStations.add(tr.b); }
-    const p1 = sx(projectLL(stationPositionAt(s1, simT, actionTs, eventProgress), view.zoom));
-    const p2 = sx(projectLL(stationPositionAt(s2, simT, actionTs, eventProgress), view.zoom));
-    if (!onScreen(p1) && !onScreen(p2)) return;
+    const ra = revealedStations.get(tr.a);
+    const rb = revealedStations.get(tr.b);
+    if (!ra || !rb) return;
+    const trOpenPop = actionTs !== null && transferEffectiveDate(tr, state) === actionTs && eventProgress < 1 ? easedEvent : 1;
+    const trRaw = Math.min(ra.popProgress, rb.popProgress, reachPop(tr.a), reachPop(tr.b), trOpenPop);
+    // Start fading in the passage only once the station circle is already visibly blooming.
+    const transferAlphaMul = trRaw >= 1 ? 1 : Math.max(0, Math.min(1, (trRaw - 0.15) / 0.85));
+    if (transferAlphaMul <= 0.01) return;
+    const closed = ra.closed || rb.closed || transferClosedAt(tr, state, simT);
+    if (!closed && transferAlphaMul > 0.25) { linkedStations.add(tr.a); linkedStations.add(tr.b); }
+    if (!onScreen(ra.pt) && !onScreen(rb.pt)) return;
     ctx.beginPath();
-    ctx.moveTo(p1.x, p1.y);
-    ctx.lineTo(p2.x, p2.y);
+    ctx.moveTo(ra.pt.x, ra.pt.y);
+    ctx.lineTo(rb.pt.x, rb.pt.y);
     ctx.strokeStyle = closed ? CLOSED_GREY : dark ? '#ffffff' : '#111111';
     ctx.globalAlpha = (closed ? 0.45 : 1) * transferAlphaMul;
     ctx.lineWidth = 4.2 * zoomScale * lineWidth;
@@ -580,64 +748,84 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   }
 
   // ---- 5. Stations ----
-  const drawn: {
-    st: AppState['stations'][string];
-    pt: Px;
-    scale: number;
-    isEvent: boolean;
-    closed: boolean;
-    traceOpacity: number;
-  }[] = [];
-  let openStationCount = 0;
-  Object.values(state.stations).forEach((st) => {
-    if (!stationVisibleAt(st.id, state, simT)) return;
-    const closed = stationClosedAt(st.id, state, simT);
-    const traceOpacity = closed ? stationClosureOpacity(st.id, state, simT) : 1;
-    if (closed && traceOpacity <= 0) return;
-    // The station only appears once the growing stripe of its line has reached it.
-    const reveal = stationReveal.get(st.id);
-    let revealScale: number | null = null;
-    if (reveal !== undefined && actionProgress < 1) {
-      const win = Math.max(0.012, Math.max(0.08, Math.min(0.3, 1 - reveal)) * popScale);
-      const local = (actionProgress - reveal) / win;
-      if (local <= 0) return;
-      revealScale = Math.max(0.05, easeOutBack(Math.min(1, local)));
-    }
-    if (!closed) openStationCount++;
-    const pt = sx(projectLL(stationPositionAt(st, simT, actionTs, eventProgress), view.zoom));
-    if (!onScreen(pt)) return;
-    const eff = stationEffectiveDate(st.id, state);
-    const isNew = actionTs !== null && (eff === actionTs || (!closed && stationClosedAt(st.id, state, actionTs - 1)));
-    const isRenamed = stationRenamedAt(st, actionTs);
-    const isRelocated = stationRelocatedAt(st, actionTs);
-    const scale = revealScale !== null ? revealScale : isNew && eventProgress < 1 ? Math.max(0.05, easeOutBack(eventProgress)) : 1;
-    drawn.push({ st, pt, scale, isEvent: isNew || isRenamed || isRelocated, closed, traceOpacity });
-  });
-
   const labelOffset = stationRadius * 2.05 + 6;
   drawn.forEach(({ st, pt, scale, isEvent, closed, traceOpacity }) => {
     const lids = linesOfStation(state, st.id, simT).filter((id) => !closureActiveAt(state.lines[id], simT));
     const interchangeActive = lids.length > 1 && interchangeStartedAt(st.id, state, simT);
     const interchangeJustActivated = interchangeActive && actionTs !== null && !interchangeStartedAt(st.id, state, actionTs - 1);
-    const reach = stationReach.get(st.id);
-    const interchangeReachPending = interchangeJustActivated && reach !== undefined && actionProgress < 1 && actionProgress <= reach;
+    const newReach = newServiceReach.get(st.id);
+    const interchangeReachPending = interchangeJustActivated && newReach !== undefined && actionProgress < 1 && actionProgress <= newReach;
     const hasTransfer = (interchangeActive && !interchangeReachPending) || linkedStations.has(st.id);
     const r = stationRadius * scale;
+    const lineColor = lids.length && state.lines[lids[0]] ? lineStyleAt(state.lines[lids[0]], simT).bg : '#888';
 
     if (o.showStationRipple && isEvent && eventProgress < 1) {
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, r + 28 * eventProgress * zoomScale, 0, Math.PI * 2);
-      ctx.strokeStyle = lids.length && state.lines[lids[0]] ? lineStyleAt(state.lines[lids[0]], simT).bg : '#0b5fd1';
+      ctx.strokeStyle = lids.length && state.lines[lids[0]] ? lineColor : '#0b5fd1';
       ctx.globalAlpha = (1 - eventProgress) * 0.75;
       ctx.lineWidth = 2.8;
       ctx.stroke();
       ctx.globalAlpha = 1;
     }
 
+    const fillCol = closed ? (dark ? '#2a2e34' : '#e6e7ea') : dark ? '#20242a' : '#ffffff';
     ctx.globalAlpha = closed ? 0.55 * traceOpacity : 1;
+
+    if (st.oneWay === 'forward' || st.oneWay === 'backward') {
+      const baseAngle = stationAngle.get(st.id) ?? stationTrackAngle(state, st.id, simT);
+      const dirAngle = st.oneWay === 'backward' ? baseAngle + Math.PI : baseAngle;
+      ctx.save();
+      ctx.translate(pt.x, pt.y);
+      ctx.rotate(dirAngle);
+      traceOneWayShape(ctx, r);
+      ctx.fillStyle = fillCol;
+      ctx.fill();
+      if (closed) {
+        ctx.lineWidth = 3 * zoomScale * stationScale * scale;
+        ctx.strokeStyle = CLOSED_GREY;
+        ctx.stroke();
+        const k = r * 0.45;
+        ctx.beginPath();
+        ctx.moveTo(-k, -k); ctx.lineTo(k, k);
+        ctx.moveTo(k, -k); ctx.lineTo(-k, k);
+        ctx.lineWidth = 1.8 * zoomScale * stationScale;
+        ctx.stroke();
+        ctx.restore();
+        ctx.globalAlpha = 1;
+        return;
+      }
+      if (hasTransfer) {
+        const ring = 2.8 * zoomScale * stationScale * scale;
+        ctx.lineWidth = ring;
+        ctx.strokeStyle = dark ? '#eee' : '#fff';
+        ctx.stroke();
+        traceOneWayShape(ctx, r + ring);
+        ctx.lineWidth = 2.2 * zoomScale * stationScale * scale;
+        ctx.strokeStyle = dark ? '#eee' : '#111';
+        ctx.stroke();
+      } else {
+        ctx.lineWidth = 3.4 * zoomScale * stationScale * scale;
+        ctx.strokeStyle = lineColor;
+        ctx.stroke();
+      }
+      // Crisp inner directional chevron pointing along the stop direction
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.28, -r * 0.44);
+      ctx.lineTo(r * 0.65, 0);
+      ctx.lineTo(-r * 0.28, r * 0.44);
+      ctx.lineTo(-r * 0.06, 0);
+      ctx.closePath();
+      ctx.fillStyle = hasTransfer ? (dark ? '#eee' : '#111') : lineColor;
+      ctx.fill();
+      ctx.restore();
+      ctx.globalAlpha = 1;
+      return;
+    }
+
     ctx.beginPath();
     ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
-    ctx.fillStyle = closed ? (dark ? '#2a2e34' : '#e6e7ea') : dark ? '#20242a' : '#ffffff';
+    ctx.fillStyle = fillCol;
     ctx.fill();
     if (closed) {
       ctx.lineWidth = 3 * zoomScale * stationScale * scale;
@@ -665,7 +853,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     } else {
       ctx.lineWidth = 3.4 * zoomScale * stationScale * scale;
       // station ring takes the line's colour at this date (renames can change it)
-      ctx.strokeStyle = lids.length && state.lines[lids[0]] ? lineStyleAt(state.lines[lids[0]], simT).bg : '#888';
+      ctx.strokeStyle = lineColor;
       ctx.stroke();
     }
     ctx.globalAlpha = 1;

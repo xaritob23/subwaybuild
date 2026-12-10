@@ -91,6 +91,16 @@ export interface NetworkClosure extends ClosureDates {
 }
 
 export type StationClosureScope = 'station' | 'adjacent';
+export type StationOneWay = 'forward' | 'backward';
+
+export type LineDrawStyle =
+  | 'solid'
+  | 'dashed'
+  | 'dotted'
+  | 'dashdot'
+  | 'hollow'
+  | 'rail'
+  | 'double-dashed';
 
 export interface Station extends ClosureDates {
   id: string;
@@ -102,6 +112,8 @@ export interface Station extends ClosureDates {
   openDate: string | null;
   transferDate?: string | null;
   closeScope?: StationClosureScope;
+  /** One-way station: trains stop only in the chosen direction along the line. */
+  oneWay?: StationOneWay | null;
 }
 
 export interface Line extends ClosureDates {
@@ -111,6 +123,8 @@ export interface Line extends ClosureDates {
   renames?: LineRename[];
   bg: string;
   fg: string;
+  /** Track drawing style (default 'solid'). */
+  lineStyle?: LineDrawStyle;
   openDate: string | null;
   sectionClosures?: SectionClosure[];
   description?: string;

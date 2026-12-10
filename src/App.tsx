@@ -8,7 +8,7 @@ import type {
 import {
   HEAD_ID, RETIRED_PREFIX, TAIL_ID, isOpenEndId,
   deriveEvents, expandSectionToElementarySegments, genId, lineElementarySegments,
-  normalizeDisappearDelay, parseDate, readClosurePeriod, recordStationPosition,
+  normalizeDisappearDelay, normalizeLineDrawStyle, parseDate, readClosurePeriod, recordStationPosition,
   recordWaypointPosition, sameClosureSegment, segmentKey, sortLineRenames, sortStationMoves,
   sortStationRenames, sortWPEvents, stationClosureScope, stepIsoDate, validStationMoves, wrapLatLng,
 } from './geo';
@@ -259,7 +259,7 @@ export default function App() {
   // ---------- Lines ----------
   const addLine: PanelProps['onAddLine'] = (def) => {
     const id = 'CX_' + genId();
-    const line: Line = { id, label: def.label, title: def.title, bg: def.bg, fg: def.fg, openDate: def.openDate, circular: false, smooth: true, nodes: [] };
+    const line: Line = { id, label: def.label, title: def.title, bg: def.bg, fg: def.fg, lineStyle: def.lineStyle, openDate: def.openDate, circular: false, smooth: true, nodes: [] };
     setState((p) => ({ ...p, lines: { ...p.lines, [id]: line } }));
     setActiveLineId(id);
     showToast(`Line ${def.label} added — click the map to place stations`);
@@ -883,6 +883,7 @@ export default function App() {
             openDate: str(s.openDate), transferDate: str(s.transferDate),
             closeDate: str(s.closeDate), reopenDate: str(s.reopenDate),
             closeScope: s.closeScope === 'station' || s.closeScope === 'adjacent' ? s.closeScope : undefined,
+            oneWay: s.oneWay === 'forward' || s.oneWay === 'backward' ? s.oneWay : undefined,
           };
         });
 
@@ -930,6 +931,7 @@ export default function App() {
               id: l.id, label: String(l.label ?? '?').slice(0, 4), title: String(l.title ?? ''),
               renames: renames.length ? renames : undefined,
               bg: String(l.bg ?? '#888888'), fg: String(l.fg ?? '#ffffff'),
+              lineStyle: normalizeLineDrawStyle(l.lineStyle),
               openDate: typeof l.openDate === 'string' && l.openDate ? l.openDate : null,
               closeDate: typeof l.closeDate === 'string' && l.closeDate ? l.closeDate : null,
               reopenDate, disappearAfterMonths: reopenDate ? null : normalizeDisappearDelay(l.disappearAfterMonths),

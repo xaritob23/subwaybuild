@@ -1,8 +1,22 @@
 import type {
-  AppState, ClosureDates, ClosureSegment, DisappearDelayMonths, LatLng, Line, LineNode,
+  AppState, ClosureDates, ClosureSegment, DisappearDelayMonths, LatLng, Line, LineDrawStyle, LineNode,
   LineRename, MapEvent, NetworkClosure, SectionClosure, Station,
   StationClosureScope, StationMove, StationRename, StationStop, Transfer, WaypointNode, WPEvent,
 } from './types';
+
+export const LINE_DRAW_STYLES: readonly { id: LineDrawStyle; label: string }[] = [
+  { id: 'solid', label: 'Solid' },
+  { id: 'dashed', label: 'Dashed' },
+  { id: 'dotted', label: 'Dotted' },
+  { id: 'dashdot', label: 'Dash-dot' },
+  { id: 'hollow', label: 'Hollow' },
+  { id: 'rail', label: 'Rail' },
+  { id: 'double-dashed', label: 'Twin dash' },
+];
+
+export function normalizeLineDrawStyle(v: unknown): LineDrawStyle {
+  return LINE_DRAW_STYLES.some((s) => s.id === v) ? (v as LineDrawStyle) : 'solid';
+}
 
 export const DAY = 86_400_000;
 export const STEPS = 16; // spline subdivisions per segment
@@ -1362,4 +1376,74 @@ export function allPoints(state: AppState): LatLng[] {
     }
   }));
   return pts;
+}
+
+/**
+ * Forward track tangent angle (radians in screen space, +x right / +y down) at a station
+ * along its primary line at `time`. Used to orient one-way station markers.
+ */
+export function stationTrackAngle(state: AppState, stId: string, time: number): number {
+  const st = state.stations[stId];
+  if (!st) return 0;
+  const activeLids = linesOfStation(state, stId, time);
+  const allLines = Object.values(state.lines);
+  const line =
+    (activeLids.length ? state.lines[activeLids[0]] : undefined) ??
+    allLines.find((l) => l.nodes.some((n) => n.type === 'station' && n.id === stId));
+  if (!line) return 0;
+  const nodes = lineNodesAt(line, state, time);
+  const idx = nodes.findIndex((n) => n.type === 'station' && n.id === stId);
+  if (idx < 0 || nodes.length < 2) return 0;
+  const circular = Boolean(line.circular && nodes.filter((n) => n.type === 'station').length >= 3);
+  const pts: LatLng[] = [];
+  let myPosIdx = -1;
+  nodes.forEach((n, i) => {
+    const p = nodePos(n, state, time);
+    if (!p) return;
+    if (i === idx) myPosIdx = pts.length;
+    pts.push(p);
+  });
+  if (myPosIdx < 0 || pts.length < 2) return 0;
+  const projected = (line.smooth ? catmullRom(pts, circular) : circular ? [...pts, pts[0]] : pts)
+    .map((p) => projectLL(p, 14));
+  const stepMul = line.smooth ? STEPS : 1;
+  const v = myPosIdx * stepMul;
+  const maxV = projected.length - 1;
+  const delta = line.smooth ? Math.min(3, stepMul) : 1;
+  const cur = projected[Math.min(maxV, v)];
+  const prevIdx = v >= delta ? v - delta : circular ? maxV - delta : -1;
+  const nextIdx = v + delta <= maxV ? v + delta : circular ? delta : -1;
+  let tx = 0;
+  let ty = 0;
+  if (prevIdx >= 0 && prevIdx <= maxV) {
+    const dx = cur.x - projected[prevIdx].x;
+    const dy = cur.y - projected[prevIdx].y;
+    const len = Math.hypot(dx, dy);
+    if (len > 1e-6) { tx += dx / len; ty += dy / len; }
+  }
+  if (nextIdx >= 0 && nextIdx <= maxV) {
+    const dx = projected[nextIdx].x - cur.x;
+    const dy = projected[nextIdx].y - cur.y;
+    const len = Math.hypot(dx, dy);
+    if (len > 1e-6) { tx += dx / len; ty += dy / len; }
+  }
+  if (Math.hypot(tx, ty) < 1e-6 && nextIdx >= 0 && nextIdx <= maxV) {
+    tx = projected[nextIdx].x - cur.x;
+    ty = projected[nextIdx].y - cur.y;
+  }
+  return Math.hypot(tx, ty) > 1e-6 ? Math.atan2(ty, tx) : 0;
+}
+
+/** Names of the neighbouring stations along the station's primary line (for one-way UI labels). */
+export function stationNeighbors(state: AppState, stId: string, time?: number): { prevName: string | null; nextName: string | null } {
+  const line = Object.values(state.lines).find((l) => l.nodes.some((n) => n.type === 'station' && n.id === stId));
+  if (!line) return { prevName: null, nextName: null };
+  const stops = line.nodes.filter((n): n is StationStop => n.type === 'station' && Boolean(state.stations[n.id]));
+  const i = stops.findIndex((s) => s.id === stId);
+  if (i < 0) return { prevName: null, nextName: null };
+  const circular = Boolean(line.circular && stops.length >= 3);
+  const prevStop = i > 0 ? stops[i - 1] : circular ? stops[stops.length - 1] : null;
+  const nextStop = i < stops.length - 1 ? stops[i + 1] : circular ? stops[0] : null;
+  const nameOf = (stop: StationStop | null) => (stop && state.stations[stop.id] ? stationNameAt(state.stations[stop.id], time) : null);
+  return { prevName: nameOf(prevStop), nextName: nameOf(nextStop) };
 }

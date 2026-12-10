@@ -36,9 +36,9 @@ const STEPS: Step[] = [
     points: [
       <><b>+ Add Line</b> → choose a label (e.g. “1”), a title, and colours. The <b>Line opening date</b> automatically defaults to the current <b>Event date</b>, and you can edit or clear it freely.</>,
       <>Select a line (click its round badge) and <b>click the map</b> to add stations. New stations are inserted into the nearest part of the line — a dashed preview shows where.</>,
-      <>Click a station to open the <b>Station inspector</b>; use <b>Search location</b> to fly to any city.</>,
+      <>Click a station to open the <b>Station inspector</b> — you can also mark any station as <b>➤ One-way</b> and flip its travel direction along the line. Use <b>Search location</b> to fly to any city.</>,
     ],
-    tip: 'Press ⟳ Circular for ring lines and 〜 Smooth for curved tracks.',
+    tip: 'Use Line style (Solid, Dashed, Dotted, Dash-dot, Hollow, Rail, Twin dash), ⟳ Circular, and 〜 Smooth to customise each line.',
   },
   {
     emoji: '📅',

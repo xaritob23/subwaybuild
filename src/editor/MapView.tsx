@@ -4,7 +4,7 @@ import 'leaflet/dist/leaflet.css';
 import type { AppState, ClosureSegment, LatLng, Line } from '../types';
 import {
   HEAD_ID, lineEffectiveDate, lineElementarySegments, lineLinksAt, lineStyleAt, sameClosureSegment, stationClosedAt, TAIL_ID,
-  stationNameAt, stationPositionAt, stationVisibleAt, transferClosedAt, transferStartedAt, validStationMoves, waypointVisibleAt, wrapLatLng,
+  stationNameAt, stationPositionAt, stationTrackAngle, stationVisibleAt, transferClosedAt, transferStartedAt, validStationMoves, waypointVisibleAt, wrapLatLng,
   retiredTracesAt, waypointRetiredAt, waypointRetireTs, isRetiredId,
 } from '../geo';
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
@@ -239,15 +239,49 @@ export default function MapView(props: MapViewProps) {
       retiredTracesAt(base, props.state, t).forEach((tr) => {
         L.polyline(tr.pts, { color: '#8a8f98', weight: active ? 5 : 4, opacity: 0.7 * tr.opacity, dashArray: '2 7', lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
       });
+      const style = line.lineStyle ?? 'solid';
+      const w = active ? 7 : 5;
+      const op = active ? 1 : 0.85;
+      const innerCol = props.dark ? '#1e2126' : '#ffffff';
+      const openLinks: LatLng[][] = [];
       lineLinksAt(base, props.state, t).forEach((link) => {
         if (link.pts.length < 2) return;
         if (link.closed) {
           // closed section: grey, dashed (it is still there on this date)
           L.polyline(link.pts, { color: '#8a8f98', weight: active ? 5 : 4, opacity: 0.7, dashArray: '2 7', lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
         } else {
-          L.polyline(link.pts, { color: line.bg, weight: active ? 7 : 5, opacity: active ? 1 : 0.85, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
+          openLinks.push(link.pts);
         }
       });
+      if (openLinks.length) {
+        // Draw all outer strokes of the line first, then inner cores so joints are seamless.
+        openLinks.forEach((pts) => {
+          if (style === 'solid') {
+            L.polyline(pts, { color: line.bg, weight: w, opacity: op, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
+          } else if (style === 'dashed') {
+            L.polyline(pts, { color: line.bg, weight: w, opacity: op, dashArray: `${Math.round(w * 2.2)} ${Math.round(w * 1.8)}`, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
+          } else if (style === 'dotted') {
+            L.polyline(pts, { color: line.bg, weight: w, opacity: op, dashArray: `1 ${Math.round(w * 1.85)}`, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
+          } else if (style === 'dashdot') {
+            L.polyline(pts, { color: line.bg, weight: w, opacity: op, dashArray: `${Math.round(w * 2.4)} ${Math.round(w * 1.5)} 1 ${Math.round(w * 1.5)}`, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
+          } else if (style === 'hollow' || style === 'rail') {
+            L.polyline(pts, { color: line.bg, weight: w * 1.32, opacity: op, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
+          } else if (style === 'double-dashed') {
+            L.polyline(pts, { color: line.bg, weight: w * 1.32, opacity: op, dashArray: `${Math.round(w * 2.6)} ${Math.round(w * 1.5)}`, lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
+          }
+        });
+        if (style === 'hollow' || style === 'rail' || style === 'double-dashed') {
+          openLinks.forEach((pts) => {
+            if (style === 'hollow') {
+              L.polyline(pts, { color: innerCol, weight: w * 0.56, opacity: 1, lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(group);
+            } else if (style === 'rail') {
+              L.polyline(pts, { color: innerCol, weight: w * 0.6, opacity: 1, dashArray: `${Math.round(w * 1.9)} ${Math.round(w * 1.9)}`, lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
+            } else if (style === 'double-dashed') {
+              L.polyline(pts, { color: innerCol, weight: w * 0.56, opacity: 1, dashArray: `${Math.round(w * 2.6)} ${Math.round(w * 1.5)}`, lineJoin: 'round', lineCap: 'butt', interactive: false }).addTo(group);
+            }
+          });
+        }
+      }
     });
     transferLayers.current.forEach((pl) => map.removeLayer(pl));
     transferLayers.current = [];
@@ -355,9 +389,31 @@ export default function MapView(props: MapViewProps) {
       else m.dragging?.enable();
       const dot = m.getElement()?.firstElementChild as HTMLElement | undefined;
       if (dot) {
-        dot.className = 'sdot' + (hasXfer ? ' xfer' : '') + (sel ? ' sel' : '') + (inClosure ? ' closure-sel' : picking ? ' closure-pick' : '');
-        dot.style.borderColor = closed ? '#8a8f98' : inClosure || hasXfer ? '' : lineStyleAt(lines[lids[0]] ?? { bg: '#888' } as Line, t).bg;
+        const lineCol = lineStyleAt(lines[lids[0]] ?? { bg: '#888' } as Line, t).bg;
+        const isOneWay = st.oneWay === 'forward' || st.oneWay === 'backward';
+        dot.className = 'sdot' + (isOneWay ? ' oneway' : '') + (hasXfer ? ' xfer' : '') + (sel ? ' sel' : '') + (inClosure ? ' closure-sel' : picking ? ' closure-pick' : '');
         dot.style.opacity = closed && !inClosure ? '0.55' : '';
+        if (isOneWay) {
+          dot.style.borderColor = '';
+          const baseRad = stationTrackAngle(props.state, st.id, t);
+          const deg = ((st.oneWay === 'backward' ? baseRad + Math.PI : baseRad) * 180) / Math.PI;
+          const fill = inClosure ? '#f97316' : closed ? (props.dark ? '#2a2e34' : '#e6e7ea') : (props.dark ? '#20242a' : '#ffffff');
+          const stroke = inClosure ? (props.dark ? '#ffffff' : '#111827') : closed ? '#8a8f98' : hasXfer ? (props.dark ? '#eeeeee' : '#111111') : lineCol;
+          const arrowCol = inClosure ? '#ffffff' : closed ? '#8a8f98' : stroke;
+          const outerRing = hasXfer && !closed && !inClosure
+            ? `<path d="M 0 8.3 A 8.3 8.3 0 1 1 0 -8.3 Q 6.5 -8.3 12.6 0 Q 6.5 8.3 0 8.3 Z" fill="none" stroke="${stroke}" stroke-width="2" />`
+            : '';
+          const innerStroke = hasXfer && !closed && !inClosure ? (props.dark ? '#20242a' : '#ffffff') : stroke;
+          dot.innerHTML =
+            `<svg viewBox="-14 -14 28 28" width="24" height="24" style="display:block;overflow:visible;transform:rotate(${deg.toFixed(1)}deg)">` +
+            `<path d="M 0 6.5 A 6.5 6.5 0 1 1 0 -6.5 Q 5.1 -6.5 10.1 0 Q 5.1 6.5 0 6.5 Z" fill="${fill}" stroke="${innerStroke}" stroke-width="2.6" />` +
+            outerRing +
+            `<path d="M -1.8 -2.9 L 4.2 0 L -1.8 2.9 L -0.4 0 Z" fill="${arrowCol}" />` +
+            `</svg>`;
+        } else {
+          if (dot.innerHTML) dot.innerHTML = '';
+          dot.style.borderColor = closed ? '#8a8f98' : inClosure || hasXfer ? '' : lineCol;
+        }
       }
       if (draggedMarker.current !== m) {
         if (!m.getLatLng().equals(pos)) m.setLatLng(pos);
@@ -366,8 +422,9 @@ export default function MapView(props: MapViewProps) {
       }
       const latest = stationNameAt(st);
       const name = latest !== st.name ? `${st.name} → ${latest}` : st.name;
+      const oneWayHint = st.oneWay ? ` · one-way ${st.oneWay === 'backward' ? '←' : '→'}` : '';
       if (picking) m.setTooltipContent(`${name} · ${inClosure ? 'Selected for closure (click to unselect)' : 'Click to select station for closure'}`);
-      else m.setTooltipContent(name + (st.openDate ? ' · ' + st.openDate : ' · no date'));
+      else m.setTooltipContent(name + (st.openDate ? ' · ' + st.openDate : ' · no date') + oneWayHint);
     });
     // Trail of the selected station's recorded positions
     const selSt = props.selectedStationId ? stations[props.selectedStationId] : undefined;
@@ -383,7 +440,7 @@ export default function MapView(props: MapViewProps) {
     Array.from(stMarkers.current.entries()).forEach(([id, m]) => {
       if (!seen.has(id)) { map.removeLayer(m); stMarkers.current.delete(id); }
     });
-  }, [props.state, props.selectedStationId, props.closureSelection, props.simT]);
+  }, [props.state, props.selectedStationId, props.closureSelection, props.simT, props.dark]);
 
   // ---- waypoint markers (active line only) ----
   useEffect(() => {
