@@ -19,6 +19,8 @@ export interface WaypointNode {
    * its last open station instead.
    */
   retiredBy?: string;
+  /** Waypoint added while continuing a line after a closure: absent from the line before this date. */
+  branchFrom?: string | null;
 }
 
 export interface StationStop {
@@ -30,6 +32,11 @@ export interface StationStop {
    * station of the line and this one no longer exists (the closed section is not part of the line).
    */
   breakFrom?: string | null;
+  /**
+   * Station added while continuing a line after a permanent closure: it does not exist on the line
+   * before this date (so it can neither bend nor hide the old route that is still running).
+   */
+  branchFrom?: string | null;
 }
 
 export type LineNode = StationStop | WaypointNode;
@@ -81,6 +88,19 @@ export interface ClosureSegment {
   toStationId: string;
 }
 
+/** A station-to-station link that was cut when the line was continued from one of its stations. */
+export interface ClosureContinuation {
+  lineId: string;
+  /** Last open station: the line continues from it. */
+  anchorId: string;
+  /** Station at the far end of the closed link. */
+  farId: string;
+  /** Station that carries `breakFrom` (the link before it is cut). */
+  cutId: string;
+  /** 'after' = new nodes grow toward the end of the line, 'before' = toward its start. */
+  dir: 'after' | 'before';
+}
+
 export interface NetworkClosure extends ClosureDates {
   id: string;
   title?: string;
@@ -88,6 +108,7 @@ export interface NetworkClosure extends ClosureDates {
   reopenDate?: string | null;
   stationIds: string[];
   segments: ClosureSegment[];
+  continuations?: ClosureContinuation[];
 }
 
 export type StationClosureScope = 'station' | 'adjacent';

@@ -1,6 +1,6 @@
 import type { AppState, Line, LineDrawStyle } from '../types';
 import {
-  catmullRom, closureActiveAt, HEAD_ID, interchangeStartedAt, lineClosureState, TAIL_ID,
+  catmullRom, closureActiveAt, interchangeStartedAt, lineClosureState,
   lineIdentityAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
   stationClosureOpacity, stationEffectiveDate, stationNameAt, stationPositionAt,
   stationRelocatedAt, stationRenamedAt, stationTrackAngle, stationVanishedAt, stationVisibleAt,
@@ -10,7 +10,7 @@ import {
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
 import { measurePath, PATH_REF_ZOOM, projectPath, slicePath, vertexAtDistance } from './path';
 import type { TimelineBeat, View } from './timeline';
-import { lineTrackAt } from './track';
+import { branchGrowthAt, chainAnchor, closureTracks, lineTrackAt, trackSegments } from './track';
 
 export interface DrawOpts {
   w: number;
@@ -270,6 +270,12 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   const easedEvent = easeOutCubic(eventProgress);
   const inAction = actionTs !== null && eventProgress < 1;
   const inGrowth = actionTs !== null && actionProgress < 1;
+  /** Closing / reopening track travels at the same constant pace as an opening (distance-based). */
+  const closureActive = actionTs !== null && (eventProgress < 1 || actionProgress < 1);
+  /** How far the beat's tips have travelled, in screen px at the current zoom (null = no distance clock). */
+  const travelledPx = o.growthDistance !== null ? o.growthDistance * pathScale : null;
+  /** Stations on a closing/reopening chain change state when the travelling stripe reaches them. */
+  const stationFlip = new Map<string, { at: number; closing: boolean }>();
   // Station pop-ins last the same real time whether the run takes 0.75 s or several seconds.
   const popScale = Math.min(1, 750 / Math.max(750, o.actionMs ?? 750));
 
@@ -393,6 +399,21 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   /** Exact screen-space forward track angle at each station (for one-way directional markers). */
   const stationAngle = new Map<string, number>();
   const growth = o.focusBeat?.growth;
+  const branchRuns = actionTs !== null && actionProgress < 1 ? branchGrowthAt(state, actionTs) : [];
+  const branchesByLine = new Map<string, typeof branchRuns>();
+  branchRuns.forEach((branch) => {
+    branchesByLine.set(branch.lineId, [...(branchesByLine.get(branch.lineId) ?? []), branch]);
+    branch.arrivals.forEach((distance, sid) => {
+      const at = Math.min(1, distance / Math.max(growth?.length ?? branch.path.length, 1e-6));
+      if (!stationVisibleAt(sid, state, actionTs! - 1)) {
+        stationReveal.set(sid, at);
+        onGrowingLine.add(sid);
+        if ((o.growthDistance ?? 0) >= distance) reachedByLine.add(sid);
+      }
+      const prev = newServiceReach.get(sid);
+      if (prev === undefined || prev < at) newServiceReach.set(sid, at);
+    });
+  });
 
   Object.values(state.lines).forEach((baseLine) => {
     // colours (and badge/title below) follow the rename history at this moment
@@ -400,12 +421,12 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     // Track geometry is shared with the follow camera.
     const track = lineTrackAt(line, state, simT, actionTs, actionProgress, eventProgress);
     if (!track) return;
-    const { validNodes, visStIdx, startIdx, endIdx, closedLoop, sliceStart, sliceEnd, subNodes, stepMul, prevVisible, fullPath, maxVert, origin } = track;
+    const { validNodes, visStIdx, closedLoop, subNodes, stepMul, prevVisible, fullPath, maxVert, origin } = track;
 
     const closures = lineClosureState(line, state, simT);
     if (closures.wholeLineVanished) return;
     const projected = projectPath(fullPath);
-    const previousClosures = inAction ? lineClosureState(line, state, actionTs - 1) : null;
+    const previousClosures = closureActive && actionTs !== null ? lineClosureState(line, state, actionTs - 1) : null;
     const lineClosed = closures.wholeLine;
     const sidAt = (idx: number) => (validNodes[idx] as { id: string }).id;
     let openCount = 0;
@@ -462,6 +483,9 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
         const sid = sidAt(idx);
         if (seen.has(sid)) return;
         seen.add(sid);
+        // Interior branch growth has its own clock; the ordinary head/tail clock must not
+        // overwrite its arrival fraction with zero or reveal the station via the old line.
+        if (branchesByLine.get(line.id)?.some((branch) => branch.arrivals.has(sid))) return;
         const wasVisible = stationVisibleAt(sid, state, actionTs - 1);
         const wasServed = stopStartedAt(line.id, sid, state, actionTs - 1);
         let rel = idx - origin;
@@ -483,32 +507,10 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       });
     }
 
-    const segs: { v0: number; v1: number; a: string; b: string; cut: boolean }[] = [];
-    // a link cut by a continuation break (after a permanent closure) is not part of the line
-    const cutAt = (idx: number) => {
-      const node = validNodes[idx];
-      const b = node?.type === 'station' ? parseDate(node.breakFrom) : null;
-      return b !== null && b <= simT;
-    };
-    for (let i = 0; i < visStIdx.length - 1; i++) {
-      segs.push({ v0: (visStIdx[i] - origin) * stepMul, v1: (visStIdx[i + 1] - origin) * stepMul, a: sidAt(visStIdx[i]), b: sidAt(visStIdx[i + 1]), cut: cutAt(visStIdx[i + 1]) });
-    }
-    if (closedLoop) segs.push({ v0: (endIdx - startIdx) * stepMul, v1: maxVert, a: sidAt(endIdx), b: sidAt(startIdx), cut: false });
-    if (!closedLoop && sliceEnd > endIdx) segs.push({ v0: (endIdx - sliceStart) * stepMul, v1: maxVert, a: sidAt(endIdx), b: TAIL_ID, cut: false });
-    if (!closedLoop && sliceStart < startIdx) segs.push({ v0: 0, v1: (startIdx - sliceStart) * stepMul, a: HEAD_ID, b: sidAt(startIdx), cut: false });
-
-    // On any beat where a segment closes or reopens, the coloured stripe TRAVELS along
-    // the contiguous changed chain toward the open station (closure) or away from it
-    // in the opposite direction (reopening) while the grey trace underneath stays put.
-    const travelT = inAction && actionTs !== null ? easedEvent : -1;
-
-    const tracks = segs.map((seg) => {
-      if (seg.cut) return { ...seg, closed: false, wasClosed: false, changed: false, traceOpacity: 1 };
-      const closed = closures.trackClosed(seg.a, seg.b);
-      const wasClosed = previousClosures?.trackClosed(seg.a, seg.b) ?? closed;
-      const changed = travelT >= 0 && wasClosed !== closed;
-      return { ...seg, closed, wasClosed, changed, traceOpacity: closed ? closures.trackClosureOpacity(seg.a, seg.b) : 1 };
-    });
+    // Links of the track; on beats where a link closes or reopens, the coloured stripe TRAVELS along
+    // the contiguous changed chain toward the open station (closure) or away from it (reopening)
+    // while the grey trace underneath stays put.
+    const tracks = closureTracks(trackSegments(line, state, track, simT), closures, previousClosures, closureActive);
     const closedTracks = tracks.filter((seg) => seg.closed && seg.traceOpacity > 0).length;
     if (!tracks.some((seg) => !seg.closed || seg.traceOpacity > 0) && openCount === 0 && closedCount === 0) return;
     const hasOpenTrack = tracks.some((seg) => !seg.closed);
@@ -573,23 +575,16 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
         // Group consecutive changed links with the same closed/open transition into one chain
         let j = i;
         while (j + 1 < tracks.length && tracks[j + 1].changed && tracks[j + 1].closed === seg.closed) j++;
-        // Check which end was ALREADY in service during the closure
-        const checkTime = seg.closed ? simT : (actionTs! - 1);
-        const checkClosures = seg.closed ? closures : previousClosures!;
-        const startStOpen = !stationClosedAt(tracks[i].a, state, checkTime);
-        const endStOpen = !stationClosedAt(tracks[j].b, state, checkTime);
-        const startAdjOpen = i > 0 && !checkClosures.trackClosed(tracks[i - 1].a, tracks[i - 1].b);
-        const endAdjOpen = j < tracks.length - 1 && !checkClosures.trackClosed(tracks[j + 1].a, tracks[j + 1].b);
-        let anchor: 'start' | 'end' = 'start';
-        if (endAdjOpen && !startAdjOpen) anchor = 'end';
-        else if (startAdjOpen && !endAdjOpen) anchor = 'start';
-        else if (endStOpen && !startStOpen) anchor = 'end';
-        else anchor = 'start';
+        const anchor = chainAnchor(tracks, i, j, state, actionTs!, closures, previousClosures);
 
         const chainLo = Math.max(tracks[i].v0, drawFrom);
         const chainHi = Math.min(tracks[j].v1, drawTo);
         const chainPx = slicePath(fullPx, chainLo, chainHi);
         if (chainPx.length >= 2) {
+          let chainLen = 0;
+          for (let k = 1; k < chainPx.length; k++) chainLen += Math.hypot(chainPx[k].x - chainPx[k - 1].x, chainPx[k].y - chainPx[k - 1].y);
+          // Fraction of the chain the stripe has covered: constant pace, like an opening.
+          const travelT = travelledPx !== null && chainLen > 0 ? Math.max(0, Math.min(1, travelledPx / chainLen)) : easedEvent;
           let cFrom: number;
           let cTo: number;
           if (seg.closed) {
@@ -601,10 +596,22 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
           }
           travelGrey.push(chainPx);
           const band = slicePxByArc(chainPx, cFrom, cTo);
-          if (band.length >= 2) {
-            let chainLen = 0;
-            for (let k = 1; k < chainPx.length; k++) chainLen += Math.hypot(chainPx[k].x - chainPx[k - 1].x, chainPx[k].y - chainPx[k - 1].y);
-            travelColor.push({ pts: band, offset: distAt(chainLo) + cFrom * chainLen });
+          if (band.length >= 2) travelColor.push({ pts: band, offset: distAt(chainLo) + cFrom * chainLen });
+          // Stations on the chain change state exactly when the stripe passes them.
+          const base = distAt(tracks[i].v0);
+          const total = distAt(tracks[j].v1) - base;
+          const flipAt = (vertex: number) => {
+            const d = distAt(vertex) - base;
+            const fromStart = anchor === 'start' ? d : total - d; // distance away from the anchor
+            return seg.closed ? total - fromStart : fromStart;
+          };
+          for (let k = i; k <= j; k++) {
+            [[tracks[k].a, tracks[k].v0], [tracks[k].b, tracks[k].v1]].forEach(([sid, vertex]) => {
+              if (typeof sid !== 'string' || !state.stations[sid]) return;
+              const at = flipAt(vertex as number);
+              const prev = stationFlip.get(sid);
+              if (!prev || at < prev.at) stationFlip.set(sid, { at, closing: seg.closed });
+            });
           }
         }
         i = j + 1;
@@ -612,8 +619,17 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       }
 
       i++;
-      if (seg.cut) continue;
+      if (seg.cut) {
+        if (seg.hang && !branchesByLine.get(line.id)?.some((branch) => branch.farId === seg.a || branch.farId === seg.b)) {
+          const hLo = Math.max(seg.hang.v0, drawFrom);
+          const hHi = Math.min(seg.hang.v1, drawTo);
+          const hPx = slicePath(fullPx, hLo, hHi);
+          if (hPx.length >= 2) openPaths.push({ pts: hPx, offset: distAt(hLo) });
+        }
+        continue;
+      }
       if (seg.closed && seg.traceOpacity <= 0) continue;
+      if (branchesByLine.get(line.id)?.some((branch) => branch.stationIds.has(seg.a) && branch.stationIds.has(seg.b))) continue;
       const lo = Math.max(seg.v0, drawFrom);
       const hi = Math.min(seg.v1, drawTo);
       const px = slicePath(fullPx, lo, hi);
@@ -636,6 +652,13 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       strokePaths([px], CLOSED_GREY, 0.42 * closeMix * traceOpacity, trackWidth);
     });
     strokeStyledPaths(openPaths, line.bg, 1, trackWidth, drawStyle);
+    for (const branch of branchesByLine.get(line.id) ?? []) {
+      const distance = Math.min(branch.path.length, branch.oldDistance + (o.growthDistance ?? 0));
+      const pixels = branch.path.points.map((p) => sx({ x: p.x * pathScale, y: p.y * pathScale }));
+      const end = vertexAtDistance(branch.path.distances, distance);
+      const shown = slicePath(pixels, 0, end);
+      if (shown.length >= 2) strokeStyledPaths([{ pts: shown, offset: 0 }], line.bg, 1, trackWidth, drawStyle);
+    }
 
     {
       const drawnPx = slicePath(fullPx, drawFrom, drawTo);
@@ -683,9 +706,13 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       const px = tr.pts.map((p) => sx(projectLL(p, view.zoom)));
       if (!px.some((p) => onScreen(p))) return;
       strokePaths([px], CLOSED_GREY, 0.42 * tr.opacity, trackWidth);
-      // On the closing beat the coloured stripe retreats toward the open station.
-      if (inAction && actionTs === tr.start) {
-        const band = slicePxByArc(px, 0, 1 - easedEvent);
+      // On the closing beat the coloured stripe retreats toward the open station at the same
+      // constant pace as an opening (distance-based, not a short fixed-time wipe).
+      if (closureActive && actionTs === tr.start) {
+        let trLen = 0;
+        for (let k = 1; k < px.length; k++) trLen += Math.hypot(px[k].x - px[k - 1].x, px[k].y - px[k - 1].y);
+        const frac = travelledPx !== null && trLen > 0 ? Math.max(0, Math.min(1, travelledPx / trLen)) : easedEvent;
+        const band = slicePxByArc(px, 0, 1 - frac);
         if (band.length >= 2) strokeStyledPaths([{ pts: band, offset: 0 }], line.bg, 1, trackWidth, line.lineStyle ?? 'solid');
       }
     });
@@ -706,8 +733,16 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
   let openStationCount = 0;
   Object.values(state.stations).forEach((st) => {
     if (!stationVisibleAt(st.id, state, simT)) return;
-    const closed = stationClosedAt(st.id, state, simT);
-    const traceOpacity = closed ? stationClosureOpacity(st.id, state, simT) : 1;
+    const closedNow = stationClosedAt(st.id, state, simT);
+    let closed = closedNow;
+    let traceOpacity = closedNow ? stationClosureOpacity(st.id, state, simT) : 1;
+    // While the travelling stripe has not reached a station of a closing / reopening chain yet,
+    // it still looks the way it did before the beat — it flips when the stripe passes it.
+    const flip = closureActive && actionTs !== null ? stationFlip.get(st.id) : undefined;
+    if (flip && travelledPx !== null && travelledPx < flip.at && stationClosedAt(st.id, state, actionTs! - 1) !== closedNow) {
+      closed = !closedNow;
+      traceOpacity = 1;
+    }
     if (closed && traceOpacity <= 0) return;
     // The station only appears once the growing stripe of its line has physically reached it.
     if (inGrowth && onGrowingLine.has(st.id) && !reachedByLine.has(st.id)) return;

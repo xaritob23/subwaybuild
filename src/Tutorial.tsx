@@ -65,7 +65,8 @@ const STEPS: Step[] = [
     points: [
       <>Press <b>🚧 Select for closure</b> in the panel, then <b>click directly on the map</b> on any track sections and/or stations you want to close.</>,
       <>A station-only closure keeps trains passing through; a track-only closure closes the tunnel between stations; selecting both retires a branch with its stations.</>,
-      <>Set a <b>Closing date</b> and an optional <b>Reopening date</b>. In the animation the coloured stripe travels along the track to the station that stays open, leaving the grey line behind it; on reopening the colour travels back. For permanent closures choose <b>Disappear from map after</b> to remove even the grey trace.</>,
+      <>Set a <b>Closing date</b> and an optional <b>Reopening date</b>. In the animation the coloured stripe retreats along the track to the station that stays open — at the same pace as an opening, with the camera following it and each station greying out as the stripe passes — leaving the grey line behind it; on reopening the colour travels back. For permanent closures choose <b>Disappear from map after</b> to remove even the grey trace (<b>Immediately</b> removes it as soon as the event is over).</>,
+      <>After a permanent closure use <b>↪ continue from …</b> to build a new route from the last open station: new stations and waypoints appear only from the closing date, so the old route keeps running until then.</>,
     ],
   },
   {

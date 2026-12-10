@@ -5,7 +5,7 @@ import {
 } from '../geo';
 import { normalizeTrackGrowthSpeed } from '../playerSettings';
 import { integratePath, measurePath, PATH_REF_ZOOM, trailingPoint, type IntegratedPath, type PathPoint } from './path';
-import { growthTracksAt } from './track';
+import { branchGrowthAt, closureRunsAt, growthTracksAt } from './track';
 
 export interface View {
   lat: number;
@@ -210,6 +210,22 @@ function planGrowth(state: AppState, ts: number, view: View, overview: View, w: 
       longestPoints = path.points.slice(0, oldStart + 1).reverse();
     }
   }
+  for (const branch of branchGrowthAt(state, ts)) {
+    const remaining = branch.path.length - branch.oldDistance;
+    if (remaining > length) {
+      length = remaining;
+      longestPoints = branch.path.points.slice(Math.floor(branch.oldDistance > 0 ?
+        branch.path.distances.findIndex((d) => d >= branch.oldDistance) : 0));
+    }
+  }
+  // Closing track runs back toward the open section, reopening track grows away from it —
+  // the same constant pace as an opening, so the two read as mirror images.
+  for (const run of closureRunsAt(state, ts)) {
+    if (run.length > length) {
+      length = run.length;
+      longestPoints = run.points;
+    }
+  }
   if (length <= 1e-9) return null;
   const wanted = Z_REF + Math.log2((Math.min(w, h) * 1.6) / length);
   const lo = Math.max(view.zoom + 0.5, overview.zoom + 1.2);
@@ -298,7 +314,7 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
     const surveys = evs.some((e) => e.kind === 'note') || ts === todayTs;
     if (surveys) view = { ...overview };
     // Calculate growth independently of camera mode, including on overview/note days.
-    const opensTrack = evs.some((e) => e.kind === 'station' || e.kind === 'line' || e.kind === 'transfer');
+    const opensTrack = evs.some((e) => e.kind === 'station' || e.kind === 'line' || e.kind === 'transfer' || e.kind === 'close' || e.kind === 'reopen');
     const plan = opensTrack ? planGrowth(state, ts, view, overview, safeW, safeH, growthSpeed, Boolean(opts.follow) && !surveys) : null;
     const actionMs = plan?.actionMs ?? ACTION_MS;
     const summary = summarizeBeat(evs, state);

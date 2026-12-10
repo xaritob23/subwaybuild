@@ -289,6 +289,26 @@ export function catmullRom(pts: LatLng[], closed: boolean, steps = STEPS): LatLn
   return out;
 }
 
+/** Smooth each side of a severed link independently; a closed branch must not bend its replacement. */
+export function lineSpline(pts: LatLng[], closed: boolean, cuts: ReadonlySet<number>, steps = STEPS): LatLng[] {
+  if (!cuts.size || closed || pts.length < 2) return catmullRom(pts, closed, steps);
+  const out: LatLng[] = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p1 = pts[i], p2 = pts[i + 1];
+    const p0 = i === 0 || cuts.has(i - 1) ? p1 : pts[i - 1];
+    const p3 = i + 2 >= pts.length || cuts.has(i + 1) ? p2 : pts[i + 2];
+    for (let j = 0; j < steps; j++) {
+      const t = j / steps, t2 = t * t, t3 = t2 * t;
+      out.push([
+        0.5 * (2 * p1[0] + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3),
+        0.5 * (2 * p1[1] + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3),
+      ]);
+    }
+  }
+  out.push(pts[pts.length - 1]);
+  return out;
+}
+
 /** Slice a polyline between fractional vertex indices. */
 export function slicePolyline(pts: LatLng[], startIdx: number, endIdx: number): LatLng[] {
   if (pts.length < 2) return pts;
@@ -634,7 +654,13 @@ export function expandedNodes(line: Line, state: AppState): LineNode[] {
  * already appeared. Index math in the renderer works on this list.
  */
 export function lineNodesAt(line: Line, state: AppState, t: number): LineNode[] {
-  const base = line.nodes.filter((n) => (n.type === 'station' ? Boolean(state.stations[n.id]) : !waypointRetiredAt(n, state, t)));
+  const branched = (n: LineNode) => {
+    const b = parseDate(n.branchFrom);
+    return b === null || b <= t;
+  };
+  const base = line.nodes.filter((n) => (n.type === 'station'
+    ? Boolean(state.stations[n.id]) && branched(n)
+    : !waypointRetiredAt(n, state, t) && branched(n)));
   if (line.circular) return base;
   const open = base.flatMap((n, i) => (n.type === 'station' && stopStartedAt(line.id, n.id, state, t) ? [i] : []));
   if (!open.length) return base.filter((n) => n.type === 'station' || waypointVisibleAt(n, t));
@@ -663,6 +689,8 @@ export function retiredTracesAt(line: Line, state: AppState, t: number): { closu
     const opacity = closureTraceOpacity(cl, t);
     if (opacity <= 0) continue;
     const seg = cl.segments.find((s) => s.lineId === line.id && (isRetiredId(s.fromStationId) || isRetiredId(s.toStationId)));
+    // Waypoints retired together with a cut station-to-station link are drawn with that link below.
+    if (!seg && cl.continuations?.some((c) => c.lineId === line.id)) continue;
     const anchorId = seg ? (isRetiredId(seg.toStationId) ? seg.fromStationId : seg.toStationId) : null;
     const anchorIdx = anchorId ? line.nodes.findIndex((n) => n.type === 'station' && n.id === anchorId) : -1;
     const wpPts = idxs.map((i) => wpPositionAt(line.nodes[i] as WaypointNode, t));
@@ -672,7 +700,67 @@ export function retiredTracesAt(line: Line, state: AppState, t: number): { closu
     if (line.smooth && pts.length >= 3) pts = catmullRom(pts, false);
     if (pts.length >= 2) out.push({ closureId: clId, pts, opacity, start: p.start });
   }
+  // Station-to-station links cut when the line was continued from one of their stations: the old
+  // route (anchor, its retired waypoints, far station) stays as a grey trace until it vanishes.
+  for (const cl of Object.values(state.closures ?? {})) {
+    for (const c of cl.continuations ?? []) {
+      if (c.lineId !== line.id) continue;
+      const p = readClosurePeriod(cl);
+      if (!p || p.end !== null || !closureActiveAt(cl, t)) continue;
+      const opacity = closureTraceOpacity(cl, t);
+      const anchor = state.stations[c.anchorId];
+      const far = state.stations[c.farId];
+      if (opacity <= 0 || !anchor || !far) continue;
+      const ai = line.nodes.findIndex((n) => n.type === 'station' && n.id === c.anchorId);
+      const fi = line.nodes.findIndex((n) => n.type === 'station' && n.id === c.farId);
+      if (ai < 0 || fi < 0) continue;
+      const interior = line.nodes
+        .slice(Math.min(ai, fi) + 1, Math.max(ai, fi))
+        .filter((n): n is WaypointNode => n.type === 'waypoint' && n.retiredBy === cl.id);
+      if (ai > fi) interior.reverse();
+      let pts: LatLng[] = [stationPositionAt(anchor, t), ...interior.map((w) => wpPositionAt(w, t)), stationPositionAt(far, t)];
+      if (line.smooth && pts.length >= 3) pts = catmullRom(pts, false);
+      out.push({ closureId: cl.id, pts, opacity, start: p.start });
+    }
+  }
   return out;
+}
+
+/**
+ * Which way new waypoints inside a cut link hang: 'after' = from the station before the cut link,
+ * 'before' = from the station that carries the cut. Null when the link was not cut by a continuation.
+ */
+export function cutHangDir(state: AppState, lineId: string, from: string, to: string, time: number): 'after' | 'before' | null {
+  for (const cl of Object.values(state.closures ?? {})) {
+    if ((parseDate(cl.closeDate) ?? Infinity) > time) continue;
+    const c = (cl.continuations ?? []).find((x) => x.lineId === lineId &&
+      (x.dir === 'after' ? x.farId === to : x.farId === from));
+    if (c) return c.dir;
+  }
+  return null;
+}
+
+/** Vertex immediately before each severed edge, in the current dated node list. */
+export function cutNodeIndices(line: Line, state: AppState, nodes: LineNode[], time: number): Set<number> {
+  const result = new Set<number>();
+  const handled = new Set<string>();
+  for (const cl of Object.values(state.closures ?? {})) {
+    if ((parseDate(cl.closeDate) ?? Infinity) > time) continue;
+    for (const c of cl.continuations ?? []) {
+      if (c.lineId !== line.id) continue;
+      const far = nodes.findIndex((n) => n.type === 'station' && n.id === c.farId);
+      if (far < 0) continue;
+      const edge = c.dir === 'after' ? far - 1 : far;
+      if (edge >= 0 && edge < nodes.length - 1) result.add(edge);
+      handled.add(c.cutId);
+    }
+  }
+  // Projects saved by older versions may have breakFrom but no continuation metadata.
+  nodes.forEach((n, i) => {
+    if (n.type === 'station' && !handled.has(n.id) && i > 0 &&
+      (parseDate(n.breakFrom) ?? Infinity) <= time) result.add(i - 1);
+  });
+  return result;
 }
 
 /** Elementary station-to-station curves of `line` (matching `linePath`). */
@@ -748,9 +836,9 @@ export function lineLinksAt(line: Line, state: AppState, t: number): { key: stri
   const pos: LatLng[] = nodes.map((n) => (n.type === 'station' ? stationPositionAt(state.stations[n.id], t) : wpPositionAt(n, t)));
   const closedLoop = Boolean(line.circular && stIdx.length >= 3);
   const stepMul = line.smooth ? STEPS : 1;
-  const fullPath = line.smooth && pos.length >= 2 ? catmullRom(pos, closedLoop) : closedLoop ? [...pos, pos[0]] : pos;
+  const cuts = cutNodeIndices(line, state, nodes, t);
+  const fullPath = line.smooth && pos.length >= 2 ? lineSpline(pos, closedLoop, cuts) : closedLoop ? [...pos, pos[0]] : pos;
   const closures = lineClosureState(line, state, t);
-  const broken = brokenLinks(line, state, t);
   const out: { key: string; pts: LatLng[]; closed: boolean }[] = [];
   const idAt = (i: number) => (nodes[i] as StationStop).id;
   const slice = (fromNode: number, toNode: number): LatLng[] => fullPath.slice(fromNode * stepMul, toNode * stepMul + 1);
@@ -771,7 +859,27 @@ export function lineLinksAt(line: Line, state: AppState, t: number): { key: stri
   for (let i = 0; i < stIdx.length - 1; i++) {
     const a = stopIds[i];
     const b = stopIds[i + 1];
-    if (broken.has(stationIdsOfLine(line, state).indexOf(b) - 1)) continue;
+    if ([...cuts].some((edge) => edge >= stIdx[i] && edge < stIdx[i + 1])) {
+      // The link is cut (the line was continued from one of its stations). Waypoints added for the
+      // new route still hang from the continuing station; only the old link itself is gone.
+      const dir = cutHangDir(state, line.id, a, b, t);
+      if (dir) {
+        let lo = stIdx[i];
+        let hi = stIdx[i + 1];
+        if (dir === 'after') {
+          let k = lo + 1;
+          while (k < hi && nodes[k].type === 'waypoint' && !cuts.has(k - 1)) k++;
+          hi = k - 1;
+        } else {
+          let k = hi - 1;
+          while (k > lo && nodes[k].type === 'waypoint' && !cuts.has(k)) k--;
+          lo = k + 1;
+        }
+        const run = hi > lo ? slice(lo, hi) : [];
+        if (run.length >= 2) out.push({ key: segmentKey(line.id, a, b) + ':branch', pts: run, closed: false });
+      }
+      continue;
+    }
     if (closures.trackVanished(a, b)) continue;
     const pts = slice(stIdx[i], stIdx[i + 1]);
     if (pts.length >= 2) out.push({ key: segmentKey(line.id, a, b), pts, closed: closures.trackClosed(a, b) });
@@ -888,25 +996,31 @@ export function stationVanishedAt(sid: string, state: AppState, simT: number): b
  * by a continuation break. A cut link no longer exists for the line.
  */
 export function brokenLinks(line: Line, state: AppState, t: number): Set<number> {
-  const out = new Set<number>();
-  const stops = expandedNodes(line, state).filter((n): n is StationStop => n.type === 'station');
-  stops.forEach((n, i) => {
-    const b = parseDate(n.breakFrom);
-    if (i > 0 && b !== null && b <= t) out.add(i - 1);
-  });
-  return out;
+  const nodes = lineNodesAt(line, state, t);
+  const stops = nodes.flatMap((n, idx) => n.type === 'station' ? [idx] : []);
+  const cuts = cutNodeIndices(line, state, nodes, t);
+  return new Set(stops.flatMap((from, i) => i + 1 < stops.length &&
+    [...cuts].some((edge) => edge >= from && edge < stops[i + 1]) ? [i] : []));
 }
 
 export function lineClosureState(line: Line, state: AppState, time: number) {
   const wholeLine = closureActiveAt(line, time);
   const wholeLineOpacity = wholeLine ? closureTraceOpacity(line, time) : 1;
-  const stIds = stationIdsWithTail(line, state);
+  const stIds = lineNodesAt(line, state, time).filter((n): n is StationStop => n.type === 'station').map((n) => n.id);
+  if (tailAfter(line, state) >= 0) stIds.push(TAIL_ID);
   const closedLoop = Boolean(line.circular && stIds.length >= 3);
   const broken = brokenLinks(line, state, time);
   /** A closed section is only drawn while it is still one piece of the line (no cut inside it). */
   const closureLinks = (from: string, to: string): number[] => {
-    const base = linkIndicesBetween(stIds, closedLoop, from, to);
-    return base.some((i) => broken.has(i)) ? [] : base;
+    // A closure was selected on the original line. Do not project it onto new branch links
+    // inserted between the original endpoints after the line was continued.
+    const originals = stIds.filter((id) => id === TAIL_ID || !line.nodes.some((n) => n.type === 'station' && n.id === id && n.branchFrom));
+    const base = linkIndicesBetween(originals, closedLoop, from, to);
+    return base.flatMap((i) => {
+      const a = originals[i], b = originals[(i + 1) % originals.length];
+      const idx = stIds.indexOf(a);
+      return idx >= 0 && stIds[(idx + 1) % stIds.length] === b && !broken.has(idx) ? [idx] : [];
+    });
   };
   const linkOpacity = new Map<number, number>();
   const mark = (idx: number, op: number) => {

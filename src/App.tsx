@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type L from 'leaflet';
 import { DEFAULT_PLAYER_SETTINGS, type PlayerSettings } from './types';
 import type {
-  AppState, ClosureSegment, LatLng, Line, LineNode, LineRename, MapEvent,
+  AppState, ClosureContinuation, ClosureSegment, LatLng, Line, LineNode, LineRename, MapEvent,
   NetworkClosure, Station, StationMove, TimelineNote, Transfer, WPEvent,
 } from './types';
 import {
@@ -331,7 +331,8 @@ export default function App() {
         if (i !== null) after = i;
       }
       const st: Station = { id: sid, name: nextName('Station', p.stations), latlng: wrapLatLng(latlng), openDate };
-      return { ...p, stations: { ...p.stations, [sid]: st }, lines: { ...p.lines, [line.id]: { ...line, nodes: insertNode(line.nodes, { type: 'station', id: sid } as LineNode, after) } } };
+      const stop: LineNode = { type: 'station', id: sid, ...(cont?.from ? { branchFrom: cont.from } : {}) };
+      return { ...p, stations: { ...p.stations, [sid]: st }, lines: { ...p.lines, [line.id]: { ...line, nodes: insertNode(line.nodes, stop, after) } } };
     });
     if (cont) setContinuation({ ...cont, afterStationId: sid });
     setSelectedWaypointId(null);
@@ -514,7 +515,7 @@ export default function App() {
         const i = continuationInsertIndex(line, cont);
         if (i !== null) after = i;
       }
-      const node: LineNode = { type: 'waypoint', id: wpId, latlng: clean, events: [{ date, latlng: clean }] };
+      const node: LineNode = { type: 'waypoint', id: wpId, latlng: clean, events: [{ date, latlng: clean }], ...(cont?.from ? { branchFrom: cont.from } : {}) };
       return { ...p, lines: { ...p.lines, [line.id]: { ...line, nodes: insertNode(line.nodes, node, after) } } };
     });
     if (cont) setContinuation({ ...cont, afterStationId: wpId });
@@ -532,11 +533,23 @@ export default function App() {
       const wp = line.nodes[idx];
       if (idx < 0 || wp.type !== 'waypoint') return p;
       const nodes = [...line.nodes];
-      nodes[idx] = commit && recordMoves ? recordWaypointPosition(wp, clean, date) : { ...wp, latlng: clean };
+      const appears = parseDate(wp.events?.[0]?.date ?? null);
+      const when = parseDate(date);
+      if (commit && recordMoves && appears !== null && when !== null && when < appears) {
+        // Not on the map yet at this Timeline date: moving it must not create an earlier keyframe
+        // (that would make the waypoint show up before it was built).
+        const events = [{ ...wp.events[0], latlng: clean }, ...wp.events.slice(1)];
+        nodes[idx] = { ...wp, latlng: events.length === 1 ? clean : wp.latlng, events };
+      } else {
+        nodes[idx] = commit && recordMoves ? recordWaypointPosition(wp, clean, date) : { ...wp, latlng: clean };
+      }
       return { ...p, lines: { ...p.lines, [lineId]: { ...line, nodes } } };
     });
     if (commit) {
-      showToast(!recordMoves ? 'Waypoint moved in the editor. History unchanged.'
+      const wpNow = state.lines[lineId]?.nodes.find((n) => n.id === wpId);
+      const before = wpNow?.type === 'waypoint' && date && parseDate(wpNow.events?.[0]?.date ?? null) !== null && (parseDate(date) ?? 0) < (parseDate(wpNow.events[0].date) ?? 0);
+      showToast(before ? 'Waypoint is not built yet on this date — its starting position was updated'
+        : !recordMoves ? 'Waypoint moved in the editor. History unchanged.'
         : date ? `Waypoint position saved for ${date}` : 'Latest waypoint position updated');
     }
   };
@@ -648,6 +661,7 @@ export default function App() {
       id, title: closureDraft.title?.trim() || undefined, closeDate: closureDraft.closeDate, reopenDate: reopen,
       disappearAfterMonths: reopen ? null : normalizeDisappearDelay(closureDraft.disappearAfterMonths),
       stationIds: closureDraft.stationIds, segments: closureDraft.segments,
+      continuations: closureDraft.id ? state.closures?.[closureDraft.id]?.continuations : undefined,
     };
     setState((p) => ({ ...p, closures: { ...(p.closures ?? {}), [id]: { ...next, disappearDate: reopen ? null : dateOrNull(closureDraft.disappearDate) } } }));
     setClosureDraft(null);
@@ -707,20 +721,35 @@ export default function App() {
     const fromIdx = stationIdx(fromStationId);
     const otherIdx = stationIdx(otherId);
     if (fromIdx < 0 || otherIdx < 0) return;
-    // The cut goes on the node that comes later along the line: the closed neighbour when it is
-    // further along, otherwise the station we continue from (so the new branch starts at it).
+    // The cut is tracked by the original endpoints. It must not migrate to a newly inserted
+    // station when continuing from the end of a section (the 'before' direction).
     const cutId = otherIdx > fromIdx ? otherId : fromStationId;
+    const dir: 'after' | 'before' = otherIdx > fromIdx ? 'after' : 'before';
+    // The closed link's own waypoints stop being part of the line from the closing date; the old
+    // route stays only as a grey trace (see retiredTracesAt), so the new route cannot get tangled in it.
+    const interiorIds = closure
+      ? line.nodes.slice(Math.min(fromIdx, otherIdx) + 1, Math.max(fromIdx, otherIdx)).filter((n) => n.type === 'waypoint' && !n.retiredBy).map((n) => n.id)
+      : [];
     setState((p) => {
       const l = p.lines[seg.lineId];
       if (!l) return p;
-      const nodes = l.nodes.map((n) => (n.type === 'station' && n.id === cutId ? { ...n, breakFrom: cutFrom } : n));
-      return { ...p, lines: { ...p.lines, [l.id]: { ...l, nodes } } };
+      const nodes = l.nodes.map((n) => {
+        if (n.type === 'station' && n.id === cutId) return { ...n, breakFrom: cutFrom };
+        if (closure && n.type === 'waypoint' && interiorIds.includes(n.id)) return { ...n, retiredBy: closure.id };
+        return n;
+      });
+      const cl = closure ? p.closures?.[closure.id] : undefined;
+      const known = cl?.continuations ?? [];
+      const closures = cl && !known.some((c) => c.lineId === l.id && c.anchorId === fromStationId && c.farId === otherId)
+        ? { ...p.closures, [cl.id]: { ...cl, continuations: [...known, { lineId: l.id, anchorId: fromStationId, farId: otherId, cutId, dir }] } }
+        : p.closures;
+      return { ...p, lines: { ...p.lines, [l.id]: { ...l, nodes } }, closures };
     });
     setActiveLineId(seg.lineId);
     setSelectedStationId(null);
     setSelectedWaypointId(null);
     setEditMode('station');
-    setContinuation({ lineId: seg.lineId, afterStationId: fromStationId, originStationId: fromStationId, from: cutFrom, dir: otherIdx > fromIdx ? 'after' : 'before' });
+    setContinuation({ lineId: seg.lineId, afterStationId: fromStationId, originStationId: fromStationId, from: cutFrom, dir });
     if (editorDate < cutFrom) setEditorDate(cutFrom);
     showToast(`Line continues from ${state.stations[fromStationId]?.name ?? 'station'} — click the map to add stations`);
   };
@@ -730,11 +759,19 @@ export default function App() {
     setState((p) => {
       const closures = { ...(p.closures ?? {}) };
       delete closures[id];
-      // waypoints that this closure retired become part of the line again
+      // waypoints that this closure retired become part of the line again, and links it cut are rejoined
+      const cuts = new Set((p.closures?.[id]?.continuations ?? []).map((c) => c.cutId));
       const lines: Record<string, Line> = {};
       Object.values(p.lines).forEach((l) => {
-        const touched = l.nodes.some((n) => n.type === 'waypoint' && n.retiredBy === id);
-        lines[l.id] = touched ? { ...l, nodes: l.nodes.map((n) => (n.type === 'waypoint' && n.retiredBy === id ? { ...n, retiredBy: undefined } : n)) } : l;
+        const touched = l.nodes.some((n) => (n.type === 'waypoint' && n.retiredBy === id) || (n.type === 'station' && cuts.has(n.id) && n.breakFrom));
+        lines[l.id] = touched ? {
+          ...l,
+          nodes: l.nodes.map((n) => {
+            if (n.type === 'waypoint' && n.retiredBy === id) return { ...n, retiredBy: undefined };
+            if (n.type === 'station' && cuts.has(n.id) && n.breakFrom) return { ...n, breakFrom: null };
+            return n;
+          }),
+        } : l;
       });
       return { ...p, lines, closures };
     });
@@ -902,7 +939,7 @@ export default function App() {
         const normalizeNode = (raw: Record<string, unknown>): LineNode | null => {
           if (!raw || typeof raw !== 'object') return null;
           if (raw.type === 'station' && typeof raw.id === 'string' && stations[raw.id]) {
-            return { type: 'station', id: raw.id, openDate: typeof raw.openDate === 'string' && raw.openDate ? raw.openDate : undefined, breakFrom: dateOrNull(raw.breakFrom) };
+            return { type: 'station', id: raw.id, openDate: typeof raw.openDate === 'string' && raw.openDate ? raw.openDate : undefined, breakFrom: dateOrNull(raw.breakFrom), ...(dateOrNull(raw.branchFrom) ? { branchFrom: dateOrNull(raw.branchFrom) } : {}) };
           }
           if (raw.type === 'waypoint') {
             const ll = raw.latlng;
@@ -921,6 +958,7 @@ export default function App() {
             return {
               type: 'waypoint', id: typeof raw.id === 'string' && raw.id ? raw.id : genId(), latlng: clean, events: sorted,
               retiredBy: typeof raw.retiredBy === 'string' && raw.retiredBy ? raw.retiredBy : undefined,
+              ...(dateOrNull(raw.branchFrom) ? { branchFrom: dateOrNull(raw.branchFrom) } : {}),
             };
           }
           return null;
@@ -1010,7 +1048,12 @@ export default function App() {
             return expandSectionToElementarySegments(lines[sg.lineId], { fromStationId: sg.fromStationId, toStationId: sg.toStationId }, { stations, lines, transfers });
           });
           if (stationIds.length || validSegs.length) {
-            closures[id] = { id, title: typeof cl.title === 'string' && cl.title.trim() ? cl.title.trim() : undefined, closeDate: cl.closeDate, reopenDate, disappearAfterMonths: reopenDate ? null : normalizeDisappearDelay(cl.disappearAfterMonths), disappearDate: reopenDate ? null : dateOrNull(cl.disappearDate), stationIds, segments: validSegs };
+            const continuations: ClosureContinuation[] = ((Array.isArray(cl.continuations) ? cl.continuations : []) as (Record<string, unknown> | null)[]).flatMap((c) => (
+              c && typeof c.lineId === 'string' && lines[c.lineId] && typeof c.anchorId === 'string' && stations[c.anchorId]
+                && typeof c.farId === 'string' && stations[c.farId] && typeof c.cutId === 'string' && stations[c.cutId]
+                ? [{ lineId: c.lineId, anchorId: c.anchorId, farId: c.farId, cutId: c.cutId, dir: c.dir === 'before' ? 'before' as const : 'after' as const }]
+                : []));
+            closures[id] = { id, title: typeof cl.title === 'string' && cl.title.trim() ? cl.title.trim() : undefined, closeDate: cl.closeDate, reopenDate, disappearAfterMonths: reopenDate ? null : normalizeDisappearDelay(cl.disappearAfterMonths), disappearDate: reopenDate ? null : dateOrNull(cl.disappearDate), stationIds, segments: validSegs, ...(continuations.length ? { continuations } : {}) };
           }
         });
         // legacy line.sectionClosures → closures
@@ -1034,6 +1077,23 @@ export default function App() {
           }
           closures['cl_st_' + st.id] = { id: 'cl_st_' + st.id, closeDate: st.closeDate, reopenDate: st.reopenDate ?? null, disappearAfterMonths: st.reopenDate ? null : normalizeDisappearDelay(st.disappearAfterMonths), stationIds: [st.id], segments };
           st.closeDate = undefined; st.reopenDate = undefined; st.closeScope = undefined;
+        });
+
+        // Older project files stored continued nodes between the original endpoints without a
+        // branch date. Hide those replacement nodes before the cut, preserving the old route.
+        Object.values(closures).forEach((cl) => {
+          (cl.continuations ?? []).forEach((c) => {
+            const line = lines[c.lineId];
+            if (!line) return;
+            const ai = line.nodes.findIndex((n) => n.type === 'station' && n.id === c.anchorId);
+            const fi = line.nodes.findIndex((n) => n.type === 'station' && n.id === c.farId);
+            if (ai < 0 || fi < 0) return;
+            line.nodes = line.nodes.map((node, i) => (
+              i > Math.min(ai, fi) && i < Math.max(ai, fi) && !node.branchFrom &&
+              !(node.type === 'waypoint' && node.retiredBy)
+                ? { ...node, branchFrom: cl.closeDate } : node
+            ));
+          });
         });
 
         // 5. Notes ("Примечание")
@@ -1105,6 +1165,7 @@ export default function App() {
         <MapView
           state={state} activeLineId={activeLineId} selectedStationId={selectedStationId} selectedWaypointId={selectedWaypointId}
           closureSelection={closureDraft} editMode={editMode} tilesKey={tilesKey} dark={dark} simT={editorT}
+          continuationAnchorId={continuation && continuation.lineId === activeLineId ? continuation.afterStationId : null}
           onMapReady={(m) => { mapRef.current = m; }}
           onSelectStation={setSelectedStationId} onSelectWaypoint={setSelectedWaypointId}
           onToggleClosureStation={toggleClosureStation} onToggleClosureSegment={toggleClosureSegment}

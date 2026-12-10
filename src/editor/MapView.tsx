@@ -5,7 +5,7 @@ import type { AppState, ClosureSegment, LatLng, Line } from '../types';
 import {
   HEAD_ID, lineEffectiveDate, lineElementarySegments, lineLinksAt, lineStyleAt, sameClosureSegment, stationClosedAt, TAIL_ID,
   stationNameAt, stationPositionAt, stationTrackAngle, stationVisibleAt, transferClosedAt, transferStartedAt, validStationMoves, waypointVisibleAt, wrapLatLng,
-  retiredTracesAt, waypointRetiredAt, waypointRetireTs, isRetiredId,
+  retiredTracesAt, waypointRetiredAt, waypointRetireTs, isRetiredId, parseDate,
 } from '../geo';
 import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
 
@@ -33,6 +33,8 @@ export interface MapViewProps {
   selectedWaypointId: string | null;
   closureSelection: { stationIds: string[]; segments: ClosureSegment[] } | null;
   editMode: 'station' | 'waypoint';
+  /** Node (station or waypoint) the next added point attaches to while a line is being continued. */
+  continuationAnchorId?: string | null;
   tilesKey: TilesKey;
   dark: boolean;
   /** Timeline date (ms): the network is drawn as it exists on this day. */
@@ -162,6 +164,9 @@ export default function MapView(props: MapViewProps) {
       const line = p.activeLineId ? p.state.lines[p.activeLineId] : null;
       if (!line) { clearPreview(); return; }
       const P = toLL(e.latlng);
+      // While a line is being continued, the next point attaches to the last one added — show exactly that.
+      const anchorNode = p.continuationAnchorId ? line.nodes.find((n) => n.id === p.continuationAnchorId) : undefined;
+      const anchorPt: LatLng | null = anchorNode ? (anchorNode.type === 'station' ? p.state.stations[anchorNode.id]?.latlng ?? null : anchorNode.latlng) : null;
       const valid: { idx: number; pt: LatLng }[] = [];
       line.nodes.forEach((n, i) => {
         const pt = n.type === 'station' ? p.state.stations[n.id]?.latlng ?? null : waypointRetireTs(n, p.state) === null ? n.latlng : null;
@@ -173,9 +178,13 @@ export default function MapView(props: MapViewProps) {
       const prevPt = seg >= 0 ? valid[seg].pt : null;
       const nextPt = seg >= 0 ? (line.circular ? valid[(seg + 1) % valid.length].pt : valid[seg + 1]?.pt ?? null) : valid[0]?.pt ?? null;
       const segPts: LatLng[] = [];
-      if (prevPt) segPts.push(prevPt);
-      segPts.push(P);
-      if (nextPt) segPts.push(nextPt);
+      if (anchorPt) {
+        segPts.push(anchorPt, P);
+      } else {
+        if (prevPt) segPts.push(prevPt);
+        segPts.push(P);
+        if (nextPt) segPts.push(nextPt);
+      }
       if (segPts.length < 2) { clearPreview(); return; }
       if (!previewRef.current) {
         previewRef.current = L.polyline(segPts, { color: line.bg, weight: 4, opacity: 0.6, dashArray: '7 5', lineJoin: 'round', lineCap: 'round', interactive: false }).addTo(map);
@@ -485,7 +494,8 @@ export default function MapView(props: MapViewProps) {
           m.addTo(map);
           wpMarkers.current.set(n.id, m);
         }
-        const present = waypointVisibleAt(n, props.simT) && !waypointRetiredAt(n, props.state, props.simT);
+        const branchTs = parseDate(n.branchFrom);
+        const present = waypointVisibleAt(n, props.simT) && !waypointRetiredAt(n, props.state, props.simT) && (branchTs === null || branchTs <= props.simT);
         const appears = n.events[0]?.date;
         const dot = m.getElement()?.firstElementChild as HTMLElement | undefined;
         if (dot) {
