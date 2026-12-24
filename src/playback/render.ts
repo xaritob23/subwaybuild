@@ -1,15 +1,17 @@
-import type { AppState, Line, LineDrawStyle } from '../types';
+import type { AppState, Corner, DesignFont, DesignSettings, LatLng, Line, LineDrawStyle } from '../types';
+import { DEFAULT_DESIGN_SETTINGS } from '../types';
 import {
-  catmullRom, closureActiveAt, interchangeStartedAt, lineClosureState,
-  lineIdentityAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
+  allPoints, boundsCenter, boundsOfPoints, catmullRom, closureActiveAt, fitZoom, interchangeStartedAt,
+  lineClosureState, lineIdentityAt, lineLinksAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
   stationClosureOpacity, stationEffectiveDate, stationNameAt, stationPositionAt,
   stationRelocatedAt, stationRenamedAt, stationTrackAngle, stationVanishedAt, stationVisibleAt,
   stopStartedAt, lineStyleAt, retiredTracesAt, transferClosedAt, transferEffectiveDate,
   transferStartedAt, wpPositionAt,
 } from '../geo';
-import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
+import { basemapOf, labelTileUrl, noteBasemapTile, tileUrl, type BasemapProvider } from '../mapTiles';
 import { measurePath, PATH_REF_ZOOM, projectPath, slicePath, vertexAtDistance } from './path';
 import type { TimelineBeat, View } from './timeline';
+import { computeNetworkStats, formatKm, type NetworkStats } from './stats';
 import { chainAnchor, closureTracks, lineTracksAt, trackSegments } from './track';
 
 export interface DrawOpts {
@@ -41,10 +43,16 @@ export interface DrawOpts {
   showLineNumbers: boolean;
   /** Expanding rings around stations that open, rename or relocate. */
   showStationRipple: boolean;
+  /** Per-element design (HUD, basemap, legend, stats…). Missing = defaults. */
+  design?: DesignSettings;
   /** Shared distance travelled by each opening tip, in projected pixels at PATH_REF_ZOOM. */
   growthDistance: number | null;
   /** Duration of the current beat's action in ms (keeps station pop-ins brisk on long runs). */
   actionMs?: number;
+  /** Internal: this draw is the map area inside a video frame (no nested frame). */
+  innerFrame?: boolean;
+  /** Internal: skip the optional map credit (used for the minimap inset). */
+  noCredit?: boolean;
 }
 
 const CLOSED_GREY = '#8a8f98';
@@ -97,6 +105,11 @@ function wrapTextLines(ctx: CanvasRenderingContext2D, raw: string, maxW: number,
   return lines;
 }
 
+/** True when a label box of the given size sits completely inside the frame. */
+function labelFits(c: { x: number; y: number }, lw: number, lh: number, w: number, h: number): boolean {
+  return c.x - lw / 2 > 3 && c.x + lw / 2 < w - 3 && c.y - lh / 2 > 3 && c.y + lh / 2 < h - 3;
+}
+
 /** Directional teardrop-arrow outline (centred at 0,0, pointing toward +x) for one-way stations. */
 function traceOneWayShape(ctx: CanvasRenderingContext2D, r: number) {
   ctx.beginPath();
@@ -136,16 +149,19 @@ function slicePxByArc(pts: { x: number; y: number }[], f0: number, f1: number): 
   return out;
 }
 
-// ---------- OSM tiles (browser HTTP cache handles expiry; this reuses decoded tiles between frames) ----------
+// ---------- Basemap tiles (browser HTTP cache handles expiry; decoded tiles are reused between frames) ----------
 type TileEntry = HTMLImageElement | 'loading' | number;
 const tileCache = new Map<string, TileEntry>();
-const TILE_CACHE_LIMIT = 450;
-const MAX_TILE_LOADS = 8;
+const TILE_CACHE_LIMIT = 600;
+const MAX_TILE_LOADS = 10;
 let loadingTiles = 0;
-const tileKey = (z: number, x: number, y: number) => `${z}/${x}/${y}`;
+const tileKey = (providerId: string, layer: string, retina: boolean, z: number, x: number, y: number) =>
+  `${providerId}${layer}${retina ? '@2x' : ''}/${z}/${x}/${y}`;
 
-function getTileImage(z: number, x: number, y: number): HTMLImageElement | null {
-  const key = tileKey(z, x, y);
+function getTileImage(
+  provider: BasemapProvider, layer: 'base' | 'labels', retina: boolean, z: number, x: number, y: number,
+): HTMLImageElement | null {
+  const key = tileKey(provider.id, layer, retina, z, x, y);
   const cached = tileCache.get(key);
   if (cached instanceof HTMLImageElement) {
     tileCache.delete(key);
@@ -154,9 +170,14 @@ function getTileImage(z: number, x: number, y: number): HTMLImageElement | null 
   }
   if (cached === 'loading' || (typeof cached === 'number' && cached > performance.now())) return null;
   if (loadingTiles >= MAX_TILE_LOADS) return null;
+  const url = layer === 'labels'
+    ? labelTileUrl(provider, z, x, y, retina)
+    : tileUrl(provider, z, x, y, retina);
+  if (!url) return null;
   tileCache.set(key, 'loading');
   loadingTiles++;
   const img = new Image();
+  // CORS is required: a tainted canvas cannot be recorded into a video.
   img.crossOrigin = 'anonymous';
   img.decoding = 'async';
   const finish = (entry: TileEntry) => {
@@ -168,14 +189,24 @@ function getTileImage(z: number, x: number, y: number): HTMLImageElement | null 
       if (tile !== 'loading') tileCache.delete(oldest);
     }
   };
-  img.onload = () => finish(img);
-  img.onerror = () => finish(performance.now() + 60_000);
-  img.src = `${OSM_TILE_ORIGIN}/${key}.png`;
+  img.onload = () => {
+    finish(img);
+    noteBasemapTile(provider.id, true);
+  };
+  img.onerror = () => {
+    finish(performance.now() + 60_000);
+    noteBasemapTile(provider.id, false);
+  };
+  img.src = url;
   return null;
 }
 
-function drawOsmTiles(ctx: CanvasRenderingContext2D, w: number, h: number, view: View, dark: boolean) {
-  const tz = Math.max(1, Math.min(18, Math.round(view.zoom)));
+function drawBasemap(ctx: CanvasRenderingContext2D, w: number, h: number, view: View, design: DesignSettings, dark: boolean) {
+  const provider = basemapOf(design.basemap);
+  if (!provider.url) return;
+  // Retina tiles are sharper in the preview and in the exported video.
+  const retina = provider.retina;
+  const tz = Math.max(1, Math.min(provider.maxZoom, Math.round(view.zoom)));
   const scale = Math.pow(2, view.zoom - tz);
   const tilePx = 256 * scale;
   const n = Math.pow(2, tz);
@@ -186,46 +217,71 @@ function drawOsmTiles(ctx: CanvasRenderingContext2D, w: number, h: number, view:
   const x1 = Math.floor((originX + w) / tilePx);
   const y0 = Math.max(0, Math.floor(originY / tilePx));
   const y1 = Math.min(n - 1, Math.floor((originY + h) / tilePx));
-  if ((x1 - x0 + 1) * (y1 - y0 + 1) > 120) return;
-  for (let tx = x0; tx <= x1; tx++) {
-    const wx = ((tx % n) + n) % n;
-    for (let ty = y0; ty <= y1; ty++) {
-      const dx = tx * tilePx - originX;
-      const dy = ty * tilePx - originY;
-      const img = getTileImage(tz, wx, ty);
-      if (img) {
-        ctx.drawImage(img, dx, dy, tilePx + 0.5, tilePx + 0.5);
-        continue;
-      }
-      for (let up = 1; up <= 3 && tz - up >= 1; up++) {
-        const factor = 1 << up;
-        const pImg = tileCache.get(tileKey(tz - up, Math.floor(wx / factor), Math.floor(ty / factor)));
-        if (pImg instanceof HTMLImageElement) {
-          const sub = 256 / factor;
-          ctx.drawImage(pImg, (wx % factor) * sub, (ty % factor) * sub, sub, sub, dx, dy, tilePx + 0.5, tilePx + 0.5);
-          break;
+  if ((x1 - x0 + 1) * (y1 - y0 + 1) > 160) return;
+
+  const opacity = Math.max(0, Math.min(1, design.mapOpacity));
+  const saturation = Math.max(0, Math.min(2, design.mapSaturation));
+  const brightness = Math.max(0.4, Math.min(1.6, design.mapBrightness));
+  ctx.save();
+  ctx.globalAlpha = opacity;
+  // Desaturating pale basemaps is what makes coloured lines pop in the reference videos.
+  if (Math.abs(saturation - 1) > 0.02 || Math.abs(brightness - 1) > 0.02) {
+    try {
+      ctx.filter = `saturate(${saturation.toFixed(2)}) brightness(${brightness.toFixed(2)})`;
+    } catch { /* older browsers: draw untinted tiles */ }
+  }
+  const layers: ('base' | 'labels')[] = provider.labelUrl ? ['base', 'labels'] : ['base'];
+  layers.forEach((layer) => {
+    for (let tx = x0; tx <= x1; tx++) {
+      const wx = ((tx % n) + n) % n;
+      for (let ty = y0; ty <= y1; ty++) {
+        const dx = tx * tilePx - originX;
+        const dy = ty * tilePx - originY;
+        const img = getTileImage(provider, layer, retina, tz, wx, ty);
+        if (img) {
+          ctx.drawImage(img, dx, dy, tilePx + 0.5, tilePx + 0.5);
+          continue;
+        }
+        for (let up = 1; up <= 3 && tz - up >= 1; up++) {
+          const factor = 1 << up;
+          const pImg = tileCache.get(tileKey(provider.id, layer, retina, tz - up, Math.floor(wx / factor), Math.floor(ty / factor)));
+          if (pImg instanceof HTMLImageElement) {
+            const sub = 256 / factor;
+            ctx.drawImage(pImg, (wx % factor) * sub, (ty % factor) * sub, sub, sub, dx, dy, tilePx + 0.5, tilePx + 0.5);
+            break;
+          }
         }
       }
     }
+  });
+  ctx.restore();
+
+  const veil = Math.max(0, Math.min(0.75, design.mapVeil));
+  if (veil > 0.002) {
+    ctx.fillStyle = dark ? `rgba(18, 20, 24, ${veil})` : `rgba(250, 250, 248, ${veil})`;
+    ctx.fillRect(0, 0, w, h);
   }
-  ctx.fillStyle = dark ? 'rgba(18, 20, 24, 0.55)' : 'rgba(248, 248, 246, 0.28)';
-  ctx.fillRect(0, 0, w, h);
 }
 
-const TILE_CREDIT = `${OSM_ATTRIBUTION} | ${OSM_COPYRIGHT_URL.replace('https://www.', '')}`;
-
-function drawOsmAttribution(ctx: CanvasRenderingContext2D, w: number, h: number, dark: boolean) {
+function drawBasemapCredit(ctx: CanvasRenderingContext2D, w: number, h: number, design: DesignSettings, dark: boolean) {
+  const provider = basemapOf(design.basemap);
+  if (!provider.attribution) return;
+  const text = provider.attribution;
   ctx.save();
-  ctx.font = '500 11px system-ui, sans-serif';
-  const width = Math.min(ctx.measureText(TILE_CREDIT).width, Math.max(1, w - 14));
-  ctx.fillStyle = dark ? 'rgba(20, 22, 25, 0.9)' : 'rgba(255, 255, 255, 0.92)';
-  ctx.fillRect(w - width - 14, h - 18, width + 14, 18);
-  ctx.fillStyle = dark ? '#f0f2f5' : '#16181c';
-  ctx.textAlign = 'right';
+  ctx.font = `500 ${Math.max(8, Math.round(h * 0.0105))}px system-ui, sans-serif`;
+  const width = Math.min(ctx.measureText(text).width, Math.max(1, w - 14));
+  ctx.globalAlpha = 0.72;
+  ctx.fillStyle = dark ? 'rgba(20, 22, 25, 0.82)' : 'rgba(255, 255, 255, 0.86)';
+  const boxW = width + 12;
+  const boxH = Math.max(12, Math.round(h * 0.018));
+  ctx.fillRect(w / 2 - boxW / 2, h - boxH - 3, boxW, boxH);
+  ctx.fillStyle = dark ? '#e8ebf0' : '#3c424b';
+  ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(TILE_CREDIT, w - 7, h - 9, width);
+  ctx.fillText(text, w / 2, h - boxH / 2 - 3, width);
   ctx.restore();
 }
+
 
 interface LegendRow {
   line: Line;
@@ -237,34 +293,153 @@ interface LegendRow {
 
 type Px = { x: number; y: number };
 
+const FONT_STACKS: Record<DesignFont, string> = {
+  sans: '"Inter", "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif',
+  condensed: '"Arial Narrow", "Helvetica Neue Condensed", "Roboto Condensed", "Helvetica Neue", Arial, sans-serif',
+  serif: 'Georgia, "Iowan Old Style", "Times New Roman", serif',
+  mono: 'ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace',
+};
+
+const fontOf = (design: DesignSettings, weight: number, px: number) =>
+  `${weight} ${Math.max(5, px).toFixed(1)}px ${FONT_STACKS[design.font] ?? FONT_STACKS.sans}`;
+
+/** Reusable offscreen canvas for the paused / framed rendering paths. */
+let frameCanvas: HTMLCanvasElement | null = null;
+function scratchCanvas(w: number, h: number): HTMLCanvasElement {
+  if (!frameCanvas) frameCanvas = document.createElement('canvas');
+  if (frameCanvas.width !== w || frameCanvas.height !== h) {
+    frameCanvas.width = w;
+    frameCanvas.height = h;
+  }
+  return frameCanvas;
+}
+
+/** Text with a soft contrasting halo — the way station names sit on the map in the reference videos. */
+function haloText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  o: { font: string; fill: string; halo: string; haloWidth: number; align?: CanvasTextAlign; baseline?: CanvasTextBaseline; alpha?: number },
+) {
+  ctx.save();
+  ctx.font = o.font;
+  ctx.textAlign = o.align ?? 'left';
+  ctx.textBaseline = o.baseline ?? 'alphabetic';
+  ctx.lineJoin = 'round';
+  ctx.globalAlpha = o.alpha ?? 1;
+  if (o.haloWidth > 0.15) {
+    ctx.strokeStyle = o.halo;
+    ctx.lineWidth = o.haloWidth;
+    ctx.strokeText(text, x, y);
+  }
+  ctx.fillStyle = o.fill;
+  ctx.fillText(text, x, y);
+  ctx.restore();
+}
+
+/** Lightweight network geometry for the minimap inset (open track only). */
+interface MiniLine { color: string; pts: LatLng[] }
+const miniCache = new WeakMap<AppState, Map<string, MiniLine[]>>();
+function minimapLines(state: AppState, t: number): MiniLine[] {
+  let perState = miniCache.get(state);
+  if (!perState) {
+    perState = new Map();
+    miniCache.set(state, perState);
+  }
+  const key = String(Math.round(t / 60_000));
+  const hit = perState.get(key);
+  if (hit) return hit;
+  const out: MiniLine[] = [];
+  Object.values(state.lines).forEach((base) => {
+    const line = styledLineAt(base, t);
+    const closures = lineClosureState(line, state, t);
+    if (closures.wholeLineVanished) return;
+    lineLinksAt(line, state, t).forEach((link) => {
+      if (link.closed) return;
+      out.push({ color: line.bg, pts: link.pts });
+    });
+  });
+  perState.set(key, out);
+  if (perState.size > 120) {
+    const oldest = perState.keys().next().value;
+    if (oldest !== undefined) perState.delete(oldest);
+  }
+  return out;
+}
+
 export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppState) {
+  const design = o.design ?? DEFAULT_DESIGN_SETTINGS;
+  const dark = design.palette === 'dark' ? true : design.palette === 'light' ? false : o.dark;
+  // ---- 0. Optional video frame: render the map into an inset card, then blit it back ----
+  const padPct = design.frameStyle === 'solid' && !o.innerFrame ? Math.max(0, Math.min(14, design.framePadding)) : 0;
+  if (padPct > 0.01) {
+    const pad = Math.round((o.h * padPct) / 100);
+    const innerW = Math.max(80, o.w - pad * 2);
+    const innerH = Math.max(60, o.h - pad * 2);
+    const inner = scratchCanvas(innerW, innerH);
+    const ictx = inner.getContext('2d', { alpha: false });
+    if (ictx) {
+      drawScene(ictx, {
+        ...o, w: innerW, h: innerH, dark,
+        design: { ...design, frameStyle: 'none' },
+        innerFrame: true,
+      }, state);
+      ctx.save();
+      ctx.fillStyle = design.frameColor || (dark ? '#0d0f12' : '#17191d');
+      ctx.fillRect(0, 0, o.w, o.h);
+      const radius = Math.max(0, Math.min(design.frameRadius * (o.h / 1080), Math.min(innerW, innerH) / 2));
+      if (radius > 0.5) {
+        roundRect(ctx, pad, pad, innerW, innerH, radius);
+        ctx.clip();
+      }
+      ctx.drawImage(inner, pad, pad);
+      ctx.restore();
+      return;
+    }
+  }
+  drawSceneBody(ctx, { ...o, dark, design }, state);
+}
+
+function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppState) {
   const { w, h, dark, simT, view, actionProgress, actionTs, stationScale, lineWidth } = o;
+  const design = o.design ?? DEFAULT_DESIGN_SETTINGS;
   const bg = dark ? '#141619' : '#f4f4f1';
-  const text = dark ? '#f0f2f5' : '#16181c';
+  const text = dark ? '#f0f2f5' : design.inkColor || '#16181c';
   const textSub = dark ? '#9aa0a6' : '#5f6670';
+  const paper = dark ? '#1b1e23' : '#ffffff';
+  const haloCol = dark ? 'rgba(18, 20, 24, 0.92)' : 'rgba(255, 255, 255, 0.95)';
 
   // ---- 1. Background ----
   const c = projectLL([view.lat, view.lng], view.zoom);
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, w, h);
-  ctx.strokeStyle = dark ? 'rgba(255,255,255,0.045)' : 'rgba(0,0,0,0.05)';
-  ctx.lineWidth = 1;
-  const grid = 90;
-  const offX = (((w / 2 - c.x) % grid) + grid) % grid;
-  const offY = (((h / 2 - c.y) % grid) + grid) % grid;
-  ctx.beginPath();
-  for (let x = offX; x < w; x += grid) { ctx.moveTo(x, 0); ctx.lineTo(x, h); }
-  for (let y = offY; y < h; y += grid) { ctx.moveTo(0, y); ctx.lineTo(w, y); }
-  ctx.stroke();
-  if (o.showMapBg) drawOsmTiles(ctx, w, h, view, dark);
+  if (!o.showMapBg || !basemapOf(design.basemap).url) {
+    ctx.strokeStyle = dark ? 'rgba(255,255,255,0.045)' : 'rgba(0,0,0,0.05)';
+    ctx.lineWidth = 1;
+    const grid = 90;
+    const offX = (((w / 2 - c.x) % grid) + grid) % grid;
+    const offY = (((h / 2 - c.y) % grid) + grid) % grid;
+    ctx.beginPath();
+    for (let x = offX; x < w; x += grid) { ctx.moveTo(x, 0); ctx.lineTo(x, h); }
+    for (let y = offY; y < h; y += grid) { ctx.moveTo(0, y); ctx.lineTo(w, y); }
+    ctx.stroke();
+  }
+  if (o.showMapBg) drawBasemap(ctx, w, h, view, design, dark);
 
   const sx = (p: { x: number; y: number }): Px => ({ x: p.x - c.x + w / 2, y: p.y - c.y + h / 2 });
   const onScreen = (p: Px, m = 180) => p.x > -m && p.x < w + m && p.y > -m && p.y < h + m;
 
   // Zoom-following size, then the user's global multipliers.
   const zoomScale = Math.max(0.65, Math.min(1.55, Math.pow(2, view.zoom - 12.2) * 0.75 + 0.45));
-  const trackWidth = BASE_TRACK_WIDTH * zoomScale * lineWidth;
-  const stationRadius = BASE_STATION_RADIUS * zoomScale * stationScale;
+  /**
+   * Typography/wireframe unit: derived from the shorter side so a 4K export is a clean 2×
+   * of the 1080p layout (and a 9:16 frame never looks like a blown-up landscape one).
+   */
+  const HU = Math.min(h, w * 0.7594);
+  const visualScale = Math.max(0.62, Math.min(3, HU / 1080));
+  const trackWidth = BASE_TRACK_WIDTH * zoomScale * lineWidth * visualScale;
+  const stationRadius = BASE_STATION_RADIUS * zoomScale * stationScale * visualScale;
   const pathScale = Math.pow(2, view.zoom - PATH_REF_ZOOM);
   const eventProgress = o.eventProgress ?? actionProgress;
   const easedEvent = easeOutCubic(eventProgress);
@@ -788,7 +963,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
 
   // ---- 4. Line numbers: plain digits in the line's colour, parallel to the track ----
   if (o.showLineNumbers && midBadges.length) {
-    const numPx = Math.max(10, Math.round(14.5 * zoomScale * Math.max(0.85, Math.min(1.25, Math.sqrt(lineWidth)))));
+    const numPx = Math.max(10, Math.round(14.5 * zoomScale * visualScale * Math.max(0.85, Math.min(1.25, Math.sqrt(lineWidth)))));
     ctx.save();
     ctx.font = `800 ${numPx}px system-ui, sans-serif`;
     ctx.textAlign = 'center';
@@ -816,6 +991,10 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
 
   // ---- 5. Stations ----
   const labelOffset = stationRadius * 2.05 + 6;
+  const ringMul = Math.max(0.3, Math.min(3, design.stationRingWidth));
+  const ink = dark ? '#f2f4f8' : '#111318';
+  const ringColorOf = (lineColor: string) =>
+    design.stationRing === 'ink' ? ink : design.stationRing === 'white' ? paper : lineColor;
   drawn.forEach(({ st, pt, scale, isEvent, closed, traceOpacity }) => {
     const lids = linesOfStation(state, st.id, simT).filter((id) => !closureActiveAt(state.lines[id], simT));
     const interchangeActive = lids.length > 1 && interchangeStartedAt(st.id, state, simT);
@@ -836,7 +1015,9 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       ctx.globalAlpha = 1;
     }
 
-    const fillCol = closed ? (dark ? '#2a2e34' : '#e6e7ea') : dark ? '#20242a' : '#ffffff';
+    const fillCol = closed
+      ? (dark ? '#2a2e34' : '#e6e7ea')
+      : design.stationRing === 'white' ? lineColor : paper;
     ctx.globalAlpha = closed ? 0.55 * traceOpacity : 1;
 
     if (st.oneWay === 'forward' || st.oneWay === 'backward') {
@@ -863,17 +1044,17 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
         return;
       }
       if (hasTransfer) {
-        const ring = 2.8 * zoomScale * stationScale * scale;
+        const ring = 2.8 * zoomScale * stationScale * scale * ringMul;
         ctx.lineWidth = ring;
-        ctx.strokeStyle = dark ? '#eee' : '#fff';
+        ctx.strokeStyle = paper;
         ctx.stroke();
         traceOneWayShape(ctx, r + ring);
         ctx.lineWidth = 2.2 * zoomScale * stationScale * scale;
-        ctx.strokeStyle = dark ? '#eee' : '#111';
+        ctx.strokeStyle = ink;
         ctx.stroke();
       } else {
-        ctx.lineWidth = 3.4 * zoomScale * stationScale * scale;
-        ctx.strokeStyle = lineColor;
+        ctx.lineWidth = 3.4 * zoomScale * stationScale * scale * ringMul;
+        ctx.strokeStyle = ringColorOf(lineColor);
         ctx.stroke();
       }
       // Crisp inner directional chevron pointing along the stop direction
@@ -883,7 +1064,7 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       ctx.lineTo(-r * 0.28, r * 0.44);
       ctx.lineTo(-r * 0.06, 0);
       ctx.closePath();
-      ctx.fillStyle = hasTransfer ? (dark ? '#eee' : '#111') : lineColor;
+      ctx.fillStyle = hasTransfer ? ink : design.stationRing === 'white' ? paper : lineColor;
       ctx.fill();
       ctx.restore();
       ctx.globalAlpha = 1;
@@ -908,19 +1089,40 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
       return;
     }
     if (hasTransfer) {
-      const ring = 2.8 * zoomScale * stationScale * scale;
-      ctx.lineWidth = ring;
-      ctx.strokeStyle = dark ? '#eee' : '#fff';
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, r + ring, 0, Math.PI * 2);
-      ctx.lineWidth = 2.2 * zoomScale * stationScale * scale;
-      ctx.strokeStyle = dark ? '#eee' : '#111';
-      ctx.stroke();
+      if (design.interchange === 'disc') {
+        // Big paper disc with a thin ink outline, like the reference NY/London maps.
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, r * 1.3, 0, Math.PI * 2);
+        ctx.fillStyle = paper;
+        ctx.fill();
+        ctx.lineWidth = 2.4 * zoomScale * stationScale * scale;
+        ctx.strokeStyle = ink;
+        ctx.stroke();
+      } else if (design.interchange === 'single') {
+        const ring = 3.2 * zoomScale * stationScale * scale * ringMul;
+        ctx.lineWidth = ring;
+        ctx.strokeStyle = paper;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, r + ring / 2, 0, Math.PI * 2);
+        ctx.lineWidth = 1.8 * zoomScale * stationScale * scale;
+        ctx.strokeStyle = ink;
+        ctx.stroke();
+      } else {
+        const ring = 2.8 * zoomScale * stationScale * scale * ringMul;
+        ctx.lineWidth = ring;
+        ctx.strokeStyle = paper;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, r + ring, 0, Math.PI * 2);
+        ctx.lineWidth = 2.2 * zoomScale * stationScale * scale;
+        ctx.strokeStyle = ink;
+        ctx.stroke();
+      }
     } else {
-      ctx.lineWidth = 3.4 * zoomScale * stationScale * scale;
+      ctx.lineWidth = 3.4 * zoomScale * stationScale * scale * ringMul;
       // station ring takes the line's colour at this date (renames can change it)
-      ctx.strokeStyle = lineColor;
+      ctx.strokeStyle = ringColorOf(lineColor);
       ctx.stroke();
     }
     ctx.globalAlpha = 1;
@@ -931,12 +1133,22 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
-    const fontPx = Math.max(6, Math.round(12.5 * Math.min(1.22, zoomScale) * Math.max(0.9, Math.min(1.5, Math.sqrt(stationScale))) * o.nameScale));
-    ctx.font = `600 ${fontPx}px system-ui, sans-serif`;
+    const fontPx = Math.max(
+      6,
+      Math.round(14 * Math.min(1.22, zoomScale) * visualScale
+        * Math.max(0.9, Math.min(1.5, Math.sqrt(stationScale))) * o.nameScale),
+    );
+    const nameFont = fontOf(design, 700, fontPx);
+    ctx.font = nameFont;
+    const haloW = Math.max(0, design.nameHalo) * Math.max(2.4, fontPx * 0.34);
     const sorted = [...drawn].sort((a, b) => Number(b.isEvent) - Number(a.isEvent) || Number(a.closed) - Number(b.closed));
     const placed: { x0: number; y0: number; x1: number; y1: number }[] = [];
-    sorted.forEach(({ st, pt, scale, closed, traceOpacity }) => {
+    sorted.forEach(({ st, pt, scale, isEvent, closed, traceOpacity }) => {
       if (scale < 0.55) return;
+      if (design.labelDensity === 'major' && !isEvent) {
+        const many = linesOfStation(state, st.id, simT).length > 1;
+        if (!many && !linkedStations.has(st.id)) return;
+      }
       const label = stationNameAt(st, simT);
       const lw = ctx.measureText(label).width + 10;
       const lh = fontPx + 4;
@@ -948,220 +1160,474 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
         { x: lx, y: pt.y - labelOffset - fontPx / 2 },
         { x: lx + lw / 2 + labelOffset, y: pt.y },
         { x: lx - lw / 2 - labelOffset, y: pt.y },
-      ];
+      ].sort((a, b) => Number(labelFits(b, lw, lh, w, h)) - Number(labelFits(a, lw, lh, w, h)));
       let chosen: { x: number; y: number } | null = null;
-      for (const cand of candidates) {
-        const box = { x0: cand.x - lw / 2, y0: cand.y - lh / 2, x1: cand.x + lw / 2, y1: cand.y + lh / 2 };
-        if (!placed.some((b) => box.x0 < b.x1 && box.x1 > b.x0 && box.y0 < b.y1 && box.y1 > b.y0)) {
-          chosen = cand;
-          break;
+      if (design.labelDensity === 'all') {
+        chosen = candidates[0];
+        placed.push({ x0: chosen.x - lw / 2, y0: chosen.y - lh / 2, x1: chosen.x + lw / 2, y1: chosen.y + lh / 2 });
+      } else {
+        for (const cand of candidates) {
+          const box = { x0: cand.x - lw / 2, y0: cand.y - lh / 2, x1: cand.x + lw / 2, y1: cand.y + lh / 2 };
+          if (!placed.some((b) => box.x0 < b.x1 && box.x1 > b.x0 && box.y0 < b.y1 && box.y1 > b.y0)) {
+            chosen = cand;
+            break;
+          }
         }
+        if (!chosen) return;
+        placed.push({ x0: chosen.x - lw / 2, y0: chosen.y - lh / 2, x1: chosen.x + lw / 2, y1: chosen.y + lh / 2 });
       }
-      if (!chosen) return;
-      placed.push({ x0: chosen.x - lw / 2, y0: chosen.y - lh / 2, x1: chosen.x + lw / 2, y1: chosen.y + lh / 2 });
-      ctx.globalAlpha = closed ? 0.6 * traceOpacity : 1;
-      ctx.strokeStyle = dark ? 'rgba(20,22,25,0.9)' : 'rgba(255,255,255,0.92)';
-      ctx.lineWidth = 4;
-      ctx.strokeText(label, chosen.x, chosen.y);
-      ctx.fillStyle = closed ? CLOSED_GREY : text;
-      ctx.fillText(label, chosen.x, chosen.y);
-      ctx.globalAlpha = 1;
+      haloText(ctx, label, chosen.x, chosen.y, {
+        font: nameFont,
+        fill: closed ? CLOSED_GREY : text,
+        halo: haloCol,
+        haloWidth: haloW,
+        align: 'center',
+        baseline: 'middle',
+        alpha: closed ? 0.6 * traceOpacity : 1,
+      });
     });
   }
 
-  // ---- 7. Focus pulse rings & optional custom event caption (no automatic framed box) ----
+  // ---- 7. Focus pulse rings on the events of the current beat ----
   const fb = o.focusBeat;
-  if (fb && o.focusAlpha > 0.01) {
-    if (o.showStationRipple) {
-      const phase = (o.nowMs % 1300) / 1300;
-      fb.highlightPts.slice(0, 8).forEach((ll) => {
-        const fp = sx(projectLL(ll, view.zoom));
-        if (!onScreen(fp)) return;
-        ctx.beginPath();
-        ctx.arc(fp.x, fp.y, stationRadius + (6 + 28 * phase) * zoomScale, 0, Math.PI * 2);
-        ctx.strokeStyle = fb.color;
-        ctx.globalAlpha = (1 - phase) * 0.85 * o.focusAlpha;
-        ctx.lineWidth = 3;
-        ctx.stroke();
-      });
-      ctx.globalAlpha = 1;
-    }
+  if (fb && o.focusAlpha > 0.01 && o.showStationRipple) {
+    const phase = (o.nowMs % 1300) / 1300;
+    fb.highlightPts.slice(0, 8).forEach((ll) => {
+      const fp = sx(projectLL(ll, view.zoom));
+      if (!onScreen(fp)) return;
+      ctx.beginPath();
+      ctx.arc(fp.x, fp.y, stationRadius + (6 + 28 * phase) * zoomScale, 0, Math.PI * 2);
+      ctx.strokeStyle = fb.color;
+      ctx.globalAlpha = (1 - phase) * 0.85 * o.focusAlpha;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    });
+    ctx.globalAlpha = 1;
+  }
 
-    const customCaption = state.captions?.[fb.date]?.trim() ?? '';
-    const noteFallback = fb.events
-      .filter((e) => e.kind === 'note' && e.id !== 'ev_today_overview')
-      .map((e) => e.title.trim())
-      .filter(Boolean)
-      .join(' · ');
-    const caption = customCaption || noteFallback;
-    if (caption) {
-      const capPx = Math.max(13, Math.min(19, Math.round(w * 0.0165)));
-      const lineH = Math.round(capPx * 1.32);
-      ctx.save();
-      ctx.globalAlpha = o.focusAlpha;
-      ctx.font = `700 ${capPx}px system-ui, sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'alphabetic';
-      ctx.lineJoin = 'round';
-      const lines = wrapTextLines(ctx, caption, Math.max(180, w - 80), 3);
-      const baseY = h - 22 - (lines.length - 1) * lineH;
-      ctx.strokeStyle = dark ? 'rgba(14, 16, 20, 0.92)' : 'rgba(255, 255, 255, 0.95)';
-      ctx.lineWidth = 5;
-      ctx.fillStyle = text;
-      lines.forEach((ln, idx) => {
-        const ly = baseY + idx * lineH;
-        ctx.strokeText(ln, w / 2, ly);
-        ctx.fillText(ln, w / 2, ly);
+  // ---- 8. Overlay layout: every element is anchored to a corner and stacked ----
+  const u = h / 1080; // line-width unit for hairline details
+  const padOuter = Math.round(HU * 0.018);
+  const gapOuter = Math.round(HU * 0.012);
+  const stacks: Record<Corner, number> = {
+    'top-left': padOuter, 'top-right': padOuter,
+    'bottom-left': h - padOuter, 'bottom-right': h - padOuter,
+  };
+  const clampNum = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+  const reserve = (corner: Corner, width: number, height: number, gap = gapOuter) => {
+    const left = corner.endsWith('left');
+    const x = left ? padOuter : Math.round(w - padOuter - width);
+    if (corner.startsWith('top')) {
+      const y = stacks[corner];
+      stacks[corner] = y + height + gap;
+      return { x, y, w: width, h: height };
+    }
+    const y = stacks[corner] - height;
+    stacks[corner] = y - gap;
+    return { x, y, w: width, h: height };
+  };
+
+  const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const simDate = new Date(simT);
+  const dayNum = simDate.getDate();
+  const monthShort = MONTHS_SHORT[simDate.getMonth()] ?? '';
+  const monthLong = MONTHS_LONG[simDate.getMonth()] ?? '';
+  const dateLabel = design.dateStyle === 'numeric'
+    ? `${String(dayNum).padStart(2, '0')}.${String(simDate.getMonth() + 1).padStart(2, '0')}.${simDate.getFullYear()}`
+    : design.dateStyle === 'long' ? `${dayNum} ${monthLong}` : `${dayNum} ${monthShort}.`;
+
+  // ---- 8a. Caption (bottom-left by default, big bold text with a soft halo) ----
+  const customCaption = fb ? (state.captions?.[fb.date]?.trim() ?? '') : '';
+  const noteFallback = fb
+    ? fb.events.filter((e) => e.kind === 'note' && e.id !== 'ev_today_overview').map((e) => e.title.trim()).filter(Boolean).join(' · ')
+    : '';
+  const captionText = customCaption || noteFallback;
+  const focusAlpha = Math.max(0, Math.min(1, o.focusAlpha));
+  if (design.showCaption && captionText && focusAlpha > 0.01) {
+    const capPx = Math.max(9, Math.round(HU * 0.043 * clampNum(design.captionScale, 0.3, 2.5)));
+    const lineH = Math.round(capPx * 1.24);
+    const capFont = fontOf(design, 800, capPx);
+    ctx.font = capFont;
+    const rawCaption = design.captionUppercase ? captionText.toUpperCase() : captionText;
+    const maxTextW = Math.max(140, w * clampNum(design.captionWidth, 0.2, 1));
+    const lines = wrapTextLines(ctx, rawCaption, maxTextW, 3);
+    const blockW = Math.max(...lines.map((ln) => ctx.measureText(ln).width), 10);
+    const rect = reserve(design.captionAnchor, blockW, lines.length * lineH);
+    const left = design.captionAnchor.endsWith('left');
+    lines.forEach((ln, i) => {
+      haloText(ctx, ln, left ? rect.x : rect.x + rect.w, rect.y + i * lineH + lineH * 0.78, {
+        font: capFont,
+        fill: text,
+        halo: haloCol,
+        haloWidth: design.nameHalo > 0 ? Math.max(2, capPx * 0.15) : 0,
+        align: left ? 'left' : 'right',
+        alpha: focusAlpha,
       });
-      ctx.restore();
+    });
+  }
+
+  // ---- 8b. Year + date + counters ----
+  if (design.showYear) {
+    const yearScale = clampNum(design.yearScale, 0.3, 2);
+    const yearPx = Math.max(20, Math.round(HU * 0.115 * yearScale));
+    const datePx = Math.max(9, Math.round(HU * 0.036 * yearScale));
+    const counterPx = Math.max(7, Math.round(HU * 0.0165 * yearScale));
+    const yearFont = fontOf(design, 800, yearPx);
+    const dateFont = fontOf(design, 800, datePx);
+    const counterFont = fontOf(design, 600, counterPx);
+    const yearStr = String(simDate.getFullYear());
+    ctx.font = yearFont;
+    const yearW = ctx.measureText(yearStr).width;
+    ctx.font = dateFont;
+    const dateW = ctx.measureText(dateLabel).width;
+    const counterStr = `${openStationCount} station${openStationCount === 1 ? '' : 's'} · ${activeLineCount} line${activeLineCount === 1 ? '' : 's'} in service`;
+    ctx.font = counterFont;
+    const counterW = design.showCounters ? ctx.measureText(counterStr).width : 0;
+    const inline = design.dateLayout === 'inline';
+    const showDate = design.showDate;
+    const blockW = inline && showDate
+      ? yearW + Math.round(yearPx * 0.12) + dateW
+      : Math.max(yearW, showDate ? dateW : 0, counterW);
+    const blockH = yearPx * (inline ? 1 : 1.02)
+      + (showDate && !inline ? Math.round(datePx * 1.55) : 0)
+      + (design.showCounters ? Math.round(counterPx * 1.7) : 0);
+    const rect = reserve(design.yearAnchor, blockW, blockH);
+    const left = design.yearAnchor.endsWith('left');
+    const align: CanvasTextAlign = left ? 'left' : 'right';
+    const x = left ? rect.x : rect.x + rect.w;
+    const yearBase = rect.y + yearPx * 0.79;
+    haloText(ctx, yearStr, x, yearBase, {
+      font: yearFont, fill: text, halo: haloCol,
+      haloWidth: design.nameHalo > 0 ? Math.max(2, yearPx * 0.035) : 0, align,
+    });
+    if (showDate) {
+      const dx = inline
+        ? (left ? x + yearW + yearPx * 0.12 : x - yearW - yearPx * 0.12)
+        : x;
+      haloText(ctx, dateLabel, dx, inline ? yearBase : yearBase + datePx * 1.45, {
+        font: dateFont, fill: text, halo: haloCol,
+        haloWidth: design.nameHalo > 0 ? Math.max(1.5, datePx * 0.22) : 0, align,
+      });
+    }
+    if (design.showCounters) {
+      const cy = yearBase + (showDate && !inline ? datePx * 1.45 : 0) + counterPx * 1.5;
+      haloText(ctx, counterStr, x, cy, {
+        font: counterFont, fill: textSub, halo: haloCol,
+        haloWidth: design.nameHalo > 0 ? 2 : 0, align,
+      });
     }
   }
 
-  // ---- 8. HUD: date (big year, smaller month & day) & counters ----
-  ctx.save();
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'alphabetic';
-  ctx.lineJoin = 'round';
-  const simDate = new Date(simT);
-  const yearStr = String(simDate.getFullYear());
-  const restDateStr = simDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-  ctx.strokeStyle = dark ? 'rgba(0,0,0,0.74)' : 'rgba(255,255,255,0.9)';
-  ctx.font = '800 36px system-ui, sans-serif';
-  ctx.lineWidth = 6.5;
-  ctx.strokeText(yearStr, 24, 46);
-  ctx.fillStyle = text;
-  ctx.fillText(yearStr, 24, 46);
-  const yearW = ctx.measureText(yearStr).width;
-  ctx.font = '700 15px system-ui, sans-serif';
-  ctx.lineWidth = 4.5;
-  ctx.strokeText(restDateStr, 24 + yearW + 9, 45);
-  ctx.fillStyle = dark ? '#cfd4dc' : '#374151';
-  ctx.fillText(restDateStr, 24 + yearW + 9, 45);
-  ctx.font = '600 12px system-ui, sans-serif';
-  ctx.lineWidth = 4;
-  const counters = `${openStationCount} station${openStationCount === 1 ? '' : 's'} · ${activeLineCount} line${activeLineCount === 1 ? '' : 's'} in service`;
-  ctx.strokeText(counters, 25, 65);
-  ctx.fillStyle = textSub;
-  ctx.fillText(counters, 25, 65);
-  ctx.restore();
-
-  // ---- 9. Line legend (all lines, never truncated; optional background box) ----
+  // ---- 8c. Line legend (plain / card / discs) ----
   if (o.showLegend && legendRows.length) {
-    const hasBg = o.showLegendBg !== false;
-    const pad = 8;
-    const headerH = 12;
-    const baseRowH = 22;
-    const colGap = 8;
-    const maxHeight = Math.max(90, h - 20);
-    // Every line must be visible. If the list is too tall for one column, add columns
-    // and only then compact the rows; "+N more" is never used.
+    const scale = clampNum(design.legendScale, 0.4, 2.5);
+    const titlePx = Math.max(8, Math.round(HU * 0.0175 * scale));
+    const namePx = Math.max(8, Math.round(HU * 0.0185 * scale));
+    const rowH = Math.max(11, Math.round(namePx * 1.62));
+    const style = design.legendStyle;
+    const discR = style === 'discs'
+      ? Math.max(3, Math.min(rowH * 0.46, HU * 0.0118 * scale))
+      : Math.max(3, Math.min(rowH * 0.44, HU * 0.0082 * scale));
+    const entries = legendRows.map((row) => {
+      const id = lineIdentityAt(row.line, simT);
+      return {
+        label: row.lineClosed ? CLOSED_GREY : row.line.bg,
+        fg: row.line.fg,
+        name: id.displayName,
+        badge: id.label,
+        closed: row.lineClosed,
+        counts: row.lineClosed ? 'closed' : `${row.openCount} st.`,
+      };
+    });
+    const titleText = design.legendTitle.trim();
+    const pad = Math.round(namePx * 0.75);
+    const itemGap = Math.round(namePx * 0.55);
+    const discCol = Math.round(discR * 2 + itemGap);
+    ctx.font = fontOf(design, 700, namePx);
+    // 6% slack absorbs differences between measureText and fillText across font fallbacks.
+    const nameW = Math.max(...entries.map((e) => ctx.measureText(e.name).width), 20) * 1.06 + 2;
+    ctx.font = fontOf(design, 600, Math.max(7, Math.round(namePx * 0.78)));
+    const countW = design.legendCounts && style !== 'discs'
+      ? Math.max(...entries.map((e) => ctx.measureText(e.counts).width)) + itemGap
+      : 0;
+    const titleH = titleText && style !== 'discs' ? Math.round(titlePx * 1.9) : 0;
+    const cardPad = style === 'card' ? pad : 0;
+    const availH = Math.max(60, h - padOuter * 2);
     let cols = 1;
-    let perCol = legendRows.length;
-    let rowH = baseRowH;
+    let perCol = entries.length;
     for (let c = 1; c <= 4; c++) {
-      const candidatePerCol = Math.ceil(legendRows.length / c);
-      const needed = pad * 2 + headerH + candidatePerCol * baseRowH;
-      perCol = candidatePerCol;
-      if (needed <= maxHeight) { cols = c; rowH = baseRowH; break; }
-      if (c === 4) {
-        cols = 4;
-        rowH = Math.max(12, Math.min(baseRowH, Math.floor((maxHeight - pad * 2 - headerH) / perCol)));
-      }
+      perCol = Math.ceil(entries.length / c);
+      if (perCol * rowH + titleH + cardPad * 2 <= availH) { cols = c; break; }
+      if (c === 4) cols = 4;
     }
-    // Keep the panel inside the canvas on narrow renders.
-    const maxColsByWidth = Math.max(1, Math.floor((w - 24 + colGap) / (130 + colGap)));
-    if (cols > maxColsByWidth) {
-      cols = maxColsByWidth;
-      perCol = Math.ceil(legendRows.length / cols);
-      rowH = Math.max(11, Math.min(baseRowH, Math.floor((maxHeight - pad * 2 - headerH) / perCol)));
+    perCol = Math.ceil(entries.length / cols);
+    let itemW = style === 'discs' ? Math.round(discR * 2.2) : discCol + nameW + countW;
+    let nameColW = nameW;
+    // Long network names must not push the legend off the frame.
+    const maxLegendW = Math.max(80, w - padOuter * 2);
+    let width = cols * itemW + (cols - 1) * itemGap + cardPad * 2;
+    if (width > maxLegendW && style !== 'discs') {
+      const allowedItemW = Math.max(36, (maxLegendW - cardPad * 2 - (cols - 1) * itemGap) / cols);
+      nameColW = Math.max(20, allowedItemW - discCol - countW);
+      itemW = discCol + nameColW + countW;
+      width = cols * itemW + (cols - 1) * itemGap + cardPad * 2;
     }
-    const colWidth = Math.max(104, Math.min(196, Math.floor((w - 24 - (cols - 1) * colGap) / cols)));
-    const width = cols * colWidth + (cols - 1) * colGap;
-    const height = pad * 2 + headerH + Math.min(perCol, legendRows.length) * rowH;
-    const x = Math.max(8, w - width - 12);
-    const y = 10;
-    const haloCol = dark ? 'rgba(20, 22, 25, 0.92)' : 'rgba(255, 255, 255, 0.95)';
-    ctx.save();
-    ctx.lineJoin = 'round';
-    if (hasBg) {
-      roundRect(ctx, x, y, width, height, 8);
+    const height = titleH + perCol * rowH + cardPad * 2;
+    const rect = reserve(design.legendAnchor, width, height);
+    const drawCard = style === 'card';
+    const haloW = design.nameHalo > 0 ? Math.max(1.5, namePx * 0.26) : 0;
+    if (drawCard) {
+      roundRect(ctx, rect.x, rect.y, rect.w, rect.h, Math.round(HU * 0.007));
       ctx.fillStyle = dark ? 'rgba(22, 25, 30, 0.86)' : 'rgba(255, 255, 255, 0.9)';
       ctx.fill();
       ctx.lineWidth = 1;
-      ctx.strokeStyle = dark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.1)';
+      ctx.strokeStyle = dark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.08)';
       ctx.stroke();
     }
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
-    ctx.font = '700 8px system-ui, sans-serif';
-    if (!hasBg) {
-      ctx.strokeStyle = haloCol;
-      ctx.lineWidth = 3.2;
-      ctx.strokeText('LINES', x + pad, y + pad + 6);
+    if (titleH) {
+      haloText(ctx, titleText, rect.x + cardPad, rect.y + cardPad + titlePx, {
+        font: fontOf(design, 600, titlePx),
+        fill: dark ? '#cfd4dc' : '#4b5563',
+        halo: haloCol,
+        haloWidth: drawCard ? 0 : haloW,
+      });
     }
-    ctx.fillStyle = textSub;
-    ctx.fillText('LINES', x + pad, y + pad + 6);
-    const compact = rowH < 17;
-    legendRows.forEach((row, i) => {
+    entries.forEach((entry, i) => {
       const col = Math.floor(i / perCol);
-      const rowInCol = i - col * perCol;
-      const cx = x + col * (colWidth + colGap);
-      const ry = y + pad + headerH + rowInCol * rowH;
-      const id = lineIdentityAt(row.line, simT);
-      const bx = cx + pad + 6;
-      const by = ry + rowH / 2;
-      const br = Math.min(6.5, Math.max(4, rowH / 2 - 1));
-      ctx.globalAlpha = row.lineClosed ? 0.55 : 1;
+      const row = i - col * perCol;
+      const cx = rect.x + cardPad + col * (itemW + itemGap);
+      const cy = rect.y + cardPad + titleH + row * rowH + rowH / 2;
+      ctx.save();
+      ctx.globalAlpha = entry.closed ? 0.6 : 1;
       ctx.beginPath();
-      ctx.arc(bx, by, br, 0, Math.PI * 2);
-      if (!hasBg) {
+      ctx.arc(cx + discR, cy, discR, 0, Math.PI * 2);
+      if (!drawCard) {
         ctx.strokeStyle = haloCol;
-        ctx.lineWidth = 2.2;
+        ctx.lineWidth = Math.max(1.5, discR * 0.3);
         ctx.stroke();
       }
-      ctx.fillStyle = row.lineClosed ? CLOSED_GREY : row.line.bg;
+      ctx.fillStyle = entry.label;
       ctx.fill();
-      ctx.font = `700 ${rowH < 15 ? 6 : 7}px system-ui, sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = row.lineClosed ? '#fff' : row.line.fg;
-      ctx.fillText(truncate(ctx, id.label, 12), bx, by + 0.5);
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'alphabetic';
-      const tx = cx + pad + 18;
-      const maxW = colWidth - pad * 2 - 20;
-      ctx.font = '700 9.5px system-ui, sans-serif';
-      const nameStr = truncate(ctx, id.displayName, maxW);
-      const nameY = compact ? ry + rowH / 2 + 3.5 : ry + rowH / 2 - 1.5;
-      if (!hasBg) {
-        ctx.strokeStyle = haloCol;
-        ctx.lineWidth = 3.5;
-        ctx.strokeText(nameStr, tx, nameY);
+      if (style === 'discs' || discR >= 6) {
+        ctx.font = fontOf(design, 800, Math.round(discR * 1.05));
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = entry.fg;
+        ctx.fillText(entry.badge, cx + discR, cy + 0.5);
       }
-      ctx.fillStyle = row.lineClosed ? CLOSED_GREY : text;
-      ctx.fillText(nameStr, tx, nameY);
-      if (!compact) {
-        ctx.font = '500 8px system-ui, sans-serif';
-        const closedTrackText = row.closedTracks ? ` | ${row.closedTracks} closed` : '';
-        const stats = truncate(
-          ctx,
-          row.lineClosed
-            ? `closed · ${row.openCount + row.closedCount} st.`
-            : `${row.openCount} st.${row.closedCount ? ` · ${row.closedCount} closed` : ''}${closedTrackText}`,
-          maxW,
-        );
-        if (!hasBg) {
-          ctx.strokeStyle = haloCol;
-          ctx.lineWidth = 3;
-          ctx.strokeText(stats, tx, ry + rowH / 2 + 7.5);
+      if (style !== 'discs') {
+        ctx.font = fontOf(design, 700, namePx);
+        haloText(ctx, truncate(ctx, entry.name, nameColW), cx + discCol, cy, {
+          font: fontOf(design, 700, namePx),
+          fill: entry.closed ? CLOSED_GREY : text,
+          halo: haloCol,
+          haloWidth: drawCard ? 0 : haloW,
+          baseline: 'middle',
+        });
+        if (countW) {
+          haloText(ctx, entry.counts, cx + discCol + nameColW + itemGap, cy, {
+            font: fontOf(design, 600, Math.max(7, Math.round(namePx * 0.78))),
+            fill: textSub,
+            halo: haloCol,
+            haloWidth: drawCard ? 0 : Math.max(1, haloW * 0.7),
+            baseline: 'middle',
+          });
         }
-        ctx.fillStyle = textSub;
-        ctx.fillText(stats, tx, ry + rowH / 2 + 7.5);
       }
-      ctx.globalAlpha = 1;
+      ctx.restore();
     });
+  }
+
+  // ---- 8d. Statistics panel (stations & track length per network / line) ----
+  if (design.showStats) {
+    const stats: NetworkStats = computeNetworkStats(state, simT, design.statsMode);
+    if (stats.rows.length) {
+      const scale = clampNum(design.statsScale, 0.4, 2.5);
+      const labelPx = Math.max(8, Math.round(HU * 0.0165 * scale));
+      const headPx = Math.max(8, Math.round(HU * 0.0142 * scale));
+      const rowH = Math.round(labelPx * 1.85);
+      const headerH = design.statsShowHeader ? Math.round(headPx * 2.1) : 0;
+      const cardPad = Math.round(HU * 0.0105 * scale);
+      const colGap = Math.round(HU * 0.012 * scale);
+      const imperial = design.statsUnits === 'imperial';
+      const lengthLabel = imperial ? 'Length (mi)' : 'Length (km)';
+      const toLength = (km: number) => (imperial ? km * 0.621371 : km);
+      const numberFont = fontOf(design, 700, labelPx);
+      const labelFont = fontOf(design, 600, labelPx);
+      ctx.font = labelFont;
+      const labelW = Math.min(
+        Math.max(...stats.rows.map((r) => ctx.measureText(r.label).width), 24),
+        Math.max(48, w * 0.3),
+      );
+      ctx.font = numberFont;
+      const stationW = Math.max(...stats.rows.map((r) => ctx.measureText(String(r.stations)).width), 18);
+      const lengthW = Math.max(...stats.rows.map((r) => ctx.measureText(formatKm(toLength(r.km))).width), 26);
+      ctx.font = fontOf(design, 600, headPx);
+      const headStationsW = ctx.measureText('Stations').width;
+      const headLengthW = ctx.measureText(lengthLabel).width;
+      const width = cardPad * 2 + labelW + colGap + Math.max(stationW, headStationsW) + colGap + Math.max(lengthW, headLengthW);
+      const height = cardPad * 2 + headerH + stats.rows.length * rowH;
+      const rect = reserve(design.statsAnchor, width, height);
+      roundRect(ctx, rect.x, rect.y, rect.w, rect.h, Math.round(HU * 0.009));
+      ctx.fillStyle = dark ? 'rgba(22, 25, 30, 0.9)' : 'rgba(255, 255, 255, 0.94)';
+      ctx.fill();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = dark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.07)';
+      ctx.stroke();
+      const leftX = rect.x + cardPad;
+      const stationsX = leftX + labelW + colGap + Math.max(stationW, headStationsW);
+      const lengthX = rect.x + rect.w - cardPad;
+      let y = rect.y + cardPad;
+      if (design.statsShowHeader) {
+        haloText(ctx, 'Stations', stationsX, y + headPx * 1.15, {
+          font: fontOf(design, 600, headPx), fill: textSub, halo: haloCol, haloWidth: 0, align: 'right',
+        });
+        haloText(ctx, lengthLabel, lengthX, y + headPx * 1.15, {
+          font: fontOf(design, 600, headPx), fill: textSub, halo: haloCol, haloWidth: 0, align: 'right',
+        });
+        y += headerH;
+      }
+      stats.rows.forEach((row, i) => {
+        const cy = y + i * rowH + rowH * 0.62;
+        haloText(ctx, truncate(ctx, row.label, labelW), leftX, cy, {
+          font: labelFont, fill: text, halo: haloCol, haloWidth: 0,
+        });
+        haloText(ctx, String(row.stations), stationsX, cy, {
+          font: numberFont, fill: text, halo: haloCol, haloWidth: 0, align: 'right',
+        });
+        haloText(ctx, formatKm(toLength(row.km)), lengthX, cy, {
+          font: numberFont, fill: text, halo: haloCol, haloWidth: 0, align: 'right',
+        });
+      });
+    }
+  }
+
+  // ---- 8e. Minimap inset with the current viewport ----
+  if (design.showInset) {
+    const iw = Math.round(clampNum(w * clampNum(design.insetWidth, 0.1, 0.45), 100, Math.max(120, w * 0.5)));
+    const ih = Math.round(iw * 0.68);
+    const rect = reserve(design.insetAnchor, iw, ih);
+    const radius = Math.round(Math.min(HU * 0.008, ih * 0.06));
+    ctx.save();
+    roundRect(ctx, rect.x, rect.y, rect.w, rect.h, radius);
+    ctx.fillStyle = dark ? '#14171c' : '#ffffff';
+    ctx.fill();
+    ctx.lineWidth = Math.max(1, 1.4 * u);
+    ctx.strokeStyle = dark ? 'rgba(255,255,255,0.18)' : 'rgba(0,0,0,0.16)';
+    ctx.stroke();
+    ctx.clip();
+    const mini = minimapLines(state, simT);
+    const b = boundsOfPoints(allPoints(state));
+    if (b) {
+      const z = fitZoom(b, iw - 10, ih - 10, 6);
+      const mid = boundsCenter(b);
+      const pc = projectLL([mid[0], mid[1]], z);
+      const toMini = (ll: LatLng) => {
+        const p = projectLL(ll, z);
+        return { x: rect.x + rect.w / 2 + (p.x - pc.x), y: rect.y + rect.h / 2 + (p.y - pc.y) };
+      };
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      mini.forEach(({ color, pts }) => {
+        if (pts.length < 2) return;
+        ctx.beginPath();
+        pts.forEach((ll, i) => {
+          const p = toMini(ll);
+          if (i) ctx.lineTo(p.x, p.y);
+          else ctx.moveTo(p.x, p.y);
+        });
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = 0.92;
+        ctx.lineWidth = Math.max(1, 1.25 * u);
+        ctx.stroke();
+      });
+      ctx.globalAlpha = 1;
+      if (design.insetShowViewport) {
+        const vc = projectLL([view.lat, view.lng], z);
+        const hw = (w / 2) / Math.pow(2, view.zoom - z);
+        const hh = (h / 2) / Math.pow(2, view.zoom - z);
+        const cx = rect.x + rect.w / 2 + (vc.x - pc.x);
+        const cy = rect.y + rect.h / 2 + (vc.y - pc.y);
+        const vw = Math.min(iw * 4, Math.max(6, hw * 2));
+        const vh = Math.min(ih * 4, Math.max(6, hh * 2));
+        ctx.strokeStyle = dark ? 'rgba(255,255,255,0.92)' : 'rgba(24, 27, 33, 0.85)';
+        ctx.lineWidth = Math.max(1, 1.6 * u);
+        const x0 = Math.max(rect.x, cx - vw / 2);
+        const y0 = Math.max(rect.y, cy - vh / 2);
+        const x1 = Math.min(rect.x + rect.w, cx + vw / 2);
+        const y1 = Math.min(rect.y + rect.h, cy + vh / 2);
+        if (x1 > x0 && y1 > y0) {
+          ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+          ctx.fillStyle = dark ? 'rgba(255,255,255,0.10)' : 'rgba(24, 27, 33, 0.08)';
+          ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+        }
+      }
+    }
     ctx.restore();
   }
 
-  if (o.showMapBg) drawOsmAttribution(ctx, w, h, dark);
+  // ---- 8f. Scale bar ----
+  if (design.showScaleBar) {
+    const scale = clampNum(design.scaleScale, 0.4, 2.5);
+    const imperial = design.scaleUnits === 'imperial';
+    const mpp = (156543.03392 * Math.cos((view.lat * Math.PI) / 180)) / Math.pow(2, view.zoom);
+    const targetPx = Math.max(40, w * 0.11 * scale);
+    const metricSteps = [25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000, 10_000, 20_000, 25_000, 50_000, 100_000, 200_000];
+    const imperialSteps = [25, 50, 100, 200, 400, 800, 1609.344, 3218.688, 8046.72, 16_093.44, 32_186.88, 80_467.2, 160_934.4].map((m) => m);
+    const steps = imperial ? imperialSteps : metricSteps;
+    let dist = steps[0];
+    for (const step of steps) {
+      if (step / mpp <= targetPx) dist = step;
+      else break;
+    }
+    const barPx = Math.max(28, dist / mpp);
+    const labelPx = Math.max(7, Math.round(HU * 0.0145 * scale));
+    const fmtDist = (meters: number) => {
+      if (imperial) {
+        const feet = meters * 3.280839895;
+        if (meters >= 1609.344) return `${+(meters / 1609.344).toFixed(1)} mi`;
+        return `${Math.round(feet)} ft`;
+      }
+      return meters >= 1000 ? `${+(meters / 1000).toFixed(meters % 1000 === 0 ? 0 : 1)} km` : `${Math.round(meters)} m`;
+    };
+    const barH = Math.max(2, Math.round(HU * 0.0032));
+    const blockH = Math.round(labelPx * 1.6 + barH + HU * 0.008);
+    const rect = reserve(design.scaleAnchor, Math.round(barPx) + 4, blockH);
+    const baseY = rect.y + rect.h;
+    ctx.save();
+    ctx.strokeStyle = dark ? 'rgba(255,255,255,0.92)' : 'rgba(17, 19, 24, 0.85)';
+    ctx.lineWidth = barH;
+    ctx.lineCap = 'butt';
+    ctx.beginPath();
+    ctx.moveTo(rect.x, baseY);
+    ctx.lineTo(rect.x + barPx, baseY);
+    ctx.stroke();
+    ctx.lineWidth = Math.max(1, 1.2 * u);
+    [0, 0.5, 1].forEach((f) => {
+      const x = rect.x + barPx * f;
+      ctx.beginPath();
+      ctx.moveTo(x, baseY);
+      ctx.lineTo(x, baseY - barH * 1.6);
+      ctx.stroke();
+    });
+    const haloW = design.nameHalo > 0 ? Math.max(1.5, labelPx * 0.22) : 0;
+    ctx.font = fontOf(design, 700, labelPx);
+    const totalLabel = fmtDist(dist);
+    const halfLabel = fmtDist(dist / 2);
+    const totalW = ctx.measureText(totalLabel).width;
+    const halfW = ctx.measureText(halfLabel).width;
+    haloText(ctx, totalLabel, rect.x, baseY - barH * 2.2, {
+      font: fontOf(design, 700, labelPx), fill: text, halo: haloCol, haloWidth: haloW,
+    });
+    // The half-distance label is only drawn when it cannot run into the total label.
+    if (barPx / 2 - halfW / 2 > totalW + labelPx * 0.6) {
+      haloText(ctx, halfLabel, rect.x + barPx / 2, baseY - barH * 2.2, {
+        font: fontOf(design, 700, labelPx), fill: text, halo: haloCol, haloWidth: haloW, align: 'center',
+      });
+    }
+    ctx.restore();
+  }
+
+  if (o.showMapBg && design.showAttribution && !o.noCredit) drawBasemapCredit(ctx, w, h, design, dark);
 }

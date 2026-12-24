@@ -23,9 +23,10 @@ const STEPS: Step[] = [
     emoji: '🎨',
     title: 'Player settings (press S)',
     points: [
-      <>In the player press <b>S</b> (or the <b>⚙️ Settings</b> button) to open the settings window with three tabs.</>,
-      <><b>Screen</b>: show/hide the <b>map background</b>, <b>station names</b>, the compact <b>legend</b>, the <b>line numbers</b> and the spreading <b>station ripple</b> around new or changing stations; global <b>station size</b>, <b>line thickness</b> and <b>name size</b> (0.5×–2.5×); <b>camera on openings</b> — follow the running opening point or show the whole new section; and separate speeds for <b>drawing new track</b> and the <b>whole animation</b>. Everything is saved inside the project JSON.</>,
-      <><b>Video</b>: format (<b>MP4</b>/<b>WebM</b>), quality (<b>1080p / 720p / 480p</b>), frame rate (<b>30/60 fps</b>) and bitrate. Higher settings give a sharper but larger file.</>,
+      <>In the player press <b>S</b> (or the <b>⚙️ Settings</b> button) to open the settings window with four tabs.</>,
+      <><b>Design</b>: one block of settings per element of the animation — <b>basemap</b> (pale Esri Light Gray, dark or OSM — no API key — with opacity, colour, brightness and veil), <b>stations</b> (ring colour, ring thickness, interchange marker, name halo, label density), the big <b>year counter</b> and <b>date</b>, the bold bottom <b>caption</b>, the <b>legend</b> (plain, card or badges; any corner), the <b>statistics panel</b> with stations and track length, the <b>minimap inset</b>, the <b>scale bar</b> and an optional <b>frame</b> around the map. Every element can be switched off or moved to any corner; overlapping elements stack automatically.</>,
+      <><b>Animation</b>: <b>camera on openings</b> — follow the running opening point or show the whole new section; separate speeds for <b>drawing new track</b> and the <b>whole animation</b>. Everything is saved inside the project JSON.</>,
+      <><b>Video</b>: format (<b>MP4</b>/<b>WebM</b>), frame shape (<b>16:9</b>, <b>9:16</b> for Shorts, <b>1:1</b> or the preview's own shape), resolution (<b>480p–4K</b>), frame rate (<b>30/60 fps</b>) and bitrate. The scene is rendered natively at the chosen size — never scaled up from the preview window — and while recording the preview shows exactly the frame that is written to the file.</>,
       <><b>Sound</b>: enable sound, pick generated background music (<b>Ambient / Pulse / Curious</b>) with its own volume, and switch on <b>sound effects</b> for events (openings chime, closures thud, realignments sweep). The soundtrack is mixed into the recorded video.</>,
     ],
     tip: 'Browsers allow sound only after a click or key press — open the player and press Play.',

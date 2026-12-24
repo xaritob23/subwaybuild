@@ -16,4 +16,13 @@ export default defineConfig({
       "@": path.resolve(__dirname, "src"),
     },
   },
+  // Bind to all interfaces and accept the sandbox preview host.
+  server: {
+    host: "0.0.0.0",
+    port: 5173,
+    allowedHosts: true,
+    // Published single-file builds are copies of dist and must not trigger page reloads.
+    watch: { ignored: ["**/docs/**", "**/dist/**", "**/standalone.html"] },
+  },
+  preview: { host: "0.0.0.0", allowedHosts: true },
 });

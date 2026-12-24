@@ -169,6 +169,11 @@ export interface Line extends ClosureDates {
   openDate: string | null;
   sectionClosures?: SectionClosure[];
   description?: string;
+  /**
+   * Optional network/system this line belongs to (e.g. "Underground", "DLR", "Overground").
+   * The statistics panel groups lines by it.
+   */
+  network?: string;
   circular: boolean;
   smooth: boolean;
   nodes: LineNode[];
@@ -191,6 +196,166 @@ export interface CustomMusicTrack {
   dataUrl: string;
 }
 
+/** Corner an overlay element is anchored to. */
+export type Corner = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+
+export type DesignFont = 'sans' | 'condensed' | 'serif' | 'mono';
+export type DesignPalette = 'light' | 'dark' | 'auto';
+export type StationRingSource = 'line' | 'ink' | 'white';
+export type InterchangeStyle = 'double' | 'single' | 'disc';
+export type LabelDensity = 'auto' | 'all' | 'major';
+export type LegendStyle = 'plain' | 'card' | 'discs';
+export type StatsMode = 'total' | 'byNetwork' | 'byLine';
+export type DateStyle = 'short' | 'long' | 'numeric';
+export type FrameStyle = 'none' | 'solid';
+export type ScaleUnits = 'metric' | 'imperial';
+
+/**
+ * The "animation design": one block of settings per element drawn on top of the map.
+ * Everything here is shared by the live preview, the PNG snapshot and the video export,
+ * so the recorded file always matches what you see.
+ */
+export interface DesignSettings {
+  /** Light / dark / follow the editor theme. */
+  palette: DesignPalette;
+  /** Overlay font family. */
+  font: DesignFont;
+  /* ---- basemap ---- */
+  basemap: string;
+  /** 0..1 tile layer opacity. */
+  mapOpacity: number;
+  /** 0..1.6 colour saturation of the tiles (1 = untouched). */
+  mapSaturation: number;
+  /** 0.6..1.4 brightness of the tiles. */
+  mapBrightness: number;
+  /** White (light palette) / black (dark palette) veil over the map, 0..0.7. */
+  mapVeil: number;
+  /** Small basemap credit (Esri / OpenStreetMap) at the bottom of the frame. */
+  showAttribution: boolean;
+  /* ---- stations & labels ---- */
+  stationRing: StationRingSource;
+  /** Ring thickness multiplier for station markers. */
+  stationRingWidth: number;
+  interchange: InterchangeStyle;
+  /** Halo width behind station names, 0..2 (0 = no halo). */
+  nameHalo: number;
+  /** Which station names are kept when labels would overlap. */
+  labelDensity: LabelDensity;
+  /** Draw the line's number as plain digits above the track. */
+  showLineNumbers: boolean;
+  /** Expanding rings around stations that open, rename or relocate. */
+  showStationRipple: boolean;
+  /* ---- year + date counter ---- */
+  showYear: boolean;
+  yearAnchor: Corner;
+  yearScale: number;
+  showDate: boolean;
+  dateStyle: DateStyle;
+  /** 'below' = date under the year, 'inline' = next to it. */
+  dateLayout: 'below' | 'inline';
+  /** "12 stations · 3 lines in service" under the date. */
+  showCounters: boolean;
+  /** Big text colour (light palette). */
+  inkColor: string;
+  /* ---- caption ---- */
+  showCaption: boolean;
+  captionAnchor: Corner;
+  captionScale: number;
+  /** Fraction of the canvas width the caption may use (0.2..1). */
+  captionWidth: number;
+  captionUppercase: boolean;
+  /* ---- legend ---- */
+  legendStyle: LegendStyle;
+  legendAnchor: Corner;
+  legendScale: number;
+  legendTitle: string;
+  legendCounts: boolean;
+  /* ---- statistics panel ---- */
+  showStats: boolean;
+  statsMode: StatsMode;
+  statsAnchor: Corner;
+  statsScale: number;
+  statsShowHeader: boolean;
+  statsUnits: ScaleUnits;
+  /* ---- minimap inset ---- */
+  showInset: boolean;
+  insetAnchor: Corner;
+  /** Width as a fraction of the canvas width (0.1..0.4). */
+  insetWidth: number;
+  insetShowViewport: boolean;
+  /* ---- scale bar ---- */
+  showScaleBar: boolean;
+  scaleAnchor: Corner;
+  scaleScale: number;
+  scaleUnits: ScaleUnits;
+  /* ---- video frame ---- */
+  frameStyle: FrameStyle;
+  frameColor: string;
+  /** Padding in % of the canvas height (0..12). */
+  framePadding: number;
+  /** Corner radius of the map area inside the frame, px at 1080p (0..48). */
+  frameRadius: number;
+}
+
+export const DEFAULT_DESIGN_SETTINGS: DesignSettings = {
+  palette: 'light',
+  font: 'sans',
+  basemap: 'esri-light',
+  mapOpacity: 1,
+  mapSaturation: 0.75,
+  mapBrightness: 1.03,
+  mapVeil: 0.2,
+  showAttribution: true,
+  stationRing: 'line',
+  stationRingWidth: 1,
+  interchange: 'double',
+  nameHalo: 1,
+  labelDensity: 'auto',
+  showLineNumbers: true,
+  showStationRipple: true,
+  showYear: true,
+  yearAnchor: 'bottom-left',
+  yearScale: 1,
+  showDate: true,
+  dateStyle: 'short',
+  dateLayout: 'below',
+  showCounters: false,
+  inkColor: '#111318',
+  showCaption: true,
+  captionAnchor: 'bottom-left',
+  captionScale: 1,
+  captionWidth: 0.66,
+  captionUppercase: false,
+  legendStyle: 'plain',
+  legendAnchor: 'top-right',
+  legendScale: 1,
+  legendTitle: 'Lines',
+  legendCounts: false,
+  showStats: true,
+  statsMode: 'byNetwork',
+  statsAnchor: 'bottom-right',
+  statsScale: 1,
+  statsShowHeader: true,
+  statsUnits: 'metric',
+  showInset: false,
+  insetAnchor: 'top-right',
+  insetWidth: 0.22,
+  insetShowViewport: true,
+  showScaleBar: false,
+  scaleAnchor: 'bottom-left',
+  scaleScale: 1,
+  scaleUnits: 'metric',
+  frameStyle: 'none',
+  frameColor: '#17191d',
+  framePadding: 0,
+  frameRadius: 0,
+};
+
+/** Output resolutions offered in the Video tab. */
+export type VideoQuality = '4k' | '1440p' | '1080p' | '720p' | '480p';
+/** Frame shape of the exported file. 'source' keeps the preview's aspect ratio. */
+export type VideoAspect = '16:9' | '9:16' | '1:1' | 'source';
+
 /** Player settings: appearance of the animation, what is shown, and how video/audio are exported. */
 export interface PlayerSettings {
   /** Multiplier for station markers (1 = default size). */
@@ -204,10 +369,6 @@ export interface PlayerSettings {
   showLegend: boolean;
   /** Translucent card behind the line legend; off = text & badges directly on the map. */
   showLegendBg: boolean;
-  /** Line number drawn as plain digits above the track. */
-  showLineNumbers: boolean;
-  /** Expanding rings around stations that open, rename or relocate. */
-  showStationRipple: boolean;
   /**
    * Camera on beats where track opens: 'follow' travels with the running opening point,
    * 'frame' shows the whole new section at once.
@@ -215,11 +376,17 @@ export interface PlayerSettings {
   cameraMode: 'follow' | 'frame';
   /** Animation playback speed multiplier (1 = normal). Custom values allowed. */
   playbackSpeed: number;
+  /** Record video at the timeline's own 1× pace, ignoring the preview speed. */
+  recordAtNormalSpeed: boolean;
   /** Speed of opening new track, independent of the overall playback speed. */
   trackGrowthSpeed: number;
+  /** Per-element look of the animation (HUD, legend, basemap, markers…). */
+  design: DesignSettings;
   /** Video output */
   videoFormat: 'mp4' | 'webm';
-  videoQuality: '1080p' | '720p' | '480p';
+  videoQuality: VideoQuality;
+  /** Frame shape of the exported file. */
+  videoAspect: VideoAspect;
   videoFps: 30 | 60;
   videoBitrateKbps: number;
   /** Audio */
@@ -241,13 +408,14 @@ export const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   showNames: true,
   showLegend: true,
   showLegendBg: true,
-  showLineNumbers: true,
-  showStationRipple: true,
+  design: DEFAULT_DESIGN_SETTINGS,
   cameraMode: 'follow',
   playbackSpeed: 1,
+  recordAtNormalSpeed: true,
   trackGrowthSpeed: DEFAULT_TRACK_GROWTH_SPEED,
   videoFormat: 'mp4',
   videoQuality: '1080p',
+  videoAspect: '16:9',
   videoFps: 30,
   videoBitrateKbps: 8000,
   audioEnabled: true,
