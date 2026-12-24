@@ -1,15 +1,53 @@
-export type VideoFormat = 'mp4' | 'webm';
-export type VideoQuality = '1080p' | '720p' | '480p';
+import type { VideoAspect, VideoQuality } from '../types';
 
+export type { VideoQuality } from '../types';
+export type VideoFormat = 'mp4' | 'webm';
+
+/** Height of each offered resolution. The width follows the chosen aspect ratio. */
+export const VIDEO_QUALITY_HEIGHTS: Record<VideoQuality, number> = {
+  '4k': 2160,
+  '1440p': 1440,
+  '1080p': 1080,
+  '720p': 720,
+  '480p': 480,
+};
+
+/** 16:9 sizes, kept for previews/labels. */
 export const VIDEO_QUALITY_SIZES: Record<VideoQuality, { w: number; h: number }> = {
+  '4k': { w: 3840, h: 2160 },
+  '1440p': { w: 2560, h: 1440 },
   '1080p': { w: 1920, h: 1080 },
   '720p': { w: 1280, h: 720 },
   '480p': { w: 854, h: 480 },
 };
 
+/**
+ * Exact pixel size of the exported file for a resolution + frame shape.
+ * The video renderer draws at this size natively, so the file is never an upscale
+ * of the preview window.
+ */
+export function videoFrameSize(
+  quality: VideoQuality,
+  aspect: VideoAspect,
+  sourceW = 16,
+  sourceH = 9,
+): { w: number; h: number } {
+  const height = VIDEO_QUALITY_HEIGHTS[quality] ?? 1080;
+  const ratio =
+    aspect === '9:16' ? 9 / 16
+      : aspect === '1:1' ? 1
+        : aspect === '16:9' ? 16 / 9
+          : Math.max(0.25, Math.min(4, (sourceW || 16) / Math.max(1, sourceH || 9)));
+  const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
+  // 'Preview' keeps the preview shape at the chosen height; the fixed shapes keep their short side.
+  if (aspect === 'source' || ratio >= 1) return { w: even(height * ratio), h: even(height) };
+  return { w: even(height), h: even(height / ratio) };
+}
+
 export interface VideoOptions {
   format: VideoFormat;
-  quality: VideoQuality;
+  /** Exact output size in pixels. */
+  target: { w: number; h: number };
   fps: 30 | 60;
   bitrateKbps: number;
   /** optional audio track mixed into the recording */
@@ -87,7 +125,7 @@ type ExportResult = { file: Blob } | { error: string };
  * chosen resolution (so the video keeps its size even if the preview window is resized).
  */
 export function recordCanvas(source: HTMLCanvasElement, opts: VideoOptions, onFinish: (r: ExportResult) => void): VideoSession {
-  const { format, quality, fps, bitrateKbps, audioStream } = opts;
+  const { format, target, fps, bitrateKbps, audioStream } = opts;
   const liveAudioTracks = audioStream ? audioStream.getAudioTracks().filter((t) => t.readyState === 'live') : [];
   const hasAudio = liveAudioTracks.length > 0;
 
@@ -122,19 +160,9 @@ export function recordCanvas(source: HTMLCanvasElement, opts: VideoOptions, onFi
     throw new Error(`${format.toUpperCase()} recording is not supported in this browser. Try the other format.`);
   }
 
-  const target = VIDEO_QUALITY_SIZES[quality];
-  // Keep the preview's aspect ratio inside the target frame (letterbox if needed).
-  const aspect = source.width / Math.max(1, source.height);
-  let outW = target.w;
-  let outH = target.h;
-  if (aspect < target.w / target.h) {
-    outW = Math.floor((target.h * aspect) / 2) * 2;
-  } else {
-    outH = Math.floor((target.w / aspect) / 2) * 2;
-  }
   const output = document.createElement('canvas');
-  output.width = Math.max(2, outW);
-  output.height = Math.max(2, outH);
+  output.width = Math.max(2, Math.round(target.w / 2) * 2);
+  output.height = Math.max(2, Math.round(target.h / 2) * 2);
   const ctx = output.getContext('2d', { alpha: false });
   if (!ctx) throw new Error('Could not allocate the recording canvas.');
   const frameMs = Math.round(1000 / fps);

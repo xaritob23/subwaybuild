@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type L from 'leaflet';
-import { DEFAULT_PLAYER_SETTINGS, type PlayerSettings } from './types';
+import {
+  DEFAULT_DESIGN_SETTINGS, DEFAULT_PLAYER_SETTINGS, type DesignSettings, type PlayerSettings,
+} from './types';
 import type {
   AppState, ClosureContinuation, ClosureSegment, LatLng, Line, LineNode, LineRename, MapEvent,
   NetworkClosure, RetiredBranch, Station, StationMove, TimelineNote, Transfer, WPEvent,
@@ -13,12 +15,13 @@ import {
   sortStationRenames, sortWPEvents, stationClosureScope, stepIsoDate, validStationMoves, wrapLatLng,
 } from './geo';
 import type { ClosureDraft } from './editor/ClosureEditor';
-import MapView, { findInsertion, type TilesKey } from './editor/MapView';
+import MapView, { findInsertion, TILES_KEYS, type TilesKey } from './editor/MapView';
 import Panel, { type PanelProps } from './editor/Panel';
 import Playback from './playback/Playback';
 import Timeline from './editor/Timeline';
 import Tutorial, { TUTORIAL_SEEN_KEY } from './Tutorial';
 import { normalizeTrackGrowthSpeed } from './playerSettings';
+import { onBasemapUnavailable, resetBasemapAvailability, resolveBasemapId } from './mapTiles';
 
 const today = () => new Date().toISOString().slice(0, 10);
 /** A date string if it parses as a date, otherwise null (used when loading JSON). */
@@ -41,6 +44,76 @@ function cleanSpeed(v: unknown, fallback: number): number {
   if (!Number.isFinite(n) || n <= 0) return fallback;
   return Math.round(Math.min(10, Math.max(0.1, n)) * 100) / 100;
 }
+/** Merge a loaded (possibly partial / legacy) design block onto the defaults. */
+export function cleanDesign(raw: unknown): DesignSettings {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const d = DEFAULT_DESIGN_SETTINGS;
+  const num = (v: unknown, lo: number, hi: number, fb: number) => {
+    const n = typeof v === 'number' ? v : Number(v);
+    if (!Number.isFinite(n)) return fb;
+    return Math.round(Math.min(hi, Math.max(lo, n)) * 100) / 100;
+  };
+  const bool = (v: unknown, fb: boolean) => (typeof v === 'boolean' ? v : fb);
+  const oneOf = <T extends string>(v: unknown, allowed: readonly T[], fb: T): T =>
+    (typeof v === 'string' && (allowed as readonly string[]).includes(v) ? (v as T) : fb);
+  const color = (v: unknown, fb: string) => (typeof v === 'string' && /^#[0-9a-f]{3,8}$/i.test(v) ? v : fb);
+  const basemap = resolveBasemapId(r.basemap) ?? d.basemap;
+  const corners = ['top-left', 'top-right', 'bottom-left', 'bottom-right'] as const;
+  return {
+    palette: oneOf(r.palette, ['light', 'dark', 'auto'] as const, d.palette),
+    font: oneOf(r.font, ['sans', 'condensed', 'serif', 'mono'] as const, d.font),
+    basemap,
+    mapOpacity: num(r.mapOpacity, 0.05, 1, d.mapOpacity),
+    mapSaturation: num(r.mapSaturation, 0, 1.6, d.mapSaturation),
+    mapBrightness: num(r.mapBrightness, 0.6, 1.6, d.mapBrightness),
+    mapVeil: num(r.mapVeil, 0, 0.75, d.mapVeil),
+    showAttribution: bool(r.showAttribution, d.showAttribution),
+    stationRing: oneOf(r.stationRing, ['line', 'ink', 'white'] as const, d.stationRing),
+    stationRingWidth: num(r.stationRingWidth, 0.3, 3, d.stationRingWidth),
+    interchange: oneOf(r.interchange, ['double', 'single', 'disc'] as const, d.interchange),
+    nameHalo: num(r.nameHalo, 0, 2, d.nameHalo),
+    labelDensity: oneOf(r.labelDensity, ['auto', 'all', 'major'] as const, d.labelDensity),
+    showLineNumbers: bool(r.showLineNumbers, d.showLineNumbers),
+    showStationRipple: bool(r.showStationRipple, d.showStationRipple),
+    showYear: bool(r.showYear, d.showYear),
+    yearAnchor: oneOf(r.yearAnchor, corners, d.yearAnchor),
+    yearScale: num(r.yearScale, 0.3, 2, d.yearScale),
+    showDate: bool(r.showDate, d.showDate),
+    dateStyle: oneOf(r.dateStyle, ['short', 'long', 'numeric'] as const, d.dateStyle),
+    dateLayout: oneOf(r.dateLayout, ['below', 'inline'] as const, d.dateLayout),
+    showCounters: bool(r.showCounters, d.showCounters),
+    inkColor: color(r.inkColor, d.inkColor),
+    showCaption: bool(r.showCaption, d.showCaption),
+    captionAnchor: oneOf(r.captionAnchor, corners, d.captionAnchor),
+    captionScale: num(r.captionScale, 0.3, 2.5, d.captionScale),
+    captionWidth: num(r.captionWidth, 0.2, 1, d.captionWidth),
+    captionUppercase: bool(r.captionUppercase, d.captionUppercase),
+    legendStyle: oneOf(r.legendStyle, ['plain', 'card', 'discs'] as const, d.legendStyle),
+    legendAnchor: oneOf(r.legendAnchor, corners, d.legendAnchor),
+    legendScale: num(r.legendScale, 0.4, 2.5, d.legendScale),
+    legendTitle: typeof r.legendTitle === 'string' ? r.legendTitle.slice(0, 24) : d.legendTitle,
+    legendCounts: bool(r.legendCounts, d.legendCounts),
+    showStats: bool(r.showStats, d.showStats),
+    statsMode: oneOf(r.statsMode, ['total', 'byNetwork', 'byLine'] as const, d.statsMode),
+    statsAnchor: oneOf(r.statsAnchor, corners, d.statsAnchor),
+    statsScale: num(r.statsScale, 0.4, 2.5, d.statsScale),
+    statsShowHeader: bool(r.statsShowHeader, d.statsShowHeader),
+    statsUnits: oneOf(r.statsUnits, ['metric', 'imperial'] as const, d.statsUnits),
+    showInset: bool(r.showInset, d.showInset),
+    insetAnchor: oneOf(r.insetAnchor, corners, d.insetAnchor),
+    insetWidth: num(r.insetWidth, 0.1, 0.45, d.insetWidth),
+    insetShowViewport: bool(r.insetShowViewport, d.insetShowViewport),
+    showScaleBar: bool(r.showScaleBar, d.showScaleBar),
+    scaleAnchor: oneOf(r.scaleAnchor, corners, d.scaleAnchor),
+    scaleScale: num(r.scaleScale, 0.4, 2.5, d.scaleScale),
+    scaleUnits: oneOf(r.scaleUnits, ['metric', 'imperial'] as const, d.scaleUnits),
+    frameStyle: oneOf(r.frameStyle, ['none', 'solid'] as const, d.frameStyle),
+    frameColor: color(r.frameColor, d.frameColor),
+    framePadding: num(r.framePadding, 0, 14, d.framePadding),
+    frameRadius: num(r.frameRadius, 0, 48, d.frameRadius),
+  };
+}
+
 /** Merge a loaded (possibly partial / legacy) settings object onto defaults. */
 function cleanSettings(raw: unknown, legacyAppearance?: unknown): PlayerSettings {
   const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
@@ -67,13 +140,19 @@ function cleanSettings(raw: unknown, legacyAppearance?: unknown): PlayerSettings
     showNames: typeof r.showNames === 'boolean' ? r.showNames : DEFAULT_PLAYER_SETTINGS.showNames,
     showLegend: typeof r.showLegend === 'boolean' ? r.showLegend : DEFAULT_PLAYER_SETTINGS.showLegend,
     showLegendBg: typeof r.showLegendBg === 'boolean' ? r.showLegendBg : DEFAULT_PLAYER_SETTINGS.showLegendBg,
-    showLineNumbers: typeof r.showLineNumbers === 'boolean' ? r.showLineNumbers : DEFAULT_PLAYER_SETTINGS.showLineNumbers,
-    showStationRipple: typeof r.showStationRipple === 'boolean' ? r.showStationRipple : DEFAULT_PLAYER_SETTINGS.showStationRipple,
+    // Legacy flat toggles now live inside the design block; keep old projects working.
+    design: cleanDesign({
+      showLineNumbers: r.showLineNumbers,
+      showStationRipple: r.showStationRipple,
+      ...(typeof r.design === 'object' && r.design ? r.design : {}),
+    }),
     cameraMode: oneOf(r.cameraMode, ['follow', 'frame'] as const, DEFAULT_PLAYER_SETTINGS.cameraMode),
     playbackSpeed: cleanSpeed(r.playbackSpeed, DEFAULT_PLAYER_SETTINGS.playbackSpeed),
+    recordAtNormalSpeed: typeof r.recordAtNormalSpeed === 'boolean' ? r.recordAtNormalSpeed : DEFAULT_PLAYER_SETTINGS.recordAtNormalSpeed,
     trackGrowthSpeed: normalizeTrackGrowthSpeed(r.trackGrowthSpeed),
     videoFormat: oneOf(r.videoFormat, ['mp4', 'webm'] as const, DEFAULT_PLAYER_SETTINGS.videoFormat),
-    videoQuality: oneOf(r.videoQuality, ['1080p', '720p', '480p'] as const, DEFAULT_PLAYER_SETTINGS.videoQuality),
+    videoQuality: oneOf(r.videoQuality, ['4k', '1440p', '1080p', '720p', '480p'] as const, DEFAULT_PLAYER_SETTINGS.videoQuality),
+    videoAspect: oneOf(r.videoAspect, ['16:9', '9:16', '1:1', 'source'] as const, DEFAULT_PLAYER_SETTINGS.videoAspect),
     videoFps: r.videoFps === 60 ? 60 : 30,
     videoBitrateKbps: Number.isFinite(bitrate) && bitrate > 0 ? Math.round(Math.min(40_000, Math.max(500, bitrate))) : DEFAULT_PLAYER_SETTINGS.videoBitrateKbps,
     audioEnabled: typeof r.audioEnabled === 'boolean' ? r.audioEnabled : DEFAULT_PLAYER_SETTINGS.audioEnabled,
@@ -141,7 +220,7 @@ function buildDemoState(): AppState {
     L1: {
       id: 'L1', label: '1', title: 'Line 1 · Kirovskaya',
       renames: [{ id: 'lr_l1_1958', date: '1958-06-01', title: 'Line 1 · Sokolnicheskaya' }],
-      description: 'First line, NE–SW trunk', bg: '#e53935', fg: '#ffffff', openDate: '1935-05-15', circular: false, smooth: true,
+      description: 'First line, NE–SW trunk', network: 'Metro', bg: '#e53935', fg: '#ffffff', openDate: '1935-05-15', circular: false, smooth: true,
       nodes: [
         { type: 'station', id: 's_sok' }, { type: 'station', id: 's_kras' }, { type: 'station', id: 's_kom' },
         { type: 'waypoint', id: 'wp_red_bend', latlng: [55.7668, 37.6462],
@@ -151,7 +230,7 @@ function buildDemoState(): AppState {
       ],
     },
     L2: {
-      id: 'L2', label: '2', title: 'Line 2 · Green', description: 'Wartime extension south', bg: '#2e7d32', fg: '#ffffff',
+      id: 'L2', label: '2', title: 'Line 2 · Green', description: 'Wartime extension south', network: 'Metro', bg: '#2e7d32', fg: '#ffffff',
       openDate: '1938-09-11', circular: false, smooth: true,
       nodes: [
         { type: 'station', id: 's_bel' }, { type: 'station', id: 's_may' }, { type: 'station', id: 's_tver' },
@@ -159,7 +238,7 @@ function buildDemoState(): AppState {
       ],
     },
     L5: {
-      id: 'L5', label: '5', title: 'Line 5 · Circle', description: 'Ring line connecting the radial lines', bg: '#8d5524', fg: '#ffffff',
+      id: 'L5', label: '5', title: 'Line 5 · Circle', description: 'Ring line connecting the radial lines', network: 'Metro', bg: '#8d5524', fg: '#ffffff',
       openDate: '1950-01-01', circular: true, smooth: true,
       nodes: [
         { type: 'station', id: 's_pk' }, { type: 'station', id: 's_pav' }, { type: 'station', id: 's_tag' },
@@ -210,7 +289,7 @@ export default function App() {
   const [autoStepMonths, setAutoStepMonths] = useState<number>(0);
   const [settings, setSettings] = useState<PlayerSettings>(DEFAULT_PLAYER_SETTINGS);
   const [dark, setDark] = useState(false);
-  const [tilesKey, setTilesKey] = useState<TilesKey>('osm');
+  const [tilesKey, setTilesKey] = useState<TilesKey>('esri-light');
   const [mobileOpen, setMobileOpen] = useState(false);
   const [showPlayback, setShowPlayback] = useState(false);
   const [tutorialOpen, setTutorialOpen] = useState<boolean>(() => !tutorialSeen());
@@ -256,6 +335,17 @@ export default function App() {
     window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 2700);
   };
+
+  // If a tile service stops answering (retired basemap, blocking, offline), switch the editor
+  // map to OpenStreetMap instead of leaving an empty background.
+  const tilesKeyRef = useRef(tilesKey);
+  tilesKeyRef.current = tilesKey;
+  useEffect(() => onBasemapUnavailable((failed, fallback) => {
+    if (tilesKeyRef.current !== failed) return;
+    setTilesKey((fallback === 'none' ? 'osm' : fallback) as TilesKey);
+    showToast('That basemap is unavailable — switched to OpenStreetMap');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), []);
 
   // ---------- Lines ----------
   const addLine: PanelProps['onAddLine'] = (def) => {
@@ -1279,7 +1369,7 @@ export default function App() {
         const s = data.settings ?? {};
         if (typeof s.dark === 'boolean') setDark(s.dark);
         else if (s.theme === 'dark' || s.theme === 'light') setDark(s.theme === 'dark');
-        if (s.tilesKey === 'osm' || s.tilesKey === 'carto-dark' || s.tilesKey === 'esri') setTilesKey(s.tilesKey);
+        if (TILES_KEYS.some((t) => t.id === s.tilesKey)) setTilesKey(s.tilesKey as TilesKey);
         if (typeof s.editorDate === 'string') setEditorDate(s.editorDate);
         setRecordMoves(s.recordMoves !== false && s.recordWaypointMoves !== false);
         setSettings(cleanSettings(data.playerSettings, data.appearance));
@@ -1331,11 +1421,9 @@ export default function App() {
         />
 
         <div className="absolute right-3 top-3 z-[750]">
-          <select aria-label="Map tiles" value={tilesKey} onChange={(e) => setTilesKey(e.target.value as TilesKey)}
+          <select aria-label="Map tiles" value={tilesKey} onChange={(e) => { resetBasemapAvailability(); setTilesKey(e.target.value as TilesKey); }}
             className="rounded-md border border-[var(--border)] bg-[var(--panel)] px-2 py-1 text-[11px] font-semibold text-[var(--text)] shadow">
-            <option value="osm">OSM</option>
-            <option value="carto-dark">Carto Dark</option>
-            <option value="esri">Esri Satellite</option>
+            {TILES_KEYS.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
           </select>
         </div>
 

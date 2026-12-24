@@ -422,6 +422,10 @@ export default function Panel(props: PanelProps) {
                     <input className={inputCls + ' mt-0.5'} placeholder="e.g. North–south trunk through the centre" value={activeLine.description ?? ''}
                       onChange={(e) => props.onUpdateLine(activeLine.id, { description: e.target.value })} />
                   </label>
+                  <label className="block text-[10px] text-[var(--text-2)]">Network (groups lines in the animation's statistics panel)
+                    <input className={inputCls + ' mt-0.5'} placeholder="e.g. Underground, DLR, Metro" value={activeLine.network ?? ''}
+                      onChange={(e) => props.onUpdateLine(activeLine.id, { network: e.target.value })} />
+                  </label>
                   <label className="block text-[10px] text-[var(--text-2)]">Line opening date
                     <input type="date" className={inputCls + ' mt-0.5'} value={activeLine.openDate ?? ''} onChange={(e) => props.onUpdateLine(activeLine.id, { openDate: e.target.value || null })} />
                   </label>

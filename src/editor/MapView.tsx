@@ -9,24 +9,31 @@ import {
   waypointVisibleAt, wpPositionAt, wrapLatLng,
   retiredTracesAt, waypointRetiredAt, waypointRetireTs, isRetiredId, parseDate,
 } from '../geo';
-import { OSM_ATTRIBUTION, OSM_COPYRIGHT_URL, OSM_TILE_ORIGIN } from '../mapTiles';
+import { BASEMAPS, noteBasemapTile, OSM_COPYRIGHT_URL, type BasemapId } from '../mapTiles';
 
-export type TilesKey = 'osm' | 'carto-dark' | 'esri';
+/** Editor basemaps (everything from the shared registry except the schematic-only option). */
+export type TilesKey = Exclude<BasemapId, 'none'>;
 
-const TILE_PROVIDERS: Record<TilesKey, { url: string; opts: L.TileLayerOptions }> = {
-  osm: {
-    url: `${OSM_TILE_ORIGIN}/{z}/{x}/{y}.png`,
-    opts: { attribution: `<a href="${OSM_COPYRIGHT_URL}">${OSM_ATTRIBUTION}</a>`, crossOrigin: 'anonymous', maxZoom: 19 },
-  },
-  'carto-dark': {
-    url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
-    opts: { attribution: '&copy; OSM &copy; CARTO', subdomains: 'abcd', maxZoom: 19 },
-  },
-  esri: {
-    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-    opts: { attribution: '&copy; Esri', maxZoom: 18 },
-  },
-};
+export const TILES_KEYS: { id: TilesKey; label: string }[] = [
+  { id: 'esri-light', label: 'Light (no labels)' },
+  { id: 'esri-light-labels', label: 'Light + labels' },
+  { id: 'esri-dark', label: 'Dark (no labels)' },
+  { id: 'esri-dark-labels', label: 'Dark + labels' },
+  { id: 'osm', label: 'OSM' },
+  { id: 'esri-imagery', label: 'Esri satellite' },
+];
+
+function providerOpts(id: TilesKey): L.TileLayerOptions {
+  const p = BASEMAPS[id];
+  return {
+    attribution: p.id === 'osm'
+      ? `&copy; <a href="${OSM_COPYRIGHT_URL}">OpenStreetMap</a> contributors`
+      : p.attribution,
+    subdomains: p.subdomains || 'abc',
+    maxZoom: p.maxZoom,
+    crossOrigin: true,
+  };
+}
 
 export interface MapViewProps {
   state: AppState;
@@ -180,7 +187,7 @@ const isDragging = (m: L.Marker) => Boolean((m as unknown as { _dragging?: boole
 export default function MapView(props: MapViewProps) {
   const divRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
-  const tileRef = useRef<L.TileLayer | null>(null);
+  const tileRef = useRef<L.TileLayer[]>([]);
   const linesGroup = useRef<L.LayerGroup | null>(null);
   const transferLayers = useRef<L.Polyline[]>([]);
   const wpHistoryLayer = useRef<L.Polyline | null>(null);
@@ -274,7 +281,7 @@ export default function MapView(props: MapViewProps) {
       ro.disconnect();
       map.remove();
       mapRef.current = null;
-      tileRef.current = null;
+      tileRef.current = [];
       linesGroup.current = null;
       closureSegGroup.current = null;
       transferLayers.current = [];
@@ -298,9 +305,19 @@ export default function MapView(props: MapViewProps) {
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    if (tileRef.current) { map.removeLayer(tileRef.current); tileRef.current = null; }
-    const p = TILE_PROVIDERS[props.tilesKey];
-    tileRef.current = L.tileLayer(p.url, p.opts).addTo(map);
+    tileRef.current.forEach((layer) => map.removeLayer(layer));
+    tileRef.current = [];
+    const key = (BASEMAPS[props.tilesKey] ? props.tilesKey : 'esri-light') as TilesKey;
+    const provider = BASEMAPS[key];
+    const urls = [provider.url, provider.labelUrl].filter((u): u is string => Boolean(u));
+    urls.forEach((url, index) => {
+      const layer = L.tileLayer(url, providerOpts(key)).addTo(map);
+      // Report tile failures so the app can fall back to a working basemap.
+      layer.on('tileload', () => noteBasemapTile(provider.id, true));
+      layer.on('tileerror', () => noteBasemapTile(provider.id, false));
+      if (index > 0) layer.bringToFront();
+      tileRef.current.push(layer);
+    });
   }, [props.tilesKey]);
 
   // ---- line polylines & transfers ----

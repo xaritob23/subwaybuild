@@ -1,10 +1,13 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { AppState, PlayerSettings } from '../types';
+import {
+  DEFAULT_DESIGN_SETTINGS, type AppState, type Corner, type DesignSettings, type PlayerSettings,
+} from '../types';
 import { fmtDate, projectLL, unprojectLL } from '../geo';
 import { normalizeTrackGrowthSpeed, TRACK_GROWTH_SPEED_MAX, TRACK_GROWTH_SPEED_MIN } from '../playerSettings';
 import { drawScene } from './render';
 import { buildTimeline, evaluateTimeline, remapTimelineTime, type BuiltTimeline, type TimelineBeat, type View } from './timeline';
-import { recordCanvas, supportedVideoFormats, VIDEO_QUALITY_SIZES, type VideoFormat, type VideoSession } from './video';
+import { recordCanvas, supportedVideoFormats, videoFrameSize, type VideoFormat, type VideoSession } from './video';
+import { BASEMAPS, BASEMAP_ORDER, onBasemapUnavailable, resetBasemapAvailability } from '../mapTiles';
 import { audioEngine, MUSIC_TRACKS, type SfxKind } from './audio';
 
 interface Props {
@@ -62,7 +65,7 @@ function fmtDuration(ms: number): string {
 
 /* ---------------- Settings dialog ---------------- */
 
-type Tab = 'screen' | 'video' | 'audio';
+type Tab = 'design' | 'animation' | 'video' | 'audio';
 
 function Toggle({ label, checked, onChange, hint }: { label: string; checked: boolean; onChange: (v: boolean) => void; hint?: string }) {
   return (
@@ -112,13 +115,53 @@ function Segmented<T extends string | number>({ options, value, onChange, disabl
   );
 }
 
-function SettingsDialog({ settings, formats, onChange, onClose }: {
+const CORNER_OPTIONS: { value: Corner; label: string }[] = [
+  { value: 'top-left', label: '↖ Top left' },
+  { value: 'top-right', label: '↗ Top right' },
+  { value: 'bottom-left', label: '↙ Bottom left' },
+  { value: 'bottom-right', label: '↘ Bottom right' },
+];
+const UNIT_OPTIONS: { value: string; label: string }[] = [
+  { value: 'metric', label: 'Kilometres' },
+  { value: 'imperial', label: 'Miles' },
+];
+const DESIGN_INPUT = 'rounded-md border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-[11px] font-semibold text-[var(--text)]';
+
+function Section({ icon, title, children }: { icon: string; title: string; children: React.ReactNode }) {
+  return (
+    <section className="rounded-lg border border-[var(--border)] bg-[var(--panel-2)]/35 px-3 py-2">
+      <h3 className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">{icon} {title}</h3>
+      {children}
+    </section>
+  );
+}
+
+function SelectRow({ label, value, options, onChange }: {
+  label: string;
+  value: string;
+  options?: { value: string; label: string }[];
+  onChange: (v: string) => void;
+}) {
+  const list = options ?? CORNER_OPTIONS;
+  return (
+    <label className="flex items-center justify-between gap-3 py-1.5 text-xs font-semibold text-[var(--text)]">
+      {label}
+      <select value={value} onChange={(e) => onChange(e.target.value)} className={DESIGN_INPUT}>
+        {list.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+      </select>
+    </label>
+  );
+}
+
+function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }: {
   settings: PlayerSettings;
   formats: VideoFormat[];
+  /** Preview dimensions, used to preview the 'Preview' frame shape. */
+  previewAspect: { w: number; h: number };
   onChange: (next: PlayerSettings) => void;
   onClose: () => void;
 }) {
-  const [tab, setTab] = useState<Tab>('screen');
+  const [tab, setTab] = useState<Tab>('design');
   const [previewing, setPreviewing] = useState<string | null>(null);
   const [speedDraft, setSpeedDraft] = useState<string | null>(null);
   const musicFileRef = useRef<HTMLInputElement>(null);
@@ -180,16 +223,19 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
   };
 
   const tabs: { id: Tab; label: string; icon: string }[] = [
-    { id: 'screen', label: 'Screen', icon: '🖥' },
+    { id: 'design', label: 'Design', icon: '🎨' },
+    { id: 'animation', label: 'Animation', icon: '🎬' },
     { id: 'video', label: 'Video', icon: '🎥' },
     { id: 'audio', label: 'Sound', icon: '🔊' },
   ];
-  const size = VIDEO_QUALITY_SIZES[settings.videoQuality];
+  const design = settings.design ?? DEFAULT_DESIGN_SETTINGS;
+  const setDesign = (patch: Partial<DesignSettings>) => set({ design: { ...design, ...patch } });
+  const size = videoFrameSize(settings.videoQuality, settings.videoAspect, previewAspect.w, previewAspect.h);
 
   return (
     <div className="fixed inset-0 z-[1100] flex items-center justify-center bg-black/55 p-4" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div role="dialog" aria-modal="true" aria-label="Player settings"
-        className="flex max-h-[90vh] w-full max-w-[560px] flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--panel)] shadow-2xl">
+        className="flex max-h-[90vh] w-full max-w-[620px] flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--panel)] shadow-2xl">
         <div className="flex items-center gap-3 border-b border-[var(--border)] bg-[var(--panel-2)] px-5 py-3">
           <span className="text-xl">⚙️</span>
           <div className="min-w-0 flex-1">
@@ -210,19 +256,210 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
-          {tab === 'screen' && (
+          {tab === 'design' && (
+            <div className="space-y-3">
+              <p className="rounded-md border border-[var(--border)] bg-[var(--panel-2)] px-3 py-2 text-[10px] leading-snug text-[var(--text-2)]">
+                Every element of the animation has its own settings here. The preview, the PNG snapshot and the
+                exported video all use exactly this design.
+              </p>
+
+              <Section icon="🗺" title="Basemap">
+                <div className="space-y-2 py-1">
+                  <SelectRow
+                    label="Basemap"
+                    value={design.basemap}
+                    options={BASEMAP_ORDER.map((id) => ({ value: id, label: BASEMAPS[id].label }))}
+                    onChange={(v) => { resetBasemapAvailability(); setDesign({ basemap: v }); }}
+                  />
+                  <p className="text-[10px] leading-snug text-[var(--text-2)]">{BASEMAPS[design.basemap as keyof typeof BASEMAPS]?.hint ?? ''}</p>
+                  <p className="text-[10px] leading-snug text-[var(--text-2)]">
+                    Every option works without an API key. If a tile service stops answering, the app switches
+                    to OpenStreetMap automatically so the animation never loses its map.
+                  </p>
+                  <Toggle label="Show map background" hint="Off = clean schematic grid" checked={settings.showMapBg} onChange={(v) => set({ showMapBg: v })} />
+                  <Toggle label="Map credit" hint="Small © Esri / © OpenStreetMap line at the bottom" checked={design.showAttribution} onChange={(v) => setDesign({ showAttribution: v })} />
+                  <Slider id="d-map-opacity" label="Map opacity" value={design.mapOpacity} min={0.1} max={1} step={0.05}
+                    format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setDesign({ mapOpacity: v })} />
+                  <Slider id="d-map-sat" label="Map colour" value={design.mapSaturation} min={0} max={1.6} step={0.05}
+                    format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setDesign({ mapSaturation: v })} />
+                  <Slider id="d-map-bright" label="Map brightness" value={design.mapBrightness} min={0.7} max={1.4} step={0.02}
+                    format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setDesign({ mapBrightness: v })} />
+                  <Slider id="d-map-veil" label="Map veil" value={design.mapVeil} min={0} max={0.7} step={0.02}
+                    format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setDesign({ mapVeil: v })} />
+                  <p className="text-[10px] leading-snug text-[var(--text-2)]">
+                    Pale, desaturated tiles with a light veil keep the coloured lines readable — the look of the reference videos.
+                  </p>
+                </div>
+              </Section>
+
+              <Section icon="🚉" title="Lines, stations & names">
+                <Slider id="set-linewidth" label="🚇 Line thickness" value={settings.lineWidth} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1}
+                  format={(v) => `${v.toFixed(1)}×`} onChange={(v) => set({ lineWidth: clampAppearance(v) })} />
+                <Slider id="set-station" label="🚉 Station size" value={settings.stationScale} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1}
+                  format={(v) => `${v.toFixed(1)}×`} onChange={(v) => set({ stationScale: clampAppearance(v) })} />
+                <Slider id="set-namesize" label="🔤 Name size" value={settings.nameScale} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1}
+                  format={(v) => `${v.toFixed(1)}×`} onChange={(v) => set({ nameScale: clampAppearance(v) })} />
+                <div className="mt-2 mb-1 text-[10px] font-normal text-[var(--text-2)]">Station ring colour</div>
+                <Segmented options={[{ value: 'line', label: 'Line colour' }, { value: 'ink', label: 'Ink' }, { value: 'white', label: 'White on colour' }]}
+                  value={design.stationRing} onChange={(v) => setDesign({ stationRing: v })} />
+                <Slider id="d-ring" label="Ring thickness" value={design.stationRingWidth} min={0.4} max={2.5} step={0.1}
+                  format={(v) => `${v.toFixed(1)}×`} onChange={(v) => setDesign({ stationRingWidth: v })} />
+                <div className="mt-2 mb-1 text-[10px] font-normal text-[var(--text-2)]">Interchange marker</div>
+                <Segmented options={[{ value: 'double', label: 'Double ring' }, { value: 'single', label: 'Single ring' }, { value: 'disc', label: 'Big disc' }]}
+                  value={design.interchange} onChange={(v) => setDesign({ interchange: v })} />
+                <Slider id="d-halo" label="Name halo" value={design.nameHalo} min={0} max={2} step={0.1}
+                  format={(v) => (v <= 0.05 ? 'off' : `${v.toFixed(1)}×`)} onChange={(v) => setDesign({ nameHalo: v })} />
+                <div className="mt-2 mb-1 text-[10px] font-normal text-[var(--text-2)]">Labels shown when names would overlap</div>
+                <Segmented options={[{ value: 'auto', label: 'All that fit' }, { value: 'all', label: 'Always all' }, { value: 'major', label: 'Interchanges only' }]}
+                  value={design.labelDensity} onChange={(v) => setDesign({ labelDensity: v })} />
+                <Toggle label="Show station names" checked={settings.showNames} onChange={(v) => set({ showNames: v })} />
+                <Toggle label="Line numbers on the track" hint="The line's badge as plain digits above the track" checked={design.showLineNumbers} onChange={(v) => setDesign({ showLineNumbers: v })} />
+                <Toggle label="Station ripple" hint="Spreading rings around stations that open, rename or move" checked={design.showStationRipple} onChange={(v) => setDesign({ showStationRipple: v })} />
+              </Section>
+
+              <Section icon="🗓" title="Year & date">
+                <Toggle label="Show year counter" checked={design.showYear} onChange={(v) => setDesign({ showYear: v })} />
+                {design.showYear && (
+                  <>
+                    <SelectRow label="Position" value={design.yearAnchor} onChange={(v) => setDesign({ yearAnchor: v as Corner })} />
+                    <Slider id="d-year" label="Year size" value={design.yearScale} min={0.4} max={1.8} step={0.05}
+                      format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setDesign({ yearScale: v })} />
+                    <Toggle label="Show date" checked={design.showDate} onChange={(v) => setDesign({ showDate: v })} />
+                    {design.showDate && (
+                      <>
+                        <SelectRow label="Date style" value={design.dateStyle}
+                          options={[{ value: 'short', label: '23 Dec.' }, { value: 'long', label: '23 December' }, { value: 'numeric', label: '23.12.1865' }]}
+                          onChange={(v) => setDesign({ dateStyle: v as DesignSettings['dateStyle'] })} />
+                        <div className="py-1">
+                          <Segmented options={[{ value: 'below', label: 'Under the year' }, { value: 'inline', label: 'Next to the year' }]}
+                            value={design.dateLayout} onChange={(v) => setDesign({ dateLayout: v })} />
+                        </div>
+                      </>
+                    )}
+                    <Toggle label="Line about stations & lines" hint="“12 stations · 1 line in service”" checked={design.showCounters} onChange={(v) => setDesign({ showCounters: v })} />
+                  </>
+                )}
+                <label className="flex items-center justify-between gap-3 py-1.5 text-xs font-semibold text-[var(--text)]">
+                  Text colour
+                  <input type="color" aria-label="Text colour" value={design.inkColor}
+                    onChange={(e) => setDesign({ inkColor: e.target.value })}
+                    className="h-7 w-12 cursor-pointer rounded border border-[var(--border)]" />
+                </label>
+                <SelectRow label="Palette" value={design.palette}
+                  options={[{ value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }, { value: 'auto', label: 'Editor theme' }]}
+                  onChange={(v) => setDesign({ palette: v as DesignSettings['palette'] })} />
+                <SelectRow label="Font" value={design.font}
+                  options={[{ value: 'sans', label: 'Sans' }, { value: 'condensed', label: 'Condensed' }, { value: 'serif', label: 'Serif' }, { value: 'mono', label: 'Mono' }]}
+                  onChange={(v) => setDesign({ font: v as DesignSettings['font'] })} />
+              </Section>
+
+              <Section icon="💬" title="Caption">
+                <Toggle label="Show caption" hint="Custom caption for the stage (editable in the stage list)" checked={design.showCaption} onChange={(v) => setDesign({ showCaption: v })} />
+                {design.showCaption && (
+                  <>
+                    <SelectRow label="Position" value={design.captionAnchor} onChange={(v) => setDesign({ captionAnchor: v as Corner })} />
+                    <Slider id="d-cap" label="Caption size" value={design.captionScale} min={0.4} max={2} step={0.05}
+                      format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setDesign({ captionScale: v })} />
+                    <Slider id="d-capw" label="Text width" value={design.captionWidth} min={0.25} max={1} step={0.02}
+                      format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setDesign({ captionWidth: v })} />
+                    <Toggle label="Upper case" checked={design.captionUppercase} onChange={(v) => setDesign({ captionUppercase: v })} />
+                  </>
+                )}
+              </Section>
+
+              <Section icon="📋" title="Legend">
+                <Toggle label="Show legend" checked={settings.showLegend} onChange={(v) => set({ showLegend: v })} />
+                {settings.showLegend && (
+                  <>
+                    <div className="py-1">
+                      <Segmented options={[{ value: 'plain', label: 'Plain' }, { value: 'card', label: 'Card' }, { value: 'discs', label: 'Badges' }]}
+                        value={design.legendStyle} onChange={(v) => setDesign({ legendStyle: v })} />
+                    </div>
+                    <SelectRow label="Position" value={design.legendAnchor} onChange={(v) => setDesign({ legendAnchor: v as Corner })} />
+                    <Slider id="d-legend" label="Legend size" value={design.legendScale} min={0.5} max={2} step={0.05}
+                      format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setDesign({ legendScale: v })} />
+                    <label className="block py-1.5 text-xs font-semibold text-[var(--text)]">Title
+                      <input type="text" value={design.legendTitle} onChange={(e) => setDesign({ legendTitle: e.target.value })}
+                        className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs font-normal text-[var(--text)]" />
+                    </label>
+                    <Toggle label="Stations per line" checked={design.legendCounts} onChange={(v) => setDesign({ legendCounts: v })} />
+                  </>
+                )}
+              </Section>
+
+              <Section icon="📊" title="Statistics panel">
+                <Toggle label="Show statistics" hint="Stations and track length, like the corner table in the reference videos" checked={design.showStats} onChange={(v) => setDesign({ showStats: v })} />
+                {design.showStats && (
+                  <>
+                    <SelectRow label="Rows" value={design.statsMode}
+                      options={[{ value: 'byNetwork', label: 'One per network' }, { value: 'byLine', label: 'One per line' }, { value: 'total', label: 'Network total' }]}
+                      onChange={(v) => setDesign({ statsMode: v as DesignSettings['statsMode'] })} />
+                    <SelectRow label="Position" value={design.statsAnchor} onChange={(v) => setDesign({ statsAnchor: v as Corner })} />
+                    <Slider id="d-stats" label="Panel size" value={design.statsScale} min={0.5} max={2} step={0.05}
+                      format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setDesign({ statsScale: v })} />
+                    <Toggle label="Column headers" checked={design.statsShowHeader} onChange={(v) => setDesign({ statsShowHeader: v })} />
+                    <SelectRow label="Units" value={design.statsUnits} options={UNIT_OPTIONS}
+                      onChange={(v) => setDesign({ statsUnits: v as DesignSettings['statsUnits'] })} />
+                    <p className="text-[10px] leading-snug text-[var(--text-2)]">
+                      Networks come from each line's <b>Network</b> field in the editor (Underground, DLR…). Length is measured along the track as it exists at the shown date.
+                    </p>
+                  </>
+                )}
+              </Section>
+
+              <Section icon="🗺" title="Minimap inset">
+                <Toggle label="Show minimap" hint="Small overview of the whole network with the current viewport" checked={design.showInset} onChange={(v) => setDesign({ showInset: v })} />
+                {design.showInset && (
+                  <>
+                    <SelectRow label="Position" value={design.insetAnchor} onChange={(v) => setDesign({ insetAnchor: v as Corner })} />
+                    <Slider id="d-inset" label="Width" value={design.insetWidth} min={0.12} max={0.4} step={0.01}
+                      format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setDesign({ insetWidth: v })} />
+                    <Toggle label="Viewport rectangle" checked={design.insetShowViewport} onChange={(v) => setDesign({ insetShowViewport: v })} />
+                  </>
+                )}
+              </Section>
+
+              <Section icon="📏" title="Scale bar">
+                <Toggle label="Show scale bar" checked={design.showScaleBar} onChange={(v) => setDesign({ showScaleBar: v })} />
+                {design.showScaleBar && (
+                  <>
+                    <SelectRow label="Position" value={design.scaleAnchor} onChange={(v) => setDesign({ scaleAnchor: v as Corner })} />
+                    <Slider id="d-scale" label="Size" value={design.scaleScale} min={0.5} max={2} step={0.05}
+                      format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setDesign({ scaleScale: v })} />
+                    <SelectRow label="Units" value={design.scaleUnits} options={UNIT_OPTIONS}
+                      onChange={(v) => setDesign({ scaleUnits: v as DesignSettings['scaleUnits'] })} />
+                  </>
+                )}
+              </Section>
+
+              <Section icon="🖼" title="Video frame">
+                <SelectRow label="Frame" value={design.frameStyle}
+                  options={[{ value: 'none', label: 'Full bleed' }, { value: 'solid', label: 'Border around the map' }]}
+                  onChange={(v) => setDesign({ frameStyle: v as DesignSettings['frameStyle'], ...(v === 'solid' && design.framePadding < 1 ? { framePadding: 4 } : {}) })} />
+                {design.frameStyle === 'solid' && (
+                  <>
+                    <label className="flex items-center justify-between gap-3 py-1.5 text-xs font-semibold text-[var(--text)]">
+                      Frame colour
+                      <input type="color" value={design.frameColor} onChange={(e) => setDesign({ frameColor: e.target.value })}
+                        className="h-7 w-12 cursor-pointer rounded border border-[var(--border)]" />
+                    </label>
+                    <Slider id="d-frame-pad" label="Frame padding" value={design.framePadding} min={1} max={12} step={0.5}
+                      format={(v) => `${v.toFixed(1)}%`} onChange={(v) => setDesign({ framePadding: v })} />
+                    <Slider id="d-frame-rad" label="Corner radius" value={design.frameRadius} min={0} max={48} step={1}
+                      format={(v) => `${Math.round(v)} px`} onChange={(v) => setDesign({ frameRadius: v })} />
+                  </>
+                )}
+              </Section>
+
+              <button onClick={() => set({ design: DEFAULT_DESIGN_SETTINGS })} className={TOOL_BTN + ' w-full'}>
+                ↺ Reset the whole design
+              </button>
+            </div>
+          )}
+
+          {tab === 'animation' && (
             <div className="space-y-3">
               <div>
-                <Toggle label="Show map background" hint="OpenStreetMap tiles; off = clean schematic grid" checked={settings.showMapBg} onChange={(v) => set({ showMapBg: v })} />
-                <Toggle label="Show station names" checked={settings.showNames} onChange={(v) => set({ showNames: v })} />
-                <Toggle label="Show line legend" hint="Compact legend in the top-right corner" checked={settings.showLegend} onChange={(v) => set({ showLegend: v })} />
-                {settings.showLegend && (
-                  <Toggle label="Legend background" hint="Off = line badges and names directly over the map without a box" checked={settings.showLegendBg} onChange={(v) => set({ showLegendBg: v })} />
-                )}
-                <Toggle label="Show line numbers" hint="The line's number as plain digits above the track" checked={settings.showLineNumbers} onChange={(v) => set({ showLineNumbers: v })} />
-                <Toggle label="Station ripple" hint="Spreading rings around stations that open, rename or move. Off = stations appear without the bloom." checked={settings.showStationRipple} onChange={(v) => set({ showStationRipple: v })} />
-              </div>
-              <div className="border-t border-[var(--border)] pt-2">
                 <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">🎥 Camera on openings</div>
                 <Segmented options={[{ value: 'follow', label: 'Follow the opening point' }, { value: 'frame', label: 'Show the whole section' }]}
                   value={settings.cameraMode} onChange={(v) => set({ cameraMode: v })} />
@@ -242,21 +479,13 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
                 </p>
               </div>
               <div className="border-t border-[var(--border)] pt-2">
-                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Appearance</div>
-                <Slider id="set-station" label="🚉 Station size" value={settings.stationScale} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1} format={(v) => `${v.toFixed(1)}×`} onChange={(v) => set({ stationScale: clampAppearance(v) })} />
-                <Slider id="set-linewidth" label="🚇 Line thickness" value={settings.lineWidth} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1} format={(v) => `${v.toFixed(1)}×`} onChange={(v) => set({ lineWidth: clampAppearance(v) })} />
-                <Slider id="set-namesize" label="🔤 Name size" value={settings.nameScale} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1} format={(v) => `${v.toFixed(1)}×`} onChange={(v) => set({ nameScale: clampAppearance(v) })} />
-                <button onClick={() => set({ stationScale: 1, lineWidth: 1, nameScale: 1 })} disabled={settings.stationScale === 1 && settings.lineWidth === 1 && settings.nameScale === 1}
-                  className={TOOL_BTN + ' mt-1'}>↺ Reset appearance</button>
-              </div>
-              <div className="border-t border-[var(--border)] pt-2">
                 <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">⏩ Animation speed</div>
                 <div className="flex flex-wrap gap-1">
-                  {SPEED_PRESETS.map((s) => (
-                    <button key={s} type="button" onClick={() => set({ playbackSpeed: s })}
+                  {SPEED_PRESETS.map((sp) => (
+                    <button key={sp} type="button" onClick={() => set({ playbackSpeed: sp })}
                       className={'rounded-md border px-2 py-1 text-[11px] font-semibold transition-colors ' +
-                        (settings.playbackSpeed === s ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-2)] hover:bg-[var(--panel-2)]')}>
-                      {fmtSpeed(s)}
+                        (settings.playbackSpeed === sp ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-2)] hover:bg-[var(--panel-2)]')}>
+                      {fmtSpeed(sp)}
                     </button>
                   ))}
                 </div>
@@ -276,7 +505,7 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
                     className="w-24 rounded-md border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs text-[var(--text)]" />
                   <span className="text-[10px]">× (0.1–10, saved in the project JSON)</span>
                 </div>
-                <p className="text-[10px] leading-snug text-[var(--text-2)]">Speed also applies while recording video. The transport bar below stays in sync.</p>
+                <Toggle label="Record at 1× speed" hint="Video always plays at the timeline's own pace, whatever the preview speed is. Off = record at the preview speed." checked={settings.recordAtNormalSpeed} onChange={(v) => set({ recordAtNormalSpeed: v })} />
               </div>
             </div>
           )}
@@ -295,17 +524,27 @@ function SettingsDialog({ settings, formats, onChange, onClose }: {
                 )}
               </div>
               <div>
-                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Quality</div>
-                <Segmented options={[{ value: '1080p', label: '1080p' }, { value: '720p', label: '720p' }, { value: '480p', label: '480p' }]} value={settings.videoQuality} onChange={(v) => set({ videoQuality: v })} />
-                <p className="mt-1 text-[10px] text-[var(--text-2)]">Output up to {size.w}×{size.h} px, keeping the preview's aspect ratio.</p>
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Frame shape</div>
+                <Segmented options={[{ value: '16:9', label: '16:9' }, { value: '9:16', label: '9:16' }, { value: '1:1', label: '1:1' }, { value: 'source', label: 'Preview' }]}
+                  value={settings.videoAspect} onChange={(v) => set({ videoAspect: v })} />
+                <p className="mt-1 text-[10px] text-[var(--text-2)]">16:9 is the YouTube standard; 9:16 suits Shorts, 1:1 works everywhere.</p>
+              </div>
+              <div>
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Resolution</div>
+                <Segmented options={[{ value: '480p', label: '480p' }, { value: '720p', label: '720p' }, { value: '1080p', label: '1080p' }, { value: '1440p', label: '1440p' }, { value: '4k', label: '4K' }]}
+                  value={settings.videoQuality} onChange={(v) => set({ videoQuality: v })} />
+                <p className="mt-1 text-[10px] text-[var(--text-2)]">
+                  Output <b className="tabular-nums">{size.w}×{size.h}</b> px. The scene is rendered natively at this size — not scaled up from the preview window — so text stays sharp.
+                </p>
               </div>
               <div>
                 <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Frame rate</div>
                 <Segmented options={[{ value: 30, label: '30 fps' }, { value: 60, label: '60 fps' }]} value={settings.videoFps} onChange={(v) => set({ videoFps: v })} />
               </div>
-              <Slider id="set-bitrate" label=" Bitrate" value={settings.videoBitrateKbps} min={1000} max={20000} step={500} format={(v) => `${(v / 1000).toFixed(1)} Mbps`} onChange={(v) => set({ videoBitrateKbps: v })} />
+              <Slider id="set-bitrate" label="Bitrate" value={settings.videoBitrateKbps} min={1000} max={40000} step={500} format={(v) => `${(v / 1000).toFixed(1)} Mbps`} onChange={(v) => set({ videoBitrateKbps: v })} />
               <p className="text-[10px] leading-snug text-[var(--text-2)]">
-                Higher quality, frame rate and bitrate give a sharper but larger file. Sound from the <b>Sound</b> tab is mixed into the video when the browser allows it.
+                Higher resolution, frame rate and bitrate give a sharper but larger file. Sound from the <b>Sound</b> tab is mixed into the video when the browser allows it.
+                While recording, the preview shows exactly what is written to the file.
               </p>
             </div>
           )}
@@ -389,12 +628,38 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
     [state.stations, state.lines, state.transfers, state.closures, state.notes, canvasSize.w, canvasSize.h, followCamera, settings.trackGrowthSpeed],
   );
 
+  // The exported file is rendered on its own canvas at the exact output resolution,
+  // so neither the file nor the text depends on the size of the browser window.
+  const exportSize = useMemo(
+    () => videoFrameSize(settings.videoQuality, settings.videoAspect, canvasSize.w, canvasSize.h),
+    [settings.videoQuality, settings.videoAspect, canvasSize.w, canvasSize.h],
+  );
+  const exportTimeline: BuiltTimeline = useMemo(
+    () => buildTimeline(state, exportSize.w, exportSize.h, { follow: followCamera, trackGrowthSpeed: settings.trackGrowthSpeed }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [state.stations, state.lines, state.transfers, state.closures, state.notes, exportSize.w, exportSize.h, followCamera, settings.trackGrowthSpeed],
+  );
+  const exportCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const ensureExportCanvas = (w: number, h: number): HTMLCanvasElement => {
+    let canvas = exportCanvasRef.current;
+    if (!canvas) {
+      canvas = document.createElement('canvas');
+      exportCanvasRef.current = canvas;
+    }
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    return canvas;
+  };
+
   const [playing, setPlaying] = useState(true);
   const [recording, setRecording] = useState(false);
   const [preparing, setPreparing] = useState(false);
   const [recInfo, setRecInfo] = useState<string | null>(null);
   const [formats] = useState(supportedVideoFormats);
   const [videoError, setVideoError] = useState<string | null>(null);
+  const [basemapNotice, setBasemapNotice] = useState<string | null>(null);
   const [videoFile, setVideoFile] = useState<{ url: string; name: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [uMs, setUMs] = useState(0);
@@ -412,8 +677,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
   const lastBeatIdxRef = useRef(-1);
   const previousTimelineRef = useRef(timeline);
 
-  const liveRef = useRef({ state, timeline, dark, speedMul: settings.playbackSpeed, settings });
-  liveRef.current = { state, timeline, dark, speedMul: settings.playbackSpeed, settings };
+  const liveRef = useRef({ state, timeline, exportTimeline, exportSize, dark, speedMul: settings.playbackSpeed, settings });
+  liveRef.current = { state, timeline, exportTimeline, exportSize, dark, speedMul: settings.playbackSpeed, settings };
   manualViewRef.current = manualView;
 
   useLayoutEffect(() => {
@@ -438,6 +703,25 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
     audioEngine.setSfxEnabled(settings.sfxEnabled);
   }, [settings.audioEnabled, settings.musicVolume, settings.sfxVolume, settings.sfxEnabled]);
 
+  // Fall back to a working basemap instead of showing an empty map.
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const onSettingsChangeRef = useRef(onSettingsChange);
+  onSettingsChangeRef.current = onSettingsChange;
+  useEffect(() => onBasemapUnavailable((failed, fallback) => {
+    const cur = settingsRef.current.design.basemap;
+    if (cur !== failed) return;
+    if (recRef.current) {
+      setBasemapNotice('The basemap did not load. Stop the recording and pick another one in Settings → Design.');
+      return;
+    }
+    onSettingsChangeRef.current({
+      ...settingsRef.current,
+      design: { ...settingsRef.current.design, basemap: fallback },
+    });
+    setBasemapNotice(`Basemap "${BASEMAPS[failed]?.label ?? failed}" is unavailable — switched to "${BASEMAPS[fallback]?.label ?? fallback}".`);
+  }), []);
+
   // Decode the selected custom song as soon as the player opens (e.g. after loading
   // a project from JSON), so recording starts with music and no pause.
   useEffect(() => {
@@ -461,7 +745,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
     return () => ro.disconnect();
   }, [timeline.beats.length]);
 
-  // Main render loop
+  // Main render loop. While recording, the scene is drawn on the export canvas at the
+  // exact video resolution and mirrored into the preview — what you see is what is saved.
   useEffect(() => {
     let raf = 0;
     let lastNow: number | null = null;
@@ -473,7 +758,9 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       const dtMs = lastNow === null ? 0 : Math.max(0, Math.min(64, nowMs - lastNow));
       lastNow = nowMs;
       const p = liveRef.current;
-      const tl = p.timeline;
+      const session = recRef.current;
+      const recordingNow = Boolean(session);
+      const tl = recordingNow ? p.exportTimeline : p.timeline;
 
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       const cw = wrap.clientWidth;
@@ -488,8 +775,11 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       if (!w || !h) return;
 
       let reachedEnd = false;
+      // A recording always advances at the timeline's own pace unless the user opted out,
+      // so the file never depends on the preview speed.
+      const speedMul = recordingNow && p.settings.recordAtNormalSpeed ? 1 : p.speedMul;
       if (playingRef.current && tl.totalDurationMs > 0) {
-        uRef.current += dtMs * p.speedMul;
+        uRef.current += dtMs * speedMul;
         if (uRef.current >= tl.totalDurationMs) {
           uRef.current = tl.totalDurationMs;
           playingRef.current = false;
@@ -498,7 +788,9 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
         }
       }
 
-      const sample = evaluateTimeline(tl, uRef.current, w, h);
+      const outW = recordingNow ? p.exportSize.w : w;
+      const outH = recordingNow ? p.exportSize.h : h;
+      const sample = evaluateTimeline(tl, uRef.current, outW, outH);
       lastAutoViewRef.current = sample.view;
       const activeView = manualViewRef.current ?? sample.view;
 
@@ -513,24 +805,41 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
         }
       }
 
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        drawScene(ctx, {
-          w, h, dark: p.dark, showMapBg: p.settings.showMapBg, showLegend: p.settings.showLegend,
-          showLegendBg: p.settings.showLegendBg, overviewZoom: tl.overview.zoom,
-          simT: sample.simT, view: activeView, focusBeat: sample.focusBeat, focusAlpha: sample.focusAlpha,
-          actionProgress: sample.actionProgress, eventProgress: sample.eventProgress, actionTs: sample.actionTs, showNames: p.settings.showNames, nowMs,
-          stationScale: p.settings.stationScale, lineWidth: p.settings.lineWidth, nameScale: p.settings.nameScale,
-          showLineNumbers: p.settings.showLineNumbers, showStationRipple: p.settings.showStationRipple,
-          growthDistance: sample.growthDistance, actionMs: sample.focusBeat?.actionMs,
-        }, p.state);
-      }
+      const drawOpts = (width: number, height: number) => ({
+        w: width, h: height, dark: p.dark, showMapBg: p.settings.showMapBg, showLegend: p.settings.showLegend,
+        showLegendBg: p.settings.showLegendBg, overviewZoom: tl.overview.zoom,
+        simT: sample.simT, view: activeView, focusBeat: sample.focusBeat, focusAlpha: sample.focusAlpha,
+        actionProgress: sample.actionProgress, eventProgress: sample.eventProgress, actionTs: sample.actionTs,
+        showNames: p.settings.showNames, nowMs,
+        stationScale: p.settings.stationScale, lineWidth: p.settings.lineWidth, nameScale: p.settings.nameScale,
+        showLineNumbers: p.settings.design.showLineNumbers, showStationRipple: p.settings.design.showStationRipple,
+        design: p.settings.design,
+        growthDistance: sample.growthDistance, actionMs: sample.focusBeat?.actionMs,
+      });
 
-      const session = recRef.current;
-      if (session) {
+      const ctx = canvas.getContext('2d');
+      if (recordingNow && session) {
+        const exp = ensureExportCanvas(p.exportSize.w, p.exportSize.h);
+        const ectx = exp.getContext('2d', { alpha: false });
+        if (ectx) {
+          ectx.setTransform(1, 0, 0, 1, 0, 0);
+          drawScene(ectx, drawOpts(exp.width, exp.height), p.state);
+        }
         session.frame(nowMs, reachedEnd);
         if (reachedEnd) requestAnimationFrame(() => { if (recRef.current === session) session.stop(); });
+        // Mirror the recorded frame into the visible viewport (letterboxed).
+        if (ctx) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.fillStyle = '#0b0d10';
+          ctx.fillRect(0, 0, w, h);
+          const scale = Math.min(w / exp.width, h / exp.height);
+          const dw = exp.width * scale;
+          const dh = exp.height * scale;
+          ctx.drawImage(exp, (w - dw) / 2, (h - dh) / 2, dw, dh);
+        }
+      } else if (ctx) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        drawScene(ctx, drawOpts(w, h), p.state);
       }
 
       if (nowMs - lastUiRef.current > 80) {
@@ -652,8 +961,31 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
     setManualView({ ...cur, zoom: Math.max(1.5, Math.min(18, cur.zoom - e.deltaY * 0.002)) });
   };
 
+  /** Render one frame of the video timeline into a canvas at its native resolution. */
+  const drawExportScene = (canvasEl: HTMLCanvasElement, uMs: number, viewOverride?: View | null) => {
+    const ctx = canvasEl.getContext('2d', { alpha: false });
+    if (!ctx) return;
+    const sample = evaluateTimeline(exportTimeline, uMs, canvasEl.width, canvasEl.height);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    drawScene(ctx, {
+      w: canvasEl.width, h: canvasEl.height, dark, showMapBg: settings.showMapBg, showLegend: settings.showLegend,
+      showLegendBg: settings.showLegendBg, overviewZoom: exportTimeline.overview.zoom,
+      simT: sample.simT, view: viewOverride ?? sample.view,
+      focusBeat: sample.focusBeat, focusAlpha: sample.focusAlpha,
+      actionProgress: sample.actionProgress, eventProgress: sample.eventProgress, actionTs: sample.actionTs,
+      showNames: settings.showNames, nowMs: performance.now(),
+      stationScale: settings.stationScale, lineWidth: settings.lineWidth, nameScale: settings.nameScale,
+      showLineNumbers: settings.design.showLineNumbers, showStationRipple: settings.design.showStationRipple,
+      design: settings.design,
+      growthDistance: sample.growthDistance, actionMs: sample.focusBeat?.actionMs,
+    }, state);
+  };
+
   const snapshotPng = () => {
-    canvasRef.current?.toBlob((b) => {
+    // PNG is rendered at the video resolution too, so a still frame can be used as a thumbnail.
+    const exp = ensureExportCanvas(exportSize.w, exportSize.h);
+    drawExportScene(exp, uRef.current, manualViewRef.current);
+    exp.toBlob((b) => {
       if (!b) return;
       const url = URL.createObjectURL(b);
       const a = document.createElement('a');
@@ -665,8 +997,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
   };
 
   const startRecording = async () => {
-    const canvas = canvasRef.current;
-    if (!canvas?.width || !canvas.height || !timeline.totalDurationMs || recRef.current || preparing) return;
+    const canvas = ensureExportCanvas(exportSize.w, exportSize.h);
+    if (!canvas.width || !canvas.height || !timeline.totalDurationMs || recRef.current || preparing) return;
     setVideoError(null);
     if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
     videoUrlRef.current = null;
@@ -691,10 +1023,13 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       setPreparing(false);
     }
 
+    drawExportScene(canvas, 0);
+
     let session!: VideoSession;
     try {
       session = recordCanvas(canvas, {
-        format: effFormat, quality: settings.videoQuality, fps: settings.videoFps, bitrateKbps: settings.videoBitrateKbps, audioStream,
+        format: effFormat, target: { w: exportSize.w, h: exportSize.h }, fps: settings.videoFps,
+        bitrateKbps: settings.videoBitrateKbps, audioStream,
       }, (result) => {
         recRef.current = null;
         setRecording(false);
@@ -769,9 +1104,13 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
     );
   }
 
-  const total = Math.max(1, timeline.totalDurationMs);
+  // During recording the transport follows the video timeline (its action timings can differ).
+  const activeTimeline = recording ? exportTimeline : timeline;
+  const total = Math.max(1, activeTimeline.totalDurationMs);
   const pct = (uMs / total) * 100;
-  const uiSample = evaluateTimeline(timeline, uMs, canvasSize.w, canvasSize.h);
+  const uiSample = recording
+    ? evaluateTimeline(exportTimeline, uMs, exportSize.w, exportSize.h)
+    : evaluateTimeline(timeline, uMs, canvasSize.w, canvasSize.h);
 
   return (
     <div className="fixed inset-0 z-[1000] flex flex-col bg-[var(--bg)]">
@@ -795,12 +1134,19 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
         <button onClick={recording ? stopRecording : startRecording} disabled={!formats.length || preparing}
           className={'rounded-md px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap text-white disabled:opacity-50 ' +
             (recording ? 'bg-red-600 hover:bg-red-700' : 'bg-[var(--accent)] hover:opacity-90')}
-          title={`Record ${settings.videoQuality} · ${settings.videoFps} fps · ${effFormat.toUpperCase()}${settings.audioEnabled && settings.musicTrack !== 'none' ? ' · music' : ''}`}>
+          title={`Record ${exportSize.w}×${exportSize.h} · ${settings.videoFps} fps · ${effFormat.toUpperCase()}${settings.audioEnabled && settings.musicTrack !== 'none' ? ' · music' : ''}`}>
           {recording ? '⏹ Stop and save' : preparing ? '⏳ Preparing audio…' : `⏺ Record ${effFormat.toUpperCase()}`}
         </button>
         <button onClick={() => { void audioEngine.unlock(); setSettingsOpen(true); }} className={TOOL_BTN} title={`Settings (${SETTINGS_KEY})`}>⚙️ Settings</button>
         <button onClick={onClose} disabled={recording} className={TOOL_BTN}>✕ Close</button>
       </div>
+
+      {basemapNotice && (
+        <p role="status" className="flex items-center gap-2 border-b border-[var(--border)] bg-[var(--warning-soft,#fff7e6)] px-4 py-1.5 text-xs text-[var(--text)]">
+          <span>🗺 {basemapNotice}</span>
+          <button type="button" onClick={() => setBasemapNotice(null)} className="ml-auto px-1 font-bold text-[var(--text-2)]">×</button>
+        </p>
+      )}
 
       {(videoError || videoFile) && (
         <p role="status" className="border-b border-[var(--border)] bg-[var(--panel)] px-4 py-1.5 text-xs text-[var(--text-2)]">
@@ -904,7 +1250,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       </div>
 
       {settingsOpen && (
-        <SettingsDialog settings={settings} formats={formats} onChange={onSettingsChange} onClose={() => setSettingsOpen(false)} />
+        <SettingsDialog settings={settings} formats={formats} previewAspect={canvasSize}
+          onChange={onSettingsChange} onClose={() => setSettingsOpen(false)} />
       )}
     </div>
   );
