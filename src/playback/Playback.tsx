@@ -7,7 +7,8 @@ import { normalizeTrackGrowthSpeed, TRACK_GROWTH_SPEED_MAX, TRACK_GROWTH_SPEED_M
 import { drawScene } from './render';
 import { buildTimeline, evaluateTimeline, remapTimelineTime, type BuiltTimeline, type TimelineBeat, type View } from './timeline';
 import { recordCanvas, supportedVideoFormats, videoFrameSize, type VideoFormat, type VideoSession } from './video';
-import { BASEMAPS, BASEMAP_ORDER, onBasemapUnavailable, resetBasemapAvailability } from '../mapTiles';
+import { BASEMAPS, BASEMAP_ORDER, basemapOf, onBasemapUnavailable, resetBasemapAvailability } from '../mapTiles';
+import { planWindowTiles, preloadWindow } from './preload';
 import { audioEngine, MUSIC_TRACKS, type SfxKind } from './audio';
 
 interface Props {
@@ -278,6 +279,27 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
                   </p>
                   <Toggle label="Show map background" hint="Off = clean schematic grid" checked={settings.showMapBg} onChange={(v) => set({ showMapBg: v })} />
                   <Toggle label="Map credit" hint="Small © Esri / © OpenStreetMap line at the bottom" checked={design.showAttribution} onChange={(v) => setDesign({ showAttribution: v })} />
+                  <SelectRow
+                    label="Map detail in video"
+                    value={design.mapDetail}
+                    options={[
+                      { value: 'camera', label: 'Follow the camera' },
+                      { value: 'sharp', label: 'Sharp (+1 zoom level)' },
+                      { value: 'max', label: 'Maximum detail' },
+                    ]}
+                    onChange={(v) => setDesign({ mapDetail: v as DesignSettings['mapDetail'] })}
+                  />
+                  <p className="text-[10px] leading-snug text-[var(--text-2)]">
+                    The frame always uses the sharpest zoom it can hold, so the video never shows an upscaled,
+                    blurry map. Only the tiles that actually enter the frame are downloaded — for whichever
+                    format you pick (16:9, 9:16, 1:1…), and never the whole map at that zoom.
+                  </p>
+                  <Toggle
+                    label="Preload frame tiles"
+                    hint="Fetch just the tiles of the upcoming frames before the recording starts"
+                    checked={design.mapPreload}
+                    onChange={(v) => setDesign({ mapPreload: v })}
+                  />
                   <Slider id="d-map-opacity" label="Map opacity" value={design.mapOpacity} min={0.1} max={1} step={0.05}
                     format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setDesign({ mapOpacity: v })} />
                   <Slider id="d-map-sat" label="Map colour" value={design.mapSaturation} min={0} max={1.6} step={0.05}
@@ -656,6 +678,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
   const [playing, setPlaying] = useState(true);
   const [recording, setRecording] = useState(false);
   const [preparing, setPreparing] = useState(false);
+  /** What the recorder is preparing right now (audio, map tiles…). */
+  const [prepLabel, setPrepLabel] = useState<string | null>(null);
   const [recInfo, setRecInfo] = useState<string | null>(null);
   const [formats] = useState(supportedVideoFormats);
   const [videoError, setVideoError] = useState<string | null>(null);
@@ -675,6 +699,9 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
   const sizeRef = useRef({ w: 0, h: 0 });
   const dragRef = useRef<{ startX: number; startY: number; baseView: View } | null>(null);
   const lastBeatIdxRef = useRef(-1);
+  /** One look-ahead tile prefetch at a time, plus when it last ran. */
+  const preloadRef = useRef({ busy: false, lastAt: 0 });
+  const preloadAbortRef = useRef<AbortController | null>(null);
   const previousTimelineRef = useRef(timeline);
 
   const liveRef = useRef({ state, timeline, exportTimeline, exportSize, dark, speedMul: settings.playbackSpeed, settings });
@@ -744,6 +771,23 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
     ro.observe(wrap);
     return () => ro.disconnect();
   }, [timeline.beats.length]);
+
+  /**
+   * Fetch the tiles of the next frames only. The camera path is sampled ahead of the
+   * playhead, so the map is ready exactly when those tiles enter the frame — and no other
+   * tile of the map is downloaded at this zoom.
+   */
+  const prefetchAhead = (
+    tl: BuiltTimeline, size: { w: number; h: number }, design: DesignSettings, fromU: number, ms: number,
+  ) => {
+    const st = preloadRef.current;
+    if (st.busy) return;
+    st.busy = true;
+    st.lastAt = performance.now();
+    void preloadWindow(tl, size, design, fromU, fromU + ms, { stepMs: 240 })
+      .catch(() => undefined)
+      .finally(() => { st.busy = false; });
+  };
 
   // Main render loop. While recording, the scene is drawn on the export canvas at the
   // exact video resolution and mirrored into the preview — what you see is what is saved.
@@ -842,6 +886,18 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
         drawScene(ctx, drawOpts(w, h), p.state);
       }
 
+      // Keep the next ~1.4 s of frames fed with exactly their own tiles.
+      if (p.settings.showMapBg && p.settings.design.mapPreload && playingRef.current
+        && basemapOf(p.settings.design.basemap).url && nowMs - preloadRef.current.lastAt > 450) {
+        prefetchAhead(
+          tl,
+          recordingNow ? p.exportSize : { w, h },
+          p.settings.design,
+          uRef.current,
+          recordingNow ? 1400 : 900,
+        );
+      }
+
       if (nowMs - lastUiRef.current > 80) {
         lastUiRef.current = nowMs;
         setUMs(uRef.current);
@@ -852,6 +908,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       cancelAnimationFrame(raf);
       recRef.current?.cancel();
       recRef.current = null;
+      preloadAbortRef.current?.abort();
+      preloadAbortRef.current = null;
       if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
       audioEngine.stopMusic();
     };
@@ -981,9 +1039,21 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
     }, state);
   };
 
-  const snapshotPng = () => {
+  const snapshotPng = async () => {
     // PNG is rendered at the video resolution too, so a still frame can be used as a thumbnail.
     const exp = ensureExportCanvas(exportSize.w, exportSize.h);
+    if (settings.showMapBg && basemapOf(settings.design.basemap).url) {
+      // Give the tiles of this exact frame a moment to decode, so the still is sharp.
+      setPrepLabel('🗺 Map tiles…');
+      const ac = new AbortController();
+      const stopAt = window.setTimeout(() => ac.abort(), 2500);
+      try {
+        await preloadWindow(exportTimeline, { w: exp.width, h: exp.height }, settings.design,
+          uRef.current, uRef.current + 1, { signal: ac.signal, stepMs: 200 });
+      } catch { /* fall back to whatever is cached */ }
+      window.clearTimeout(stopAt);
+      setPrepLabel(null);
+    }
     drawExportScene(exp, uRef.current, manualViewRef.current);
     exp.toBlob((b) => {
       if (!b) return;
@@ -1020,6 +1090,32 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
         }
         audioStream = audioEngine.createRecordingStream();
       } catch { audioStream = null; }
+      setPreparing(false);
+    }
+
+    // Map tiles: download only the tiles the opening seconds of the video will show.
+    // Nothing else of the map is fetched at this detail zoom, so a "max detail" frame
+    // still stays a few hundred tiles — and the first recorded frame is never blurry.
+    if (settings.showMapBg && settings.design.mapPreload && basemapOf(settings.design.basemap).url) {
+      setPreparing(true);
+      // A short head start: the rolling prefetch keeps the rest of the recording fed.
+      const windowMs = Math.min(exportTimeline.totalDurationMs || 900, 900);
+      const planned = planWindowTiles(exportTimeline, exportSize, settings.design, 0, windowMs);
+      setPrepLabel(`🗺 Map tiles 0/${planned.length}`);
+      const ac = new AbortController();
+      preloadAbortRef.current?.abort();
+      preloadAbortRef.current = ac;
+      const stopAt = window.setTimeout(() => ac.abort(), 8000);
+      try {
+        await preloadWindow(exportTimeline, exportSize, settings.design, 0, windowMs, {
+          signal: ac.signal,
+          stepMs: 200,
+          onProgress: (pr) => setPrepLabel(`🗺 Map tiles ${pr.loaded + pr.failed}/${pr.total}`),
+        });
+      } catch { /* a slow tile service must never block a recording */ }
+      window.clearTimeout(stopAt);
+      if (preloadAbortRef.current === ac) preloadAbortRef.current = null;
+      setPrepLabel(null);
       setPreparing(false);
     }
 
@@ -1130,12 +1226,13 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
           </button>
         )}
         <button onClick={onHelp} className={TOOL_BTN} title="Tutorial">❓</button>
-        <button onClick={snapshotPng} className={TOOL_BTN} title="Save the current frame as PNG">📸 PNG</button>
+        <button onClick={() => { void snapshotPng(); }} className={TOOL_BTN} title="Save the current frame as PNG">📸 PNG</button>
+        {prepLabel && <span className="text-[11px] font-medium text-[var(--text-2)]">{prepLabel}</span>}
         <button onClick={recording ? stopRecording : startRecording} disabled={!formats.length || preparing}
           className={'rounded-md px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap text-white disabled:opacity-50 ' +
             (recording ? 'bg-red-600 hover:bg-red-700' : 'bg-[var(--accent)] hover:opacity-90')}
           title={`Record ${exportSize.w}×${exportSize.h} · ${settings.videoFps} fps · ${effFormat.toUpperCase()}${settings.audioEnabled && settings.musicTrack !== 'none' ? ' · music' : ''}`}>
-          {recording ? '⏹ Stop and save' : preparing ? '⏳ Preparing audio…' : `⏺ Record ${effFormat.toUpperCase()}`}
+          {recording ? '⏹ Stop and save' : preparing ? `⏳ ${prepLabel ?? 'Preparing…'}` : `⏺ Record ${effFormat.toUpperCase()}`}
         </button>
         <button onClick={() => { void audioEngine.unlock(); setSettingsOpen(true); }} className={TOOL_BTN} title={`Settings (${SETTINGS_KEY})`}>⚙️ Settings</button>
         <button onClick={onClose} disabled={recording} className={TOOL_BTN}>✕ Close</button>

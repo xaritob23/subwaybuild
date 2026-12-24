@@ -9,6 +9,7 @@ import {
   basemapOf, noteBasemapTile as utilNoteFallback, onBasemapUnavailable, resetBasemapAvailability,
   resolveBasemapId, tileUrl,
 } from '../src/mapTiles';
+import { planTileRefs, TILE_BUDGET, tilePlan } from '../src/playback/tiles';
 
 const st = (id: string, lat: number, lng: number, openDate: string): Station => ({ id, name: id, latlng: [lat, lng], openDate });
 const node = (id: string) => ({ type: 'station' as const, id });
@@ -157,4 +158,42 @@ test('a basemap with at least one loaded tile never triggers the fallback', () =
   assert.equal(fired, 0);
   off();
   resetBasemapAvailability();
+});
+
+
+/* ---------------- basemap detail: max zoom, only the tiles inside the frame ---------------- */
+
+const LONDON = { lat: 51.5, lng: -0.12, zoom: 11 };
+
+test('the video frame uses a sharper zoom than the camera, but stays inside the budget', () => {
+  const provider = basemapOf('esri-light');
+  const camera = tilePlan(provider, LONDON, 1920, 1080, 'camera');
+  const maxDetail = tilePlan(provider, LONDON, 1920, 1080, 'max');
+  assert.equal(camera.z, 11, 'camera detail keeps the editor zoom');
+  assert.ok(maxDetail.z > camera.z, 'max detail renders finer tiles than the camera zoom');
+  assert.ok(maxDetail.z <= provider.maxZoom, 'never beyond what the tile service offers');
+  assert.ok(maxDetail.count <= TILE_BUDGET, 'a frame never needs more than the budget');
+  assert.ok(maxDetail.count > 8, 'and it still fills the frame');
+});
+
+test('a zoomed-out 4K frame cannot explode into thousands of tiles', () => {
+  const provider = basemapOf('esri-light');
+  const plan = tilePlan(provider, { lat: 51.5, lng: -0.12, zoom: 6 }, 3840, 2160, 'max');
+  assert.ok(plan.count <= TILE_BUDGET, `got ${plan.count} tiles`);
+  assert.equal(plan.reduced, true);
+  assert.ok(plan.z >= 6, 'never below the camera zoom');
+});
+
+test('only the tiles inside the frame are planned, for any format', () => {
+  const provider = basemapOf('esri-light');
+  const landscape = planTileRefs(provider, LONDON, 1920, 1080, 'camera');
+  const portrait = planTileRefs(provider, LONDON, 1080, 1920, 'camera');
+  assert.ok(landscape.length >= 32 && landscape.length <= 60, `landscape: ${landscape.length}`);
+  assert.ok(portrait.length >= 24 && portrait.length <= 60, `portrait: ${portrait.length}`);
+  assert.notEqual(landscape.length, portrait.length, 'the format changes the tile set');
+  assert.equal(new Set(landscape.map((t) => `${t.layer}/${t.z}/${t.x}/${t.y}`)).size, landscape.length);
+  // Both layers when the basemap carries labels.
+  const labelled = planTileRefs(basemapOf('esri-light-labels'), LONDON, 1920, 1080, 'camera');
+  assert.equal(labelled.length, landscape.length * 2);
+  assert.ok(labelled.some((t) => t.layer === 'labels'));
 });

@@ -8,7 +8,8 @@ import {
   stopStartedAt, lineStyleAt, retiredTracesAt, transferClosedAt, transferEffectiveDate,
   transferStartedAt, wpPositionAt,
 } from '../geo';
-import { basemapOf, labelTileUrl, noteBasemapTile, tileUrl, type BasemapProvider } from '../mapTiles';
+import { basemapOf } from '../mapTiles';
+import { cachedTile, requestTile, TILE_BUDGET, tilePlan } from './tiles';
 import { measurePath, PATH_REF_ZOOM, projectPath, slicePath, vertexAtDistance } from './path';
 import type { TimelineBeat, View } from './timeline';
 import { computeNetworkStats, formatKm, type NetworkStats } from './stats';
@@ -149,75 +150,25 @@ function slicePxByArc(pts: { x: number; y: number }[], f0: number, f1: number): 
   return out;
 }
 
-// ---------- Basemap tiles (browser HTTP cache handles expiry; decoded tiles are reused between frames) ----------
-type TileEntry = HTMLImageElement | 'loading' | number;
-const tileCache = new Map<string, TileEntry>();
-const TILE_CACHE_LIMIT = 600;
-const MAX_TILE_LOADS = 10;
-let loadingTiles = 0;
-const tileKey = (providerId: string, layer: string, retina: boolean, z: number, x: number, y: number) =>
-  `${providerId}${layer}${retina ? '@2x' : ''}/${z}/${x}/${y}`;
+// ---------- Basemap tiles (decoded tiles are cached and reused between frames) ----------
 
-function getTileImage(
-  provider: BasemapProvider, layer: 'base' | 'labels', retina: boolean, z: number, x: number, y: number,
-): HTMLImageElement | null {
-  const key = tileKey(provider.id, layer, retina, z, x, y);
-  const cached = tileCache.get(key);
-  if (cached instanceof HTMLImageElement) {
-    tileCache.delete(key);
-    tileCache.set(key, cached);
-    return cached;
-  }
-  if (cached === 'loading' || (typeof cached === 'number' && cached > performance.now())) return null;
-  if (loadingTiles >= MAX_TILE_LOADS) return null;
-  const url = layer === 'labels'
-    ? labelTileUrl(provider, z, x, y, retina)
-    : tileUrl(provider, z, x, y, retina);
-  if (!url) return null;
-  tileCache.set(key, 'loading');
-  loadingTiles++;
-  const img = new Image();
-  // CORS is required: a tainted canvas cannot be recorded into a video.
-  img.crossOrigin = 'anonymous';
-  img.decoding = 'async';
-  const finish = (entry: TileEntry) => {
-    loadingTiles--;
-    tileCache.delete(key);
-    tileCache.set(key, entry);
-    for (const [oldest, tile] of tileCache) {
-      if (tileCache.size <= TILE_CACHE_LIMIT) break;
-      if (tile !== 'loading') tileCache.delete(oldest);
-    }
-  };
-  img.onload = () => {
-    finish(img);
-    noteBasemapTile(provider.id, true);
-  };
-  img.onerror = () => {
-    finish(performance.now() + 60_000);
-    noteBasemapTile(provider.id, false);
-  };
-  img.src = url;
-  return null;
-}
-
+/**
+ * Draws the basemap for one frame.
+ *
+ * The zoom comes from `tilePlan()`: the most detailed zoom the per-frame tile budget allows,
+ * so the video shows sharp street tiles instead of an upscaled blur. Only the tiles that
+ * fall inside this frame are ever requested — a frame cost is a few dozen tiles, no matter
+ * how large the city is.
+ */
 function drawBasemap(ctx: CanvasRenderingContext2D, w: number, h: number, view: View, design: DesignSettings, dark: boolean) {
   const provider = basemapOf(design.basemap);
   if (!provider.url) return;
   // Retina tiles are sharper in the preview and in the exported video.
   const retina = provider.retina;
-  const tz = Math.max(1, Math.min(provider.maxZoom, Math.round(view.zoom)));
-  const scale = Math.pow(2, view.zoom - tz);
-  const tilePx = 256 * scale;
+  const plan = tilePlan(provider, view, w, h, design.mapDetail);
+  if (plan.count > TILE_BUDGET * 2) return; // absurdly wide frame: keep the schematic grid
+  const { z: tz, tilePx, originX, originY, x0, x1, y0, y1 } = plan;
   const n = Math.pow(2, tz);
-  const center = projectLL([view.lat, view.lng], tz);
-  const originX = center.x * scale - w / 2;
-  const originY = center.y * scale - h / 2;
-  const x0 = Math.floor(originX / tilePx);
-  const x1 = Math.floor((originX + w) / tilePx);
-  const y0 = Math.max(0, Math.floor(originY / tilePx));
-  const y1 = Math.min(n - 1, Math.floor((originY + h) / tilePx));
-  if ((x1 - x0 + 1) * (y1 - y0 + 1) > 160) return;
 
   const opacity = Math.max(0, Math.min(1, design.mapOpacity));
   const saturation = Math.max(0, Math.min(2, design.mapSaturation));
@@ -230,22 +181,22 @@ function drawBasemap(ctx: CanvasRenderingContext2D, w: number, h: number, view: 
       ctx.filter = `saturate(${saturation.toFixed(2)}) brightness(${brightness.toFixed(2)})`;
     } catch { /* older browsers: draw untinted tiles */ }
   }
-  const layers: ('base' | 'labels')[] = provider.labelUrl ? ['base', 'labels'] : ['base'];
-  layers.forEach((layer) => {
+  plan.layers.forEach((layer) => {
     for (let tx = x0; tx <= x1; tx++) {
       const wx = ((tx % n) + n) % n;
       for (let ty = y0; ty <= y1; ty++) {
         const dx = tx * tilePx - originX;
         const dy = ty * tilePx - originY;
-        const img = getTileImage(provider, layer, retina, tz, wx, ty);
+        const img = requestTile(provider, layer, retina, tz, wx, ty);
         if (img) {
           ctx.drawImage(img, dx, dy, tilePx + 0.5, tilePx + 0.5);
           continue;
         }
+        // Not there yet: upscale the closest cached parent tile so the map is never blank.
         for (let up = 1; up <= 3 && tz - up >= 1; up++) {
           const factor = 1 << up;
-          const pImg = tileCache.get(tileKey(provider.id, layer, retina, tz - up, Math.floor(wx / factor), Math.floor(ty / factor)));
-          if (pImg instanceof HTMLImageElement) {
+          const pImg = cachedTile(provider, layer, retina, tz - up, Math.floor(wx / factor), Math.floor(ty / factor));
+          if (pImg) {
             const sub = 256 / factor;
             ctx.drawImage(pImg, (wx % factor) * sub, (ty % factor) * sub, sub, sub, dx, dy, tilePx + 0.5, tilePx + 0.5);
             break;
