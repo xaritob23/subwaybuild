@@ -67,6 +67,8 @@ export function cleanDesign(raw: unknown): DesignSettings {
     mapSaturation: num(r.mapSaturation, 0, 1.6, d.mapSaturation),
     mapBrightness: num(r.mapBrightness, 0.6, 1.6, d.mapBrightness),
     mapVeil: num(r.mapVeil, 0, 0.75, d.mapVeil),
+    mapDetail: oneOf(r.mapDetail, ['camera', 'sharp', 'max'] as const, d.mapDetail),
+    mapPreload: bool(r.mapPreload, d.mapPreload),
     showAttribution: bool(r.showAttribution, d.showAttribution),
     stationRing: oneOf(r.stationRing, ['line', 'ink', 'white'] as const, d.stationRing),
     stationRingWidth: num(r.stationRingWidth, 0.3, 3, d.stationRingWidth),

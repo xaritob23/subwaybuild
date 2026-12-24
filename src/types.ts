@@ -209,6 +209,14 @@ export type StatsMode = 'total' | 'byNetwork' | 'byLine';
 export type DateStyle = 'short' | 'long' | 'numeric';
 export type FrameStyle = 'none' | 'solid';
 export type ScaleUnits = 'metric' | 'imperial';
+/**
+ * How sharp the basemap of the animation is:
+ * `camera` — tiles at the camera zoom (fastest, matches the editor map),
+ * `sharp` — one zoom level above the camera (crisper roads, 4× the tiles),
+ * `max` — the most detailed zoom the per-frame tile budget allows.
+ * The whole map is never downloaded: only tiles that enter a frame are fetched.
+ */
+export type MapDetail = 'camera' | 'sharp' | 'max';
 
 /**
  * The "animation design": one block of settings per element drawn on top of the map.
@@ -230,6 +238,10 @@ export interface DesignSettings {
   mapBrightness: number;
   /** White (light palette) / black (dark palette) veil over the map, 0..0.7. */
   mapVeil: number;
+  /** Detail of the basemap inside the video frame. */
+  mapDetail: MapDetail;
+  /** Download only the tiles of the upcoming frames before recording (recommended). */
+  mapPreload: boolean;
   /** Small basemap credit (Esri / OpenStreetMap) at the bottom of the frame. */
   showAttribution: boolean;
   /* ---- stations & labels ---- */
@@ -305,6 +317,8 @@ export const DEFAULT_DESIGN_SETTINGS: DesignSettings = {
   mapSaturation: 0.75,
   mapBrightness: 1.03,
   mapVeil: 0.2,
+  mapDetail: 'max',
+  mapPreload: true,
   showAttribution: true,
   stationRing: 'line',
   stationRingWidth: 1,
