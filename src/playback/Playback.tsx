@@ -14,7 +14,7 @@ import { recordCanvas, supportedVideoFormats, videoFrameSize, type VideoFormat, 
 import { BASEMAPS, BASEMAP_ORDER, basemapOf, onBasemapUnavailable, resetBasemapAvailability } from '../mapTiles';
 import { planWindowTiles, preloadWindow } from './preload';
 import { audioEngine, MUSIC_TRACKS, type SfxKind } from './audio';
-import { t, useT } from '../i18n';
+import { t, useLang, useT } from '../i18n';
 
 interface Props {
   state: AppState;
@@ -664,6 +664,8 @@ function SettingsDialog({ settings, formats, previewAspect, beats, onChange, onC
 
 export default function Playback({ state, dark, settings, onSettingsChange, onUpdateEventCaption, onClose, onAutoAssignDates, onHelp }: Props) {
   const t = useT();
+  // Language, so the stage labels (built inside buildTimeline → t()) follow a switch.
+  const lang = useLang();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -674,7 +676,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       follow: followCamera, trackGrowthSpeed: settings.trackGrowthSpeed, eventDurations: settings.eventDurations,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [state.stations, state.lines, state.transfers, state.closures, state.notes, canvasSize.w, canvasSize.h, followCamera, settings.trackGrowthSpeed, settings.eventDurations],
+    [state.stations, state.lines, state.transfers, state.closures, state.notes, canvasSize.w, canvasSize.h, followCamera, settings.trackGrowthSpeed, settings.eventDurations, lang],
   );
 
   // The exported file is rendered on its own canvas at the exact output resolution,
@@ -688,7 +690,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       follow: followCamera, trackGrowthSpeed: settings.trackGrowthSpeed, eventDurations: settings.eventDurations,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [state.stations, state.lines, state.transfers, state.closures, state.notes, exportSize.w, exportSize.h, followCamera, settings.trackGrowthSpeed, settings.eventDurations],
+    [state.stations, state.lines, state.transfers, state.closures, state.notes, exportSize.w, exportSize.h, followCamera, settings.trackGrowthSpeed, settings.eventDurations, lang],
   );
   // One tile zoom for the whole clip: the base map keeps its scale while the camera flies,
   // so tiles never pop in at another detail level mid-animation.
