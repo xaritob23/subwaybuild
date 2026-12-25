@@ -15,13 +15,20 @@ import {
   sortStationRenames, sortWPEvents, stationClosureScope, stepIsoDate, validStationMoves, wrapLatLng,
 } from './geo';
 import type { ClosureDraft } from './editor/ClosureEditor';
-import MapView, { findInsertion, TILES_KEYS, type TilesKey } from './editor/MapView';
+import MapView, { findInsertion, type TilesKey } from './editor/MapView';
 import Panel, { type PanelProps } from './editor/Panel';
 import Playback from './playback/Playback';
 import Timeline from './editor/Timeline';
 import Tutorial, { TUTORIAL_SEEN_KEY } from './Tutorial';
-import { normalizeTrackGrowthSpeed } from './playerSettings';
-import { onBasemapUnavailable, resetBasemapAvailability, resolveBasemapId } from './mapTiles';
+import MenuBar, { type MenuDef } from './desktop/MenuBar';
+import { AppSettingsDialog, ScenePicker } from './desktop/Dialogs';
+import { loadAppSettings, saveAppSettings, themeIsDark, type AppSettings } from './appSettings';
+import {
+  AUTOSAVE_ID, autosaveScene, listScenes, putScene, readScene,
+  autosavedScene, deleteScene, clearScenes, type SceneSummary,
+} from './scenes';
+import { normalizeEventDurations, normalizeTrackGrowthSpeed } from './playerSettings';
+import { BASEMAP_ORDER, BASEMAPS, onBasemapUnavailable, resetBasemapAvailability, resolveBasemapId } from './mapTiles';
 
 const today = () => new Date().toISOString().slice(0, 10);
 /** A date string if it parses as a date, otherwise null (used when loading JSON). */
@@ -60,7 +67,8 @@ export function cleanDesign(raw: unknown): DesignSettings {
   const basemap = resolveBasemapId(r.basemap) ?? d.basemap;
   const corners = ['top-left', 'top-right', 'bottom-left', 'bottom-right'] as const;
   return {
-    palette: oneOf(r.palette, ['light', 'dark', 'auto'] as const, d.palette),
+    // 'auto' (follow the editor theme) is gone: the animation has a palette of its own.
+    palette: oneOf(r.palette, ['light', 'dark'] as const, d.palette),
     font: oneOf(r.font, ['sans', 'condensed', 'serif', 'mono'] as const, d.font),
     basemap,
     mapOpacity: num(r.mapOpacity, 0.05, 1, d.mapOpacity),
@@ -152,6 +160,7 @@ function cleanSettings(raw: unknown, legacyAppearance?: unknown): PlayerSettings
     playbackSpeed: cleanSpeed(r.playbackSpeed, DEFAULT_PLAYER_SETTINGS.playbackSpeed),
     recordAtNormalSpeed: typeof r.recordAtNormalSpeed === 'boolean' ? r.recordAtNormalSpeed : DEFAULT_PLAYER_SETTINGS.recordAtNormalSpeed,
     trackGrowthSpeed: normalizeTrackGrowthSpeed(r.trackGrowthSpeed),
+    eventDurations: normalizeEventDurations(r.eventDurations),
     videoFormat: oneOf(r.videoFormat, ['mp4', 'webm'] as const, DEFAULT_PLAYER_SETTINGS.videoFormat),
     videoQuality: oneOf(r.videoQuality, ['4k', '1440p', '1080p', '720p', '480p'] as const, DEFAULT_PLAYER_SETTINGS.videoQuality),
     videoAspect: oneOf(r.videoAspect, ['16:9', '9:16', '1:1', 'source'] as const, DEFAULT_PLAYER_SETTINGS.videoAspect),
@@ -262,7 +271,10 @@ function buildDemoState(): AppState {
   return { stations, lines, transfers, closures, notes };
 }
 
-export default function App() {
+export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' } = {}) {
+  /** The desktop build adds a window menu and keeps scenes in the browser. */
+  const shell = variant === 'desktop';
+  const [appSettings, setAppSettings] = useState<AppSettings>(() => loadAppSettings({ autosave: shell }));
   const [state, setState] = useState<AppState>({ stations: {}, lines: {}, transfers: {}, closures: {}, notes: {}, captions: {} });
   const [activeLineId, setActiveLineId] = useState<string | null>(null);
   const [selectedStationId, setSelectedStationId] = useState<string | null>(null);
@@ -290,11 +302,14 @@ export default function App() {
   const [recordMoves, setRecordMoves] = useState(true);
   const [autoStepMonths, setAutoStepMonths] = useState<number>(0);
   const [settings, setSettings] = useState<PlayerSettings>(DEFAULT_PLAYER_SETTINGS);
-  const [dark, setDark] = useState(false);
-  const [tilesKey, setTilesKey] = useState<TilesKey>('esri-light');
+  const [dark, setDark] = useState(() => themeIsDark(appSettings.theme));
+  const [showAppSettings, setShowAppSettings] = useState(false);
+  const [scenePicker, setScenePicker] = useState(false);
+  const [scenes, setScenes] = useState<SceneSummary[]>(() => listScenes());
+  const [exited, setExited] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [showPlayback, setShowPlayback] = useState(false);
-  const [tutorialOpen, setTutorialOpen] = useState<boolean>(() => !tutorialSeen());
+  const [tutorialOpen, setTutorialOpen] = useState<boolean>(() => appSettings.showTutorial && !tutorialSeen());
   const [tutorialStep, setTutorialStep] = useState(0);
   const [toast, setToast] = useState<{ msg: string; id: number } | null>(null);
 
@@ -304,11 +319,32 @@ export default function App() {
   const fileRef = useRef<HTMLInputElement>(null);
   const toastTimer = useRef<number | undefined>(undefined);
 
+  // The editor draws on the same base map as the animation — one project, one map. The dark
+  // app theme is a UI preference and never swaps the tiles under the drawing.
+  const editorBasemap = settings.design.basemap;
+  const editorTilesKey = (BASEMAPS[editorBasemap as keyof typeof BASEMAPS]?.url ? editorBasemap : 'esri-light') as TilesKey;
+  const setEditorBasemap = (id: string) => {
+    resetBasemapAvailability();
+    setSettings((prev) => ({ ...prev, design: { ...prev.design, basemap: resolveBasemapId(id) ?? prev.design.basemap } }));
+  };
+
   const events: MapEvent[] = useMemo(() => deriveEvents(state), [state]);
   /** The Timeline date as a timestamp: the editor map is drawn as it is on this day. */
   const editorT = parseDate(editorDate) ?? parseDate(today()) ?? Date.now();
 
   useEffect(() => { document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light'); }, [dark]);
+
+  // The theme is an app preference: it is stored with the app, not with the project, and it
+  // only ever affects the editor chrome — the animation has a palette of its own.
+  useEffect(() => { setDark(themeIsDark(appSettings.theme)); }, [appSettings.theme]);
+  useEffect(() => { saveAppSettings(appSettings); }, [appSettings]);
+  useEffect(() => {
+    if (appSettings.theme !== 'system') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => setDark(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [appSettings.theme]);
 
   useEffect(() => {
     if (!closureDraft || showPlayback || tutorialOpen) return;
@@ -340,11 +376,11 @@ export default function App() {
 
   // If a tile service stops answering (retired basemap, blocking, offline), switch the editor
   // map to OpenStreetMap instead of leaving an empty background.
-  const tilesKeyRef = useRef(tilesKey);
-  tilesKeyRef.current = tilesKey;
+  const editorBasemapRef = useRef(editorBasemap);
+  editorBasemapRef.current = editorBasemap;
   useEffect(() => onBasemapUnavailable((failed, fallback) => {
-    if (tilesKeyRef.current !== failed) return;
-    setTilesKey((fallback === 'none' ? 'osm' : fallback) as TilesKey);
+    if (editorBasemapRef.current !== failed) return;
+    setEditorBasemap(fallback === 'none' ? 'osm' : fallback);
     showToast('That basemap is unavailable — switched to OpenStreetMap');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), []);
@@ -1100,15 +1136,17 @@ export default function App() {
     } catch { showToast('Search failed'); }
   };
 
+  /** Everything a project file holds: the map, the animation settings and the view state. */
+  const projectPayload = () => ({
+    version: 33,
+    savedAt: new Date().toISOString(),
+    stations: state.stations, lines: state.lines, transfers: state.transfers ?? {}, closures: state.closures ?? {}, notes: state.notes ?? {}, captions: state.captions ?? {},
+    playerSettings: settings,
+    settings: { dark, tilesKey: editorBasemap, editorDate, recordMoves },
+  });
+
   const saveToFile = () => {
-    const data = {
-      version: 33,
-      savedAt: new Date().toISOString(),
-      stations: state.stations, lines: state.lines, transfers: state.transfers ?? {}, closures: state.closures ?? {}, notes: state.notes ?? {}, captions: state.captions ?? {},
-      playerSettings: settings,
-      settings: { dark, tilesKey, editorDate, recordMoves },
-    };
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify(projectPayload(), null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -1120,14 +1158,10 @@ export default function App() {
 
   const loadFromFile = () => fileRef.current?.click();
 
-  const handleFileLoad = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onerror = () => showToast('Could not read file');
-    reader.onload = (ev) => {
+  /** Load a project (file contents or a scene from this browser) into the editor. */
+  const applyProjectData = (raw: unknown, name = 'project'): boolean => {
       try {
-        const data = JSON.parse(String(ev.target?.result));
+        const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
         if (!data || typeof data !== 'object' || (!data.lines && !data.lineMeta && !data.stations)) throw new Error('Not a subway map file');
 
         // 1. Stations
@@ -1371,35 +1405,179 @@ export default function App() {
         const s = data.settings ?? {};
         if (typeof s.dark === 'boolean') setDark(s.dark);
         else if (s.theme === 'dark' || s.theme === 'light') setDark(s.theme === 'dark');
-        if (TILES_KEYS.some((t) => t.id === s.tilesKey)) setTilesKey(s.tilesKey as TilesKey);
+        // Older projects kept the editor tiles apart from the animation; unify them.
+        const legacyTiles = resolveBasemapId(s.tilesKey);
         if (typeof s.editorDate === 'string') setEditorDate(s.editorDate);
         setRecordMoves(s.recordMoves !== false && s.recordWaypointMoves !== false);
-        setSettings(cleanSettings(data.playerSettings, data.appearance));
+        const loaded = cleanSettings(data.playerSettings, data.appearance);
+        const designSaysMap = Boolean((data.playerSettings as Record<string, unknown> | undefined)
+          && typeof (data.playerSettings as { design?: unknown }).design === 'object');
+        setSettings(legacyTiles && !designSaysMap ? { ...loaded, design: { ...loaded.design, basemap: legacyTiles } } : loaded);
 
         const pts = Object.values(stations).map((st) => st.latlng);
         if (pts.length && mapRef.current) {
           mapRef.current.fitBounds([[Math.min(...pts.map((p) => p[0])), Math.min(...pts.map((p) => p[1]))], [Math.max(...pts.map((p) => p[0])), Math.max(...pts.map((p) => p[1]))]], { padding: [45, 45], maxZoom: 14 });
         }
-        showToast(`Loaded ${Object.keys(stations).length} stations, ${Object.keys(lines).length} lines`);
+        showToast(`Opened ${name}: ${Object.keys(stations).length} stations, ${Object.keys(lines).length} lines`);
+        return true;
       } catch (err) {
         showToast('Load failed: ' + (err instanceof Error ? err.message : 'unknown error'));
+        return false;
       }
-    };
+  };
+
+  const handleFileLoad = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onerror = () => showToast('Could not read file');
+    reader.onload = (ev) => { applyProjectData(String(ev.target?.result), file.name); };
     reader.readAsText(file);
     e.target.value = '';
   };
 
-  const clearAll = () => {
-    if (!window.confirm('Clear the whole map?')) return;
+  const resetScene = () => {
     setState({ stations: {}, lines: {}, transfers: {}, closures: {}, notes: {}, captions: {} });
     setActiveLineId(null);
     setSelectedStationId(null);
     setSelectedWaypointId(null);
     setClosureDraft(null);
+    setContinuation(null);
+  };
+
+  const clearAll = () => {
+    if (!window.confirm('Clear the whole map?')) return;
+    resetScene();
     showToast('Cleared');
   };
 
-  const toggleDark = () => setDark((d) => !d);
+  const newScene = () => {
+    if (!window.confirm('Start a new scene? The map on the screen will be cleared (saved scenes stay).')) return;
+    resetScene();
+    setEditorDate(today());
+    showToast('New scene');
+  };
+
+  /** Save the current scene in this browser (File ▸ Save scene). */
+  const saveSceneNow = () => {
+    const stamp = new Date().toLocaleString();
+    const suggested = `Scene ${stamp}`;
+    const asked = window.prompt('Scene name', suggested);
+    if (asked === null) return;
+    const name = asked.trim() || suggested;
+    const data = JSON.stringify(projectPayload());
+    // Saving under an existing name replaces that scene instead of piling up copies.
+    const same = scenes.find((sc) => sc.name === name);
+    const summary = putScene(same?.id ?? `s${Date.now()}`, data, name);
+    setScenes(listScenes());
+    showToast(summary ? `Scene “${name}” saved` : 'Could not save the scene — browser storage is full');
+  };
+
+  const openScene = (id: string) => {
+    const data = readScene(id);
+    setScenePicker(false);
+    if (!data) { showToast('That scene is gone'); return; }
+    applyProjectData(data, id === AUTOSAVE_ID ? 'autosave' : 'scene');
+  };
+
+  const removeScene = (id: string) => {
+    deleteScene(id);
+    setScenes(listScenes());
+  };
+
+  const exitApp = () => {
+    if (appSettings.autosave) {
+      try { autosaveScene(JSON.stringify(projectPayload())); } catch { /* ignore */ }
+    }
+    window.close();
+    // A browser window cannot always close itself — offer a way back instead.
+    window.setTimeout(() => setExited(true), 220);
+  };
+
+  const setTheme = (theme: AppSettings['theme']) => {
+    setAppSettings((prev) => ({ ...prev, theme }));
+    setDark(themeIsDark(theme));
+  };
+
+  const toggleDark = () => setTheme(dark ? 'light' : 'dark');
+
+  // Keep the scene in this browser while the user works (File ▸ Open scene lists it).
+  useEffect(() => {
+    if (!appSettings.autosave) return;
+    const timer = window.setTimeout(() => {
+      try { autosaveScene(JSON.stringify(projectPayload())); } catch { /* quota */ }
+    }, 1200);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [appSettings.autosave, state, settings, editorDate, dark]);
+
+  // Reopen the last scene on start, once the editor is mounted.
+  const restoredRef = useRef(false);
+  useEffect(() => {
+    if (restoredRef.current) return;
+    restoredRef.current = true;
+    if (!appSettings.restoreLast) return;
+    const data = readScene(AUTOSAVE_ID);
+    if (data) applyProjectData(data, 'autosave');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ---- Desktop window menu ----
+  const menuDefs: MenuDef[] = [
+    {
+      label: 'File',
+      items: [
+        { label: 'New scene', hint: 'Ctrl+N', onSelect: newScene },
+        { label: 'Open scene…', hint: 'Ctrl+O', onSelect: () => { setScenes(listScenes()); setScenePicker(true); } },
+        { label: 'Save scene', hint: 'Ctrl+S', onSelect: saveSceneNow },
+        { separator: true },
+        { label: 'Open a project file…', onSelect: loadFromFile },
+        { label: 'Save to a file…', onSelect: saveToFile },
+        { separator: true },
+        { label: 'Load the demo map', onSelect: loadDemo },
+        { label: 'Clear everything', onSelect: clearAll },
+        { separator: true },
+        { label: 'Exit', hint: 'Ctrl+Q', onSelect: exitApp },
+      ],
+    },
+    {
+      label: 'View',
+      items: [
+        { label: 'Animation', hint: 'Ctrl+Enter', onSelect: () => setShowPlayback(true) },
+        { label: 'Dark theme', hint: dark ? 'on' : 'off', onSelect: toggleDark },
+        { label: 'Tutorial', onSelect: () => openTutorial(0) },
+      ],
+    },
+    {
+      label: 'Settings',
+      items: [
+        { label: 'Application settings…', onSelect: () => { setScenes(listScenes()); setShowAppSettings(true); } },
+      ],
+    },
+  ];
+
+  useEffect(() => {
+    if (!shell) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+      const run: Record<string, (() => void) | undefined> = {
+        n: newScene,
+        o: () => { setScenes(listScenes()); setScenePicker(true); },
+        s: saveSceneNow,
+        q: exitApp,
+        Enter: () => setShowPlayback(true),
+      };
+      const fn = run[e.key] ?? run[e.key.toLowerCase()];
+      if (!fn) return;
+      e.preventDefault();
+      fn();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shell, dark, scenes, state, settings]);
 
   const activeLine = activeLineId ? state.lines[activeLineId] : null;
   const modeLabel = closureDraft
@@ -1409,11 +1587,18 @@ export default function App() {
       : `Line ${activeLine.label} — click to add ${editMode === 'waypoint' ? 'waypoints' : 'stations'} · 1 station · 2 waypoint · drag markers to move`;
 
   return (
-    <div className="flex h-dvh w-screen overflow-hidden bg-[var(--bg)] text-[var(--text)]">
+    <div className={(shell ? 'flex h-dvh w-screen flex-col overflow-hidden ' : 'flex h-dvh w-screen overflow-hidden ') + 'bg-[var(--bg)] text-[var(--text)]'}>
+      {shell && (
+        <MenuBar
+          menus={menuDefs}
+          right={<span className="pr-1 text-[10px] font-semibold text-[var(--text-2)]">Desktop build</span>}
+        />
+      )}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
       <div className="relative isolate min-w-0 flex-1">
         <MapView
           state={state} activeLineId={activeLineId} selectedStationId={selectedStationId} selectedWaypointId={selectedWaypointId}
-          closureSelection={closureDraft} editMode={editMode} tilesKey={tilesKey} dark={dark} simT={editorT}
+          closureSelection={closureDraft} editMode={editMode} tilesKey={editorTilesKey} simT={editorT}
           continuationAnchorId={continuation && continuation.lineId === activeLineId ? continuation.afterStationId : null}
           onMapReady={(m) => { mapRef.current = m; }}
           onSelectStation={setSelectedStationId} onSelectWaypoint={setSelectedWaypointId}
@@ -1423,9 +1608,10 @@ export default function App() {
         />
 
         <div className="absolute right-3 top-3 z-[750]">
-          <select aria-label="Map tiles" value={tilesKey} onChange={(e) => { resetBasemapAvailability(); setTilesKey(e.target.value as TilesKey); }}
+          <select aria-label="Map tiles" value={editorBasemap} onChange={(e) => setEditorBasemap(e.target.value)}
+            title="The editor shows the same map as the animation"
             className="rounded-md border border-[var(--border)] bg-[var(--panel)] px-2 py-1 text-[11px] font-semibold text-[var(--text)] shadow">
-            {TILES_KEYS.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+            {BASEMAP_ORDER.map((id) => <option key={id} value={id}>{BASEMAPS[id].label}</option>)}
           </select>
         </div>
 
@@ -1482,11 +1668,43 @@ export default function App() {
         onLoadDemo={loadDemo} onHelp={() => openTutorial(0)}
         onSave={saveToFile} onLoad={loadFromFile} onAnimate={() => setShowPlayback(true)} onClearAll={clearAll}
       />
+      </div>
 
       {showPlayback && (
         <Playback state={state} dark={dark} settings={settings} onSettingsChange={setSettings}
           onUpdateEventCaption={updateEventCaption}
           onClose={() => setShowPlayback(false)} onAutoAssignDates={autoAssignDates} onHelp={() => openTutorial(6)} />
+      )}
+
+      {shell && showAppSettings && (
+        <AppSettingsDialog
+          settings={appSettings}
+          onChange={setAppSettings}
+          onClose={() => setShowAppSettings(false)}
+          scenes={scenes}
+          onDeleteScene={removeScene}
+          onClearScenes={() => { clearScenes(); setScenes(listScenes()); showToast('Saved scenes cleared'); }}
+        />
+      )}
+
+      {shell && scenePicker && (
+        <ScenePicker
+          autosave={autosavedScene()}
+          scenes={scenes}
+          onOpen={openScene}
+          onOpenFile={() => { setScenePicker(false); loadFromFile(); }}
+          onDelete={removeScene}
+          onClose={() => setScenePicker(false)}
+        />
+      )}
+
+      {shell && exited && (
+        <div className="fixed inset-0 z-[1300] flex flex-col items-center justify-center gap-4 bg-[var(--bg)] text-[var(--text)]">
+          <span className="text-3xl">🚇</span>
+          <p className="text-sm font-semibold">The window was closed.</p>
+          <p className="max-w-sm text-center text-xs text-[var(--text-2)]">The browser blocked the close — your work is saved in this browser, so you can simply start again.</p>
+          <button type="button" onClick={() => setExited(false)} className="rounded-md bg-[var(--accent)] px-4 py-1.5 text-xs font-bold text-white">Start again</button>
+        </div>
       )}
 
       <Tutorial open={tutorialOpen} initialStep={tutorialStep} onClose={() => setTutorialOpen(false)} />

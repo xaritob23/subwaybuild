@@ -66,6 +66,12 @@ export interface TimelineOptions {
   follow?: boolean;
   /** Multiplier applied only to the drawing of newly opened track. */
   trackGrowthSpeed?: number;
+  /**
+   * Per-event travel time in seconds, keyed by the stage timestamp. When a stage has an
+   * entry, its action lasts exactly that long and the camera is placed accordingly
+   * (a short stage is shown from further away, a long one from closer).
+   */
+  eventDurations?: Record<string, number>;
 }
 
 export interface TimelineSample {
@@ -194,7 +200,10 @@ function flyDurationMs(from: View, to: View): number {
   return Math.round(Math.max(1050, Math.min(1750, 950 + distPx * 0.45)));
 }
 
-function planGrowth(state: AppState, ts: number, view: View, overview: View, w: number, h: number, speed: number, follow: boolean) {
+function planGrowth(
+  state: AppState, ts: number, view: View, overview: View, w: number, h: number, speed: number, follow: boolean,
+  durationMs?: number | null,
+) {
   const distancesByLine = new Map<string, readonly number[]>();
   let longestPoints: PathPoint[] = [];
   let length = 0;
@@ -220,14 +229,27 @@ function planGrowth(state: AppState, ts: number, view: View, overview: View, w: 
     }
   }
   if (length <= 1e-9) return null;
-  const wanted = Z_REF + Math.log2((Math.min(w, h) * 1.6) / length);
   const lo = Math.max(view.zoom + 0.5, overview.zoom + 1.2);
   const hi = Math.min(overview.zoom + 3.2, 16.5);
-  const zoom = Math.max(1.5, Math.min(Math.max(wanted, lo), hi));
   // One screen-space pace; longer runs take proportionally more time instead of speeding up.
   const speedPx = GROWTH_PX_PER_MS * speed;
-  const distancePerMs = speedPx / Math.pow(2, zoom - Z_REF);
-  const actionMs = length / distancePerMs;
+  let zoom: number;
+  let actionMs: number;
+  if (durationMs && durationMs > 0) {
+    // The stage has a time of its own: the camera distance follows it. The same on-screen
+    // pace is kept, so a stage that takes longer is watched from closer and a quick one
+    // from further away — without the track ever racing or crawling.
+    actionMs = Math.max(250, durationMs);
+    // A stage with a time of its own may legitimately be shown wider than the framing of the
+    // section (a very quick opening), so the lower bound is relaxed for it.
+    const timeLo = Math.max(1.5, Math.min(lo, overview.zoom - 0.8));
+    zoom = Math.max(1.5, Math.min(Math.max(Z_REF + Math.log2((speedPx * actionMs) / length), timeLo), hi));
+  } else {
+    const wanted = Z_REF + Math.log2((Math.min(w, h) * 1.6) / length);
+    zoom = Math.max(1.5, Math.min(Math.max(wanted, lo), hi));
+    actionMs = length / (speedPx / Math.pow(2, zoom - Z_REF));
+  }
+  const distancePerMs = length / actionMs;
   const growth: TrackGrowth = { length, distancePerMs, distancesByLine };
   const track: FollowTrack | null = follow ? {
     path: integratePath(measurePath(longestPoints)), zoom,
@@ -308,8 +330,12 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
     if (surveys) view = { ...overview };
     // Calculate growth independently of camera mode, including on overview/note days.
     const opensTrack = evs.some((e) => e.kind === 'station' || e.kind === 'line' || e.kind === 'transfer' || e.kind === 'close' || e.kind === 'reopen');
-    const plan = opensTrack ? planGrowth(state, ts, view, overview, safeW, safeH, growthSpeed, Boolean(opts.follow) && !surveys) : null;
-    const actionMs = plan?.actionMs ?? ACTION_MS;
+    const customSec = opts.eventDurations?.[String(ts)];
+    const customMs = customSec && customSec > 0 ? customSec * 1000 : null;
+    const plan = opensTrack
+      ? planGrowth(state, ts, view, overview, safeW, safeH, growthSpeed, Boolean(opts.follow) && !surveys, customMs)
+      : null;
+    const actionMs = plan?.actionMs ?? customMs ?? ACTION_MS;
     const summary = summarizeBeat(evs, state);
     const beat: TimelineBeat = {
       id: `beat_${ts}_${index}`, index, date: evs[0].date, ts, events: evs, ...summary, highlightPts, view,
@@ -363,6 +389,16 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
   const endSimT = maxVanish !== null && maxVanish > lastTs ? maxVanish + DAY : lastTs;
   const outroFlyMs = endSimT > lastTs ? Math.max(OUTRO_FLY_MS, 1800) : OUTRO_FLY_MS;
   return { beats, overview, endSimT, totalDurationMs: cursor + outroFlyMs + OUTRO_HOLD_MS, introHoldMs: INTRO_HOLD_MS, introFlyMs: INTRO_FLY_MS, outroFlyMs, outroHoldMs: OUTRO_HOLD_MS };
+}
+
+/**
+ * Camera views sampled across the whole clip — used to choose one base-map zoom for the
+ * animation, so the tiles never change scale while the camera flies.
+ */
+export function sampleViews(tl: BuiltTimeline, w: number, h: number, steps = 96): View[] {
+  const out: View[] = [];
+  for (let i = 0; i <= steps; i++) out.push(evaluateTimeline(tl, (tl.totalDurationMs * i) / steps, w, h).view);
+  return out;
 }
 
 /** Preserve the current beat and its progress when timing settings rebuild the timeline. */

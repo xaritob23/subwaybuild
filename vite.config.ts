@@ -8,8 +8,15 @@ import { viteSingleFile } from "vite-plugin-singlefile";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// https://vite.dev/config/
-export default defineConfig({
+/**
+ * Two builds from one codebase:
+ *   npm run build          → dist/index.html        (the website, single file)
+ *   npm run build:desktop  → dist-desktop/desktop.html (the desktop build, single file)
+ * The desktop entry mounts the same editor with a window menu (File / View / Settings).
+ */
+export default defineConfig(({ mode }) => {
+  const desktop = mode === 'desktop';
+  return {
   plugins: [react(), tailwindcss(), viteSingleFile()],
   resolve: {
     alias: {
@@ -25,4 +32,6 @@ export default defineConfig({
     watch: { ignored: ["**/docs/**", "**/dist/**", "**/standalone.html"] },
   },
   preview: { host: "0.0.0.0", allowedHosts: true },
+  build: desktop ? { outDir: "dist-desktop", rollupOptions: { input: "desktop.html" } } : {},
+  };
 });

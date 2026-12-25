@@ -24,6 +24,7 @@ export function planWindowTiles(
   fromMs: number,
   toMs: number,
   stepMs = 220,
+  tileZoom?: number | null,
 ): TileRef[] {
   const provider = basemapOf(design.basemap);
   if (!provider.url || size.w < 2 || size.h < 2) return [];
@@ -33,7 +34,7 @@ export function planWindowTiles(
   const seen = new Set<string>();
   for (let u = Math.max(0, fromMs); u <= last; u += step) {
     const sample = evaluateTimeline(timeline, u, size.w, size.h);
-    for (const ref of planTileRefs(provider, sample.view, size.w, size.h, design.mapDetail)) {
+    for (const ref of planTileRefs(provider, sample.view, size.w, size.h, design.mapDetail, tileZoom)) {
       const id = `${ref.layer}/${ref.z}/${ref.x}/${ref.y}`;
       if (seen.has(id)) continue;
       seen.add(id);
@@ -51,9 +52,9 @@ export async function preloadWindow(
   design: DesignSettings,
   fromMs: number,
   toMs: number,
-  hooks: PreloadHooks & { stepMs?: number } = {},
+  hooks: PreloadHooks & { stepMs?: number; tileZoom?: number | null } = {},
 ): Promise<PreloadProgress> {
-  const tiles = planWindowTiles(timeline, size, design, fromMs, toMs, hooks.stepMs);
+  const tiles = planWindowTiles(timeline, size, design, fromMs, toMs, hooks.stepMs, hooks.tileZoom);
   if (!tiles.length) return { total: 0, loaded: 0, failed: 0 };
   return preloadTiles(basemapOf(design.basemap), tiles, hooks);
 }

@@ -200,7 +200,11 @@ export interface CustomMusicTrack {
 export type Corner = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
 
 export type DesignFont = 'sans' | 'condensed' | 'serif' | 'mono';
-export type DesignPalette = 'light' | 'dark' | 'auto';
+/**
+ * Look of the animation. It never follows the app's own theme: the dark theme of the editor
+ * is a UI preference and must not change how the exported animation looks.
+ */
+export type DesignPalette = 'light' | 'dark';
 export type StationRingSource = 'line' | 'ink' | 'white';
 export type InterchangeStyle = 'double' | 'single' | 'disc';
 export type LabelDensity = 'auto' | 'all' | 'major';
@@ -333,7 +337,7 @@ export const DEFAULT_DESIGN_SETTINGS: DesignSettings = {
   showDate: true,
   dateStyle: 'short',
   dateLayout: 'below',
-  showCounters: false,
+  showCounters: true,
   inkColor: '#111318',
   showCaption: true,
   captionAnchor: 'bottom-left',
@@ -394,6 +398,12 @@ export interface PlayerSettings {
   recordAtNormalSpeed: boolean;
   /** Speed of opening new track, independent of the overall playback speed. */
   trackGrowthSpeed: number;
+  /**
+   * Per-event travel time in seconds, keyed by the stage timestamp (`String(beat.ts)`).
+   * A stage without an entry plays at the automatic pace; the camera distance follows the
+   * chosen time (a short event is shown from further away, a long one from closer).
+   */
+  eventDurations: Record<string, number>;
   /** Per-element look of the animation (HUD, legend, basemap, markers…). */
   design: DesignSettings;
   /** Video output */
@@ -427,6 +437,7 @@ export const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   playbackSpeed: 1,
   recordAtNormalSpeed: true,
   trackGrowthSpeed: DEFAULT_TRACK_GROWTH_SPEED,
+  eventDurations: {},
   videoFormat: 'mp4',
   videoQuality: '1080p',
   videoAspect: '16:9',

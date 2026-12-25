@@ -3,9 +3,13 @@ import {
   DEFAULT_DESIGN_SETTINGS, type AppState, type Corner, type DesignSettings, type PlayerSettings,
 } from '../types';
 import { fmtDate, projectLL, unprojectLL } from '../geo';
-import { normalizeTrackGrowthSpeed, TRACK_GROWTH_SPEED_MAX, TRACK_GROWTH_SPEED_MIN } from '../playerSettings';
+import {
+  clampEventDuration, EVENT_DURATION_MAX, EVENT_DURATION_MIN, normalizeEventDurations,
+  normalizeTrackGrowthSpeed, TRACK_GROWTH_SPEED_MAX, TRACK_GROWTH_SPEED_MIN,
+} from '../playerSettings';
 import { drawScene } from './render';
-import { buildTimeline, evaluateTimeline, remapTimelineTime, type BuiltTimeline, type TimelineBeat, type View } from './timeline';
+import { buildTimeline, evaluateTimeline, remapTimelineTime, sampleViews, type BuiltTimeline, type TimelineBeat, type View } from './timeline';
+import { animationTileZoom } from './tiles';
 import { recordCanvas, supportedVideoFormats, videoFrameSize, type VideoFormat, type VideoSession } from './video';
 import { BASEMAPS, BASEMAP_ORDER, basemapOf, onBasemapUnavailable, resetBasemapAvailability } from '../mapTiles';
 import { planWindowTiles, preloadWindow } from './preload';
@@ -154,9 +158,11 @@ function SelectRow({ label, value, options, onChange }: {
   );
 }
 
-function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }: {
+function SettingsDialog({ settings, formats, previewAspect, beats, onChange, onClose }: {
   settings: PlayerSettings;
   formats: VideoFormat[];
+  /** Stages of the current timeline, listed in the timing section. */
+  beats: TimelineBeat[];
   /** Preview dimensions, used to preview the 'Preview' frame shape. */
   previewAspect: { w: number; h: number };
   onChange: (next: PlayerSettings) => void;
@@ -368,7 +374,7 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
                     className="h-7 w-12 cursor-pointer rounded border border-[var(--border)]" />
                 </label>
                 <SelectRow label="Palette" value={design.palette}
-                  options={[{ value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }, { value: 'auto', label: 'Editor theme' }]}
+                  options={[{ value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }]}
                   onChange={(v) => setDesign({ palette: v as DesignSettings['palette'] })} />
                 <SelectRow label="Font" value={design.font}
                   options={[{ value: 'sans', label: 'Sans' }, { value: 'condensed', label: 'Condensed' }, { value: 'serif', label: 'Serif' }, { value: 'mono', label: 'Mono' }]}
@@ -499,6 +505,50 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
                 <p className="text-[10px] leading-snug text-[var(--text-2)]">
                   Lower values draw new sections more slowly. This is separate from the overall animation speed and applies to both camera modes and video.
                 </p>
+              </div>
+              <div className="border-t border-[var(--border)] pt-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">⏱ Time of each stage</div>
+                  {Object.keys(settings.eventDurations ?? {}).length > 0 && (
+                    <button type="button" onClick={() => set({ eventDurations: {} })}
+                      className="text-[10px] font-semibold text-[var(--accent)] hover:underline">reset all</button>
+                  )}
+                </div>
+                <p className="mb-1 text-[10px] leading-snug text-[var(--text-2)]">
+                  How long a stage takes to play. The camera distance follows this time: a stage that lasts longer is shown from
+                  closer, a quick one from further away. Empty = automatic (the camera frames the section).
+                </p>
+                <div className="max-h-56 space-y-0.5 overflow-y-auto pr-1">
+                  {beats.length === 0 && <p className="py-1 text-[11px] text-[var(--text-2)]">No stages yet.</p>}
+                  {beats.map((b) => {
+                    const key = String(b.ts);
+                    const custom = settings.eventDurations?.[key];
+                    return (
+                      <label key={b.id} className="flex items-center gap-2 rounded-md px-1 py-0.5 text-[11px] hover:bg-[var(--panel-2)]">
+                        <span className="w-[54px] flex-shrink-0 font-mono text-[10px] text-[var(--text-2)]">{b.date}</span>
+                        <span className="min-w-0 flex-1 truncate text-[var(--text)]" title={`${b.title} — ${b.detail}`}>{b.title}</span>
+                        <input
+                          type="number" min={EVENT_DURATION_MIN} max={EVENT_DURATION_MAX} step={0.5}
+                          aria-label={`Time of ${b.title}`}
+                          value={custom ?? ''}
+                          placeholder={(Math.max(0.5, b.actionMs / 1000)).toFixed(1)}
+                          onChange={(e) => {
+                            const raw = e.target.value.trim();
+                            const next = { ...(settings.eventDurations ?? {}) };
+                            if (!raw) delete next[key];
+                            else {
+                              const v = Number(raw);
+                              if (!Number.isFinite(v) || v <= 0) return;
+                              next[key] = clampEventDuration(v);
+                            }
+                            set({ eventDurations: normalizeEventDurations(next) });
+                          }}
+                          className="w-16 rounded-md border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-right text-[11px] text-[var(--text)]" />
+                        <span className="w-3 flex-shrink-0 text-[10px] text-[var(--text-2)]">s</span>
+                      </label>
+                    );
+                  })}
+                </div>
               </div>
               <div className="border-t border-[var(--border)] pt-2">
                 <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">⏩ Animation speed</div>
@@ -645,9 +695,11 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
   const [canvasSize, setCanvasSize] = useState<{ w: number; h: number }>({ w: 960, h: 600 });
   const followCamera = settings.cameraMode === 'follow';
   const timeline: BuiltTimeline = useMemo(
-    () => buildTimeline(state, canvasSize.w, canvasSize.h, { follow: followCamera, trackGrowthSpeed: settings.trackGrowthSpeed }),
+    () => buildTimeline(state, canvasSize.w, canvasSize.h, {
+      follow: followCamera, trackGrowthSpeed: settings.trackGrowthSpeed, eventDurations: settings.eventDurations,
+    }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [state.stations, state.lines, state.transfers, state.closures, state.notes, canvasSize.w, canvasSize.h, followCamera, settings.trackGrowthSpeed],
+    [state.stations, state.lines, state.transfers, state.closures, state.notes, canvasSize.w, canvasSize.h, followCamera, settings.trackGrowthSpeed, settings.eventDurations],
   );
 
   // The exported file is rendered on its own canvas at the exact output resolution,
@@ -657,9 +709,21 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
     [settings.videoQuality, settings.videoAspect, canvasSize.w, canvasSize.h],
   );
   const exportTimeline: BuiltTimeline = useMemo(
-    () => buildTimeline(state, exportSize.w, exportSize.h, { follow: followCamera, trackGrowthSpeed: settings.trackGrowthSpeed }),
+    () => buildTimeline(state, exportSize.w, exportSize.h, {
+      follow: followCamera, trackGrowthSpeed: settings.trackGrowthSpeed, eventDurations: settings.eventDurations,
+    }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [state.stations, state.lines, state.transfers, state.closures, state.notes, exportSize.w, exportSize.h, followCamera, settings.trackGrowthSpeed],
+    [state.stations, state.lines, state.transfers, state.closures, state.notes, exportSize.w, exportSize.h, followCamera, settings.trackGrowthSpeed, settings.eventDurations],
+  );
+  // One tile zoom for the whole clip: the base map keeps its scale while the camera flies,
+  // so tiles never pop in at another detail level mid-animation.
+  const previewTileZoom = useMemo(
+    () => animationTileZoom(basemapOf(settings.design.basemap), sampleViews(timeline, canvasSize.w, canvasSize.h), canvasSize.w, canvasSize.h, settings.design.mapDetail),
+    [timeline, canvasSize.w, canvasSize.h, settings.design.basemap, settings.design.mapDetail],
+  );
+  const exportTileZoom = useMemo(
+    () => animationTileZoom(basemapOf(settings.design.basemap), sampleViews(exportTimeline, exportSize.w, exportSize.h), exportSize.w, exportSize.h, settings.design.mapDetail),
+    [exportTimeline, exportSize.w, exportSize.h, settings.design.basemap, settings.design.mapDetail],
   );
   const exportCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const ensureExportCanvas = (w: number, h: number): HTMLCanvasElement => {
@@ -704,8 +768,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
   const preloadAbortRef = useRef<AbortController | null>(null);
   const previousTimelineRef = useRef(timeline);
 
-  const liveRef = useRef({ state, timeline, exportTimeline, exportSize, dark, speedMul: settings.playbackSpeed, settings });
-  liveRef.current = { state, timeline, exportTimeline, exportSize, dark, speedMul: settings.playbackSpeed, settings };
+  const liveRef = useRef({ state, timeline, exportTimeline, exportSize, dark, speedMul: settings.playbackSpeed, settings, previewTileZoom, exportTileZoom });
+  liveRef.current = { state, timeline, exportTimeline, exportSize, dark, speedMul: settings.playbackSpeed, settings, previewTileZoom, exportTileZoom };
   manualViewRef.current = manualView;
 
   useLayoutEffect(() => {
@@ -784,7 +848,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
     if (st.busy) return;
     st.busy = true;
     st.lastAt = performance.now();
-    void preloadWindow(tl, size, design, fromU, fromU + ms, { stepMs: 240 })
+    const tileZoom = tl === liveRef.current.exportTimeline ? liveRef.current.exportTileZoom : liveRef.current.previewTileZoom;
+    void preloadWindow(tl, size, design, fromU, fromU + ms, { stepMs: 240, tileZoom })
       .catch(() => undefined)
       .finally(() => { st.busy = false; });
   };
@@ -859,6 +924,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
         showLineNumbers: p.settings.design.showLineNumbers, showStationRipple: p.settings.design.showStationRipple,
         design: p.settings.design,
         growthDistance: sample.growthDistance, actionMs: sample.focusBeat?.actionMs,
+        tileZoom: recordingNow ? p.exportTileZoom : p.previewTileZoom,
       });
 
       const ctx = canvas.getContext('2d');
@@ -1036,6 +1102,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       showLineNumbers: settings.design.showLineNumbers, showStationRipple: settings.design.showStationRipple,
       design: settings.design,
       growthDistance: sample.growthDistance, actionMs: sample.focusBeat?.actionMs,
+      tileZoom: exportTileZoom,
     }, state);
   };
 
@@ -1049,7 +1116,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       const stopAt = window.setTimeout(() => ac.abort(), 2500);
       try {
         await preloadWindow(exportTimeline, { w: exp.width, h: exp.height }, settings.design,
-          uRef.current, uRef.current + 1, { signal: ac.signal, stepMs: 200 });
+          uRef.current, uRef.current + 1, { signal: ac.signal, stepMs: 200, tileZoom: exportTileZoom });
       } catch { /* fall back to whatever is cached */ }
       window.clearTimeout(stopAt);
       setPrepLabel(null);
@@ -1100,7 +1167,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       setPreparing(true);
       // A short head start: the rolling prefetch keeps the rest of the recording fed.
       const windowMs = Math.min(exportTimeline.totalDurationMs || 900, 900);
-      const planned = planWindowTiles(exportTimeline, exportSize, settings.design, 0, windowMs);
+      const planned = planWindowTiles(exportTimeline, exportSize, settings.design, 0, windowMs, 220, exportTileZoom);
       setPrepLabel(`🗺 Map tiles 0/${planned.length}`);
       const ac = new AbortController();
       preloadAbortRef.current?.abort();
@@ -1110,6 +1177,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
         await preloadWindow(exportTimeline, exportSize, settings.design, 0, windowMs, {
           signal: ac.signal,
           stepMs: 200,
+          tileZoom: exportTileZoom,
           onProgress: (pr) => setPrepLabel(`🗺 Map tiles ${pr.loaded + pr.failed}/${pr.total}`),
         });
       } catch { /* a slow tile service must never block a recording */ }
@@ -1347,7 +1415,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       </div>
 
       {settingsOpen && (
-        <SettingsDialog settings={settings} formats={formats} previewAspect={canvasSize}
+        <SettingsDialog settings={settings} formats={formats} previewAspect={canvasSize} beats={timeline.beats}
           onChange={onSettingsChange} onClose={() => setSettingsOpen(false)} />
       )}
     </div>

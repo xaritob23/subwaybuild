@@ -45,7 +45,6 @@ export interface MapViewProps {
   /** Node (station or waypoint) the next added point attaches to while a line is being continued. */
   continuationAnchorId?: string | null;
   tilesKey: TilesKey;
-  dark: boolean;
   /** Timeline date (ms): the network is drawn as it exists on this day. */
   simT: number;
   onMapReady: (map: L.Map) => void;
@@ -307,7 +306,9 @@ export default function MapView(props: MapViewProps) {
     if (!map) return;
     tileRef.current.forEach((layer) => map.removeLayer(layer));
     tileRef.current = [];
-    const key = (BASEMAPS[props.tilesKey] ? props.tilesKey : 'esri-light') as TilesKey;
+    // 'No basemap' in the animation falls back to the pale one here: the editor always needs
+    // something to draw on.
+    const key = (BASEMAPS[props.tilesKey]?.url ? props.tilesKey : 'esri-light') as TilesKey;
     const provider = BASEMAPS[key];
     const urls = [provider.url, provider.labelUrl].filter((u): u is string => Boolean(u));
     urls.forEach((url, index) => {
@@ -342,7 +343,8 @@ export default function MapView(props: MapViewProps) {
       const style = line.lineStyle ?? 'solid';
       const w = active ? 7 : 5;
       const op = active ? 1 : 0.85;
-      const innerCol = props.dark ? '#1e2126' : '#ffffff';
+      // Map content keeps its own colours: the app theme never recolours the track.
+      const innerCol = '#ffffff';
       // Dash lengths follow the map scale (anchored at city zoom ~14.2), not the stroke width,
       // so the pattern stays compact and glued to the track.
       const zScale = Math.max(0.3, Math.min(3, Math.pow(2, mapZoom - 14.2)));
@@ -389,7 +391,7 @@ export default function MapView(props: MapViewProps) {
     });
     transferLayers.current.forEach((pl) => map.removeLayer(pl));
     transferLayers.current = [];
-    const col = props.dark ? '#ffffff' : '#111111';
+    const col = '#111111';
     Object.values(props.state.transfers ?? {}).forEach((tr) => {
       if (!transferStartedAt(tr, props.state, t)) return;
       const s1 = props.state.stations[tr.a];
@@ -401,7 +403,7 @@ export default function MapView(props: MapViewProps) {
         dashArray: closed ? '2 7' : undefined, lineCap: 'round', interactive: false,
       }).addTo(map));
     });
-  }, [props.state, props.activeLineId, props.dark, props.simT, mapZoom]);
+  }, [props.state, props.activeLineId, props.simT, mapZoom]);
 
   // ---- clickable track segments for the closure picker ----
   useEffect(() => {
@@ -502,13 +504,13 @@ export default function MapView(props: MapViewProps) {
           dot.style.borderColor = '';
           const baseRad = stationTrackAngle(props.state, st.id, t);
           const deg = ((st.oneWay === 'backward' ? baseRad + Math.PI : baseRad) * 180) / Math.PI;
-          const fill = inClosure ? '#f97316' : closed ? (props.dark ? '#2a2e34' : '#e6e7ea') : (props.dark ? '#20242a' : '#ffffff');
-          const stroke = inClosure ? (props.dark ? '#ffffff' : '#111827') : closed ? '#8a8f98' : hasXfer ? (props.dark ? '#eeeeee' : '#111111') : lineCol;
+          const fill = inClosure ? '#f97316' : closed ? '#e6e7ea' : '#ffffff';
+          const stroke = inClosure ? '#111827' : closed ? '#8a8f98' : hasXfer ? '#111111' : lineCol;
           const arrowCol = inClosure ? '#ffffff' : closed ? '#8a8f98' : stroke;
           const outerRing = hasXfer && !closed && !inClosure
             ? `<path d="M 0 8.3 A 8.3 8.3 0 1 1 0 -8.3 Q 6.5 -8.3 12.6 0 Q 6.5 8.3 0 8.3 Z" fill="none" stroke="${stroke}" stroke-width="2" />`
             : '';
-          const innerStroke = hasXfer && !closed && !inClosure ? (props.dark ? '#20242a' : '#ffffff') : stroke;
+          const innerStroke = hasXfer && !closed && !inClosure ? '#ffffff' : stroke;
           dot.innerHTML =
             `<svg viewBox="-14 -14 28 28" width="24" height="24" style="display:block;overflow:visible;transform:rotate(${deg.toFixed(1)}deg)">` +
             `<path d="M 0 6.5 A 6.5 6.5 0 1 1 0 -6.5 Q 5.1 -6.5 10.1 0 Q 5.1 6.5 0 6.5 Z" fill="${fill}" stroke="${innerStroke}" stroke-width="2.6" />` +
@@ -545,7 +547,7 @@ export default function MapView(props: MapViewProps) {
     Array.from(stMarkers.current.entries()).forEach(([id, m]) => {
       if (!seen.has(id)) { map.removeLayer(m); stMarkers.current.delete(id); }
     });
-  }, [props.state, props.selectedStationId, props.closureSelection, props.simT, props.dark]);
+  }, [props.state, props.selectedStationId, props.closureSelection, props.simT]);
 
   // ---- waypoint markers (active line only) ----
   useEffect(() => {
