@@ -55,8 +55,8 @@ export interface DrawOpts {
   /** Duration of the current beat's action in ms (keeps station pop-ins brisk on long runs). */
   actionMs?: number;
   /**
-   * One base-map tile zoom for the whole clip (see `animationTileZoom`). Missing = the
-   * per-frame detail rule, where the zoom may change as the camera does.
+   * Base-map tile zoom of the current stage (see `stageTileZooms`). Missing = the per-frame
+   * detail rule, where the zoom may change as the camera does.
    */
   tileZoom?: number | null;
   /** Internal: this draw is the map area inside a video frame (no nested frame). */
@@ -296,7 +296,7 @@ function paintBasemap(
     c.fillRect(0, 0, cw, ch);
   }
   cache.view = { ...view };
-  cache.sig = baseSignature(provider, design, dark);
+  cache.sig = baseSignature(provider, design, dark, z);
   cache.dark = dark;
   // Freshly arrived tiles must show up even when the camera has not moved since the paint.
   cache.pending = missing > 0;
@@ -304,9 +304,11 @@ function paintBasemap(
   cache.veiled = veil > 0.002 && design.mapOpacity > 0.995;
 }
 
-const baseSignature = (provider: BasemapProvider, design: DesignSettings, dark: boolean) =>
+// The tile zoom belongs to the signature: the animation keeps one zoom per stage, so a stage
+// change must repaint the cached layer instead of reusing the previous stage's picture.
+const baseSignature = (provider: BasemapProvider, design: DesignSettings, dark: boolean, z: number) =>
   `${provider.id}|${provider.retina}|${design.mapSaturation.toFixed(2)}|${design.mapBrightness.toFixed(2)}`
-  + `|${design.mapOpacity.toFixed(2)}|${design.mapVeil.toFixed(2)}|${dark ? 'd' : 'l'}`;
+  + `|${design.mapOpacity.toFixed(2)}|${design.mapVeil.toFixed(2)}|${dark ? 'd' : 'l'}|z${z}`;
 
 /**
  * Draws the basemap for one frame.
@@ -330,7 +332,7 @@ function drawBasemap(
   if (plan.count > TILE_BUDGET * (tileZoom == null ? 2 : 4)) return; // absurdly wide frame: keep the schematic grid
   const pad = basePad(w, h);
   const key = `${w}x${h}`;
-  const sig = baseSignature(provider, design, dark);
+  const sig = baseSignature(provider, design, dark, plan.z);
   let cache = baseCaches.get(key);
 
   let dx = 0;

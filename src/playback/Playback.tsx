@@ -8,8 +8,8 @@ import {
   normalizeTrackGrowthSpeed, TRACK_GROWTH_SPEED_MAX, TRACK_GROWTH_SPEED_MIN,
 } from '../playerSettings';
 import { drawScene } from './render';
-import { buildTimeline, evaluateTimeline, remapTimelineTime, sampleViews, type BuiltTimeline, type TimelineBeat, type View } from './timeline';
-import { animationTileZoom } from './tiles';
+import { buildTimeline, evaluateTimeline, remapTimelineTime, type BuiltTimeline, type TimelineBeat, type View } from './timeline';
+import { stageTileZooms, tileZoomAt } from './tiles';
 import { recordCanvas, supportedVideoFormats, videoFrameSize, type VideoFormat, type VideoSession } from './video';
 import { BASEMAPS, BASEMAP_ORDER, basemapOf, onBasemapUnavailable, resetBasemapAvailability } from '../mapTiles';
 import { planWindowTiles, preloadWindow } from './preload';
@@ -286,13 +286,13 @@ function SettingsDialog({ settings, formats, previewAspect, beats, onChange, onC
                     label={t('Map detail in video')}
                     value={design.mapDetail}
                     options={[
-                      { value: 'camera', label: t('Follow the camera') },
-                      { value: 'sharp', label: t('Sharp (+1 zoom level)') },
+                      { value: 'camera', label: t('Whole stage') },
+                      { value: 'sharp', label: t('Sharp close-ups') },
                       { value: 'max', label: t('Maximum detail') },
                     ]}
                     onChange={(v) => setDesign({ mapDetail: v as DesignSettings['mapDetail'] })}
                   />
-                  <p className="text-[10px] leading-snug text-[var(--text-2)]">{t('The frame always uses the sharpest zoom it can hold, so the video never shows an upscaled, blurry map. Only the tiles that actually enter the frame are downloaded — for whichever format you pick (16:9, 9:16, 1:1…), and never the whole map at that zoom.')}</p>
+                  <p className="text-[10px] leading-snug text-[var(--text-2)]">{t('Every stage of the animation keeps one map scale: the camera flies smoothly at that scale, and the scale only steps at the cut between two events. Close-ups are painted at the camera’s own detail, so the map is never blown up into a few enormous roads. Only the tiles that actually enter the frame are downloaded — for whichever format you pick (16:9, 9:16, 1:1…).')}</p>
                   <Toggle
                     label={t('Preload frame tiles')}
                     hint={t('Fetch just the tiles of the upcoming frames before the recording starts')}
@@ -692,14 +692,16 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [state.stations, state.lines, state.transfers, state.closures, state.notes, exportSize.w, exportSize.h, followCamera, settings.trackGrowthSpeed, settings.eventDurations, lang],
   );
-  // One tile zoom for the whole clip: the base map keeps its scale while the camera flies,
-  // so tiles never pop in at another detail level mid-animation.
-  const previewTileZoom = useMemo(
-    () => animationTileZoom(basemapOf(settings.design.basemap), sampleViews(timeline, canvasSize.w, canvasSize.h), canvasSize.w, canvasSize.h, settings.design.mapDetail),
+  // One tile zoom per stage: the map keeps its scale while the camera flies inside a stage,
+  // and only steps at the cut between two events. Fixing the zoom for the whole clip meant
+  // sizing it to the widest frame, which left close-ups painted from hugely magnified tiles —
+  // a couple of enormous roads instead of a map.
+  const previewTileZooms = useMemo(
+    () => stageTileZooms(basemapOf(settings.design.basemap), timeline, canvasSize.w, canvasSize.h, settings.design.mapDetail),
     [timeline, canvasSize.w, canvasSize.h, settings.design.basemap, settings.design.mapDetail],
   );
-  const exportTileZoom = useMemo(
-    () => animationTileZoom(basemapOf(settings.design.basemap), sampleViews(exportTimeline, exportSize.w, exportSize.h), exportSize.w, exportSize.h, settings.design.mapDetail),
+  const exportTileZooms = useMemo(
+    () => stageTileZooms(basemapOf(settings.design.basemap), exportTimeline, exportSize.w, exportSize.h, settings.design.mapDetail),
     [exportTimeline, exportSize.w, exportSize.h, settings.design.basemap, settings.design.mapDetail],
   );
   const exportCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -745,8 +747,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
   const preloadAbortRef = useRef<AbortController | null>(null);
   const previousTimelineRef = useRef(timeline);
 
-  const liveRef = useRef({ state, timeline, exportTimeline, exportSize, dark, speedMul: settings.playbackSpeed, settings, previewTileZoom, exportTileZoom });
-  liveRef.current = { state, timeline, exportTimeline, exportSize, dark, speedMul: settings.playbackSpeed, settings, previewTileZoom, exportTileZoom };
+  const liveRef = useRef({ state, timeline, exportTimeline, exportSize, dark, speedMul: settings.playbackSpeed, settings, previewTileZooms, exportTileZooms });
+  liveRef.current = { state, timeline, exportTimeline, exportSize, dark, speedMul: settings.playbackSpeed, settings, previewTileZooms, exportTileZooms };
   manualViewRef.current = manualView;
 
   useLayoutEffect(() => {
@@ -825,8 +827,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
     if (st.busy) return;
     st.busy = true;
     st.lastAt = performance.now();
-    const tileZoom = tl === liveRef.current.exportTimeline ? liveRef.current.exportTileZoom : liveRef.current.previewTileZoom;
-    void preloadWindow(tl, size, design, fromU, fromU + ms, { stepMs: 240, tileZoom })
+    const spans = tl === liveRef.current.exportTimeline ? liveRef.current.exportTileZooms : liveRef.current.previewTileZooms;
+    void preloadWindow(tl, size, design, fromU, fromU + ms, { stepMs: 240, tileZoom: (tMs) => tileZoomAt(spans, tMs) })
       .catch(() => undefined)
       .finally(() => { st.busy = false; });
   };
@@ -901,7 +903,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
         showLineNumbers: p.settings.design.showLineNumbers, showStationRipple: p.settings.design.showStationRipple,
         design: p.settings.design,
         growthDistance: sample.growthDistance, actionMs: sample.focusBeat?.actionMs,
-        tileZoom: recordingNow ? p.exportTileZoom : p.previewTileZoom,
+        tileZoom: tileZoomAt(recordingNow ? p.exportTileZooms : p.previewTileZooms, uRef.current),
       });
 
       const ctx = canvas.getContext('2d');
@@ -1079,7 +1081,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       showLineNumbers: settings.design.showLineNumbers, showStationRipple: settings.design.showStationRipple,
       design: settings.design,
       growthDistance: sample.growthDistance, actionMs: sample.focusBeat?.actionMs,
-      tileZoom: exportTileZoom,
+      tileZoom: tileZoomAt(exportTileZooms, uMs),
     }, state);
   };
 
@@ -1093,7 +1095,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       const stopAt = window.setTimeout(() => ac.abort(), 2500);
       try {
         await preloadWindow(exportTimeline, { w: exp.width, h: exp.height }, settings.design,
-          uRef.current, uRef.current + 1, { signal: ac.signal, stepMs: 200, tileZoom: exportTileZoom });
+          uRef.current, uRef.current + 1, { signal: ac.signal, stepMs: 200, tileZoom: (tMs) => tileZoomAt(exportTileZooms, tMs) });
       } catch { /* fall back to whatever is cached */ }
       window.clearTimeout(stopAt);
       setPrepLabel(null);
@@ -1144,7 +1146,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       setPreparing(true);
       // A short head start: the rolling prefetch keeps the rest of the recording fed.
       const windowMs = Math.min(exportTimeline.totalDurationMs || 900, 900);
-      const planned = planWindowTiles(exportTimeline, exportSize, settings.design, 0, windowMs, 220, exportTileZoom);
+      const planned = planWindowTiles(exportTimeline, exportSize, settings.design, 0, windowMs, 220, (tMs) => tileZoomAt(exportTileZooms, tMs));
       setPrepLabel(`🗺 Map tiles 0/${planned.length}`);
       const ac = new AbortController();
       preloadAbortRef.current?.abort();
@@ -1154,7 +1156,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
         await preloadWindow(exportTimeline, exportSize, settings.design, 0, windowMs, {
           signal: ac.signal,
           stepMs: 200,
-          tileZoom: exportTileZoom,
+          tileZoom: (tMs) => tileZoomAt(exportTileZooms, tMs),
           onProgress: (pr) => setPrepLabel(`🗺 Map tiles ${pr.loaded + pr.failed}/${pr.total}`),
         });
       } catch { /* a slow tile service must never block a recording */ }
