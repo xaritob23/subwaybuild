@@ -4,6 +4,7 @@ import type { AppState, Line, Station } from '../src/types';
 import { DEFAULT_DESIGN_SETTINGS, DEFAULT_PLAYER_SETTINGS } from '../src/types';
 import { parseDate } from '../src/geo';
 import { computeNetworkStats, haversineKm } from '../src/playback/stats';
+import { buildTimeline } from '../src/playback/timeline';
 import { videoFrameSize, VIDEO_QUALITY_HEIGHTS } from '../src/playback/video';
 import {
   basemapOf, noteBasemapTile as utilNoteFallback, onBasemapUnavailable, resetBasemapAvailability,
@@ -196,4 +197,36 @@ test('only the tiles inside the frame are planned, for any format', () => {
   const labelled = planTileRefs(basemapOf('esri-light-labels'), LONDON, 1920, 1080, 'camera');
   assert.equal(labelled.length, landscape.length * 2);
   assert.ok(labelled.some((t) => t.layer === 'labels'));
+});
+
+
+/* ---------------- live station counter ---------------- */
+
+test('the statistics panel can count only the stations that already appeared', () => {
+  const ts = at('1970-01-01');
+  const full = computeNetworkStats(state, ts, 'total');
+  assert.equal(full.totalStations, 5);
+
+  const partial = computeNetworkStats(state, ts, 'total', new Set(['A', 'B', 'C']));
+  assert.equal(partial.totalStations, 3);
+  assert.ok(partial.totalKm < full.totalKm, 'track of lines that have not started adds no length');
+
+  const none = computeNetworkStats(state, ts, 'total', new Set<string>());
+  assert.equal(none.totalStations, 0);
+
+  // A per-network row follows the same rule.
+  const rows = computeNetworkStats(state, ts, 'byNetwork', new Set(['A', 'B', 'C']));
+  assert.deepEqual(rows.rows.map((r) => r.label), ['Underground']);
+  assert.equal(rows.rows[0].stations, 3);
+
+  // Growing the set never shrinks the numbers.
+  let lastStations = -1;
+  const seen = new Set<string>();
+  for (const id of ['A', 'B', 'C', 'D', 'E']) {
+    seen.add(id);
+    const row = computeNetworkStats(state, ts, 'total', seen);
+    assert.ok(row.totalStations >= lastStations);
+    lastStations = row.totalStations;
+  }
+  assert.equal(lastStations, 5);
 });

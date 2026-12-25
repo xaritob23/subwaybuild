@@ -8,6 +8,7 @@ import { measurePath, PATH_REF_ZOOM, projectPath, slicePath, vertexAtDistance, t
 import { drawScene } from '../src/playback/render';
 import { buildTimeline, evaluateTimeline, remapTimelineTime, type TimelineSample } from '../src/playback/timeline';
 import { lineTrackAt } from '../src/playback/track';
+import { computeNetworkStats } from '../src/playback/stats';
 
 const W = 960;
 const H = 600;
@@ -312,4 +313,23 @@ test('both camera modes render throughout the timeline', () => {
       drawSample(ctx, sample, state);
     }
   }
+});
+test('the statistics counter grows while the stations of a beat open', () => {
+  const tl = timeline(true, 0.5);
+  const beat = tl.beats.find((b) => b.date === '1960-01-01');
+  assert.ok(beat, 'the fixture has a 1960 beat');
+  const ts = beat.ts;
+  const full = computeNetworkStats(state, ts, 'total');
+  assert.equal(full.totalStations, 4);
+
+  // Mimic the reveal: A, B and C existed before the beat, D pops in during it.
+  const appeared = new Set(['A', 'B', 'C']);
+  const before = computeNetworkStats(state, ts, 'total', appeared);
+  appeared.add('D');
+  const after = computeNetworkStats(state, ts, 'total', appeared);
+  assert.equal(before.totalStations, 3);
+  assert.ok(before.totalStations < after.totalStations, 'the counter ticks up during the event');
+  assert.equal(after.totalStations, full.totalStations);
+  assert.ok(before.totalKm <= full.totalKm, 'the length column never runs ahead of the map');
+  assert.ok(after.totalKm >= before.totalKm);
 });
