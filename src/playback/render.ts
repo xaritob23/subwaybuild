@@ -8,8 +8,8 @@ import {
   stopStartedAt, lineStyleAt, retiredTracesAt, transferClosedAt, transferEffectiveDate,
   transferStartedAt, wpPositionAt,
 } from '../geo';
-import { basemapOf } from '../mapTiles';
-import { cachedTile, requestTile, TILE_BUDGET, tilePlan } from './tiles';
+import { basemapOf, type BasemapProvider } from '../mapTiles';
+import { cachedTile, requestTile, TILE_BUDGET, tileFrame, tilePlan, tileWaiting } from './tiles';
 import { measurePath, PATH_REF_ZOOM, projectPath, slicePath, vertexAtDistance } from './path';
 import type { TimelineBeat, View } from './timeline';
 import { computeNetworkStats, formatKm, type NetworkStats } from './stats';
@@ -54,11 +54,43 @@ export interface DrawOpts {
   innerFrame?: boolean;
   /** Internal: skip the optional map credit (used for the minimap inset). */
   noCredit?: boolean;
+  /**
+   * Display clock for the year / date / statistics (defaults to `simT`). It runs during an
+   * event so the counters move with the animation instead of jumping after it ends.
+   */
+  hudTs?: number;
+  /** Position on the timeline, used only to time the counter animations. */
+  uMs?: number;
 }
 
 const CLOSED_GREY = '#8a8f98';
 const BASE_TRACK_WIDTH = 5.5; // px at zoom 12, before lineWidth multiplier
 const BASE_STATION_RADIUS = 7.8;
+
+/** Text-change animations (year / date odometer), keyed per drawn canvas. */
+interface TextRoll { to: string; from: string; since: number; lastSeen: number }
+const textRolls = new Map<string, TextRoll>();
+
+/**
+ * Tracks the previous value of a HUD text and returns how far its slide-in animation is.
+ *
+ * Two rules keep it honest: a change that arrives while the previous slide is still running
+ * snaps (a fast clock must never freeze the counter on the old value), and a redraw at the
+ * same timeline position shows the final value (a paused preview must not sit mid-roll).
+ */
+function rollText(slot: string, text: string, nowMs: number | undefined, durMs: number): { from: string; p: number } {
+  if (nowMs === undefined) return { from: text, p: 1 };
+  const st = textRolls.get(slot);
+  if (st && st.lastSeen === nowMs) return { from: text, p: 1 };
+  if (!st || st.to !== text) {
+    const finished = !st || st.from === st.to || nowMs - st.since >= durMs;
+    const from = st && finished ? st.to : text;
+    textRolls.set(slot, { to: text, from, since: nowMs, lastSeen: nowMs });
+    return from === text ? { from: text, p: 1 } : { from, p: 0 };
+  }
+  st.lastSeen = nowMs;
+  return { from: st.from, p: Math.min(1, Math.max(0, (nowMs - st.since) / durMs)) };
+}
 
 const easeOutCubic = (t: number) => 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
 const easeOutBack = (t: number) => {
@@ -153,62 +185,233 @@ function slicePxByArc(pts: { x: number; y: number }[], f0: number, f1: number): 
 // ---------- Basemap tiles (decoded tiles are cached and reused between frames) ----------
 
 /**
+ * The basemap is painted wider than the frame, so small camera moves just re-blit it.
+ * The padding follows the frame size (≈5% of its short side) — big enough for a second or
+ * two of panning, small enough that the extra canvas stays cheap.
+ */
+const basePad = (w: number, h: number) => Math.max(24, Math.min(96, Math.round(Math.min(w, h) * 0.08)));
+
+interface BaseCache {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  w: number;
+  h: number;
+  pad: number;
+  /** View the area was painted around. */
+  view: View;
+  /** Look of the tiles (provider + tint) the paint is valid for. */
+  sig: string;
+  dark: boolean;
+  /** The map veil is baked into the canvas (no separate pass needed). */
+  veiled: boolean;
+  /** Some tiles of this paint were still loading: paint again soon. */
+  pending: boolean;
+  /** Earliest time (ms) the next retry is allowed, so a straggler cannot stall the frame. */
+  retryAt: number;
+}
+
+const baseCaches = new Map<string, BaseCache>();
+
+/** Diagnostics: how often the basemap was repainted vs re-blitted from the cache. */
+export const basemapStats = { paints: 0, blits: 0 };
+
+/** Shared scratch canvas for the single tint pass (never larger than the widest frame). */
+let tintCanvas: HTMLCanvasElement | null = null;
+
+/**
+ * Applies "map colour" + "map brightness" to the finished tile layer in ONE filtered draw.
+ * (Filtering every tile as it is drawn is much slower — the tint is a property of the layer,
+ * not of each tile.)
+ */
+function applyMapTint(c: CanvasRenderingContext2D, canvas: HTMLCanvasElement, design: DesignSettings) {
+  const saturation = Math.max(0, Math.min(2, design.mapSaturation));
+  const brightness = Math.max(0.4, Math.min(1.6, design.mapBrightness));
+  if (Math.abs(saturation - 1) <= 0.02 && Math.abs(brightness - 1) <= 0.02) return;
+  const { width, height } = canvas;
+  if (!tintCanvas) tintCanvas = document.createElement('canvas');
+  if (tintCanvas.width !== width || tintCanvas.height !== height) {
+    tintCanvas.width = width;
+    tintCanvas.height = height;
+  }
+  const sctx = tintCanvas.getContext('2d');
+  if (!sctx) return;
+  sctx.setTransform(1, 0, 0, 1, 0, 0);
+  sctx.clearRect(0, 0, width, height);
+  sctx.drawImage(canvas, 0, 0);
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.clearRect(0, 0, width, height);
+  c.save();
+  try {
+    c.filter = `saturate(${saturation.toFixed(2)}) brightness(${brightness.toFixed(2)})`;
+    c.drawImage(tintCanvas, 0, 0);
+  } catch {
+    // No filter support: draw the untouched layer rather than nothing.
+    c.drawImage(tintCanvas, 0, 0);
+  }
+  c.restore();
+}
+
+/** Draws the tiles of one padded area at a fixed zoom into its own canvas. */
+function paintBasemap(
+  cache: BaseCache, provider: BasemapProvider, view: View, z: number, design: DesignSettings, dark: boolean,
+) {
+  const { ctx: c, canvas } = cache;
+  const cw = canvas.width;
+  const ch = canvas.height;
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.clearRect(0, 0, cw, ch);
+  const retina = provider.retina;
+  let missing = 0;
+  const frame = tileFrame(view, cw, ch, z);
+  const n = Math.pow(2, z);
+  const tz = frame.z;
+  const tilePx = frame.tilePx;
+  const { originX, originY, x0, x1, y0, y1 } = frame;
+  c.save();
+  for (let tx = x0; tx <= x1; tx++) {
+    const wx = ((tx % n) + n) % n;
+    for (let ty = y0; ty <= y1; ty++) {
+      const dx = tx * tilePx - originX;
+      const dy = ty * tilePx - originY;
+      const img = requestTile(provider, 'base', retina, tz, wx, ty);
+      if (img) {
+        c.drawImage(img, dx, dy, tilePx + 0.5, tilePx + 0.5);
+        continue;
+      }
+      if (tileWaiting(provider, 'base', retina, tz, wx, ty)) missing++;
+      // Not there yet: upscale the closest cached parent tile so the map is never blank.
+      for (let up = 1; up <= 3 && tz - up >= 1; up++) {
+        const factor = 1 << up;
+        const pImg = cachedTile(provider, 'base', retina, tz - up, Math.floor(wx / factor), Math.floor(ty / factor));
+        if (pImg) {
+          const sub = 256 / factor;
+          c.drawImage(pImg, (wx % factor) * sub, (ty % factor) * sub, sub, sub, dx, dy, tilePx + 0.5, tilePx + 0.5);
+          break;
+        }
+      }
+    }
+  }
+  c.restore();
+  if (provider.labelUrl) {
+    // Labels sit on top of the base layer, tinted the same way.
+    const labelFrame = tileFrame(view, cw, ch, z);
+    c.save();
+    for (let tx = labelFrame.x0; tx <= labelFrame.x1; tx++) {
+      const wx = ((tx % n) + n) % n;
+      for (let ty = labelFrame.y0; ty <= labelFrame.y1; ty++) {
+        const dx = tx * tilePx - originX;
+        const dy = ty * tilePx - originY;
+        const img = requestTile(provider, 'labels', retina, tz, wx, ty);
+        if (img) c.drawImage(img, dx, dy, tilePx + 0.5, tilePx + 0.5);
+        else if (tileWaiting(provider, 'labels', retina, tz, wx, ty)) missing++;
+      }
+    }
+    c.restore();
+  }
+  applyMapTint(c, canvas, design);
+  // The veil is a full-frame wash, so bake it into the cached area: the frame then needs no
+  // extra full-frame fill at all. Only done when the tiles are fully opaque (the common case);
+  // with a translucent map the veil has to stay a separate pass to keep the blend identical.
+  const veil = Math.max(0, Math.min(0.75, design.mapVeil));
+  if (veil > 0.002 && design.mapOpacity > 0.995) {
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.fillStyle = dark ? `rgba(18, 20, 24, ${veil})` : `rgba(250, 250, 248, ${veil})`;
+    c.fillRect(0, 0, cw, ch);
+  }
+  cache.view = { ...view };
+  cache.sig = baseSignature(provider, design, dark);
+  cache.dark = dark;
+  // Freshly arrived tiles must show up even when the camera has not moved since the paint.
+  cache.pending = missing > 0;
+  cache.retryAt = performance.now() + 220;
+  cache.veiled = veil > 0.002 && design.mapOpacity > 0.995;
+}
+
+const baseSignature = (provider: BasemapProvider, design: DesignSettings, dark: boolean) =>
+  `${provider.id}|${provider.retina}|${design.mapSaturation.toFixed(2)}|${design.mapBrightness.toFixed(2)}`
+  + `|${design.mapOpacity.toFixed(2)}|${design.mapVeil.toFixed(2)}|${dark ? 'd' : 'l'}`;
+
+/**
  * Draws the basemap for one frame.
  *
  * The zoom comes from `tilePlan()`: the most detailed zoom the per-frame tile budget allows,
  * so the video shows sharp street tiles instead of an upscaled blur. Only the tiles that
- * fall inside this frame are ever requested — a frame cost is a few dozen tiles, no matter
+ * fall inside this frame are ever requested — a frame costs a few dozen tiles, no matter
  * how large the city is.
+ *
+ * The painted tiles are cached in a slightly larger offscreen canvas routed around the frame
+ * centre: while the camera moves less than that padding, a frame is a single `drawImage`
+ * instead of hundreds of tile draws (and the colour tint is baked in, not re-applied).
  */
 function drawBasemap(ctx: CanvasRenderingContext2D, w: number, h: number, view: View, design: DesignSettings, dark: boolean) {
   const provider = basemapOf(design.basemap);
   if (!provider.url) return;
-  // Retina tiles are sharper in the preview and in the exported video.
-  const retina = provider.retina;
   const plan = tilePlan(provider, view, w, h, design.mapDetail);
   if (plan.count > TILE_BUDGET * 2) return; // absurdly wide frame: keep the schematic grid
-  const { z: tz, tilePx, originX, originY, x0, x1, y0, y1 } = plan;
-  const n = Math.pow(2, tz);
+  const pad = basePad(w, h);
+  const key = `${w}x${h}`;
+  const sig = baseSignature(provider, design, dark);
+  let cache = baseCaches.get(key);
+
+  let dx = 0;
+  let dy = 0;
+  let reusable = false;
+  // A paint with tiles still in flight is retried soon (never every frame: that would put the
+  // map back to "hundreds of tile draws per frame").
+  const retryDue = !cache || !cache.pending || performance.now() >= cache.retryAt;
+  if (cache && retryDue && cache.pad === pad && cache.sig === sig
+    && Math.abs(cache.view.zoom - view.zoom) < 1e-9) {
+    const was = projectLL([cache.view.lat, cache.view.lng], cache.view.zoom);
+    const now = projectLL([view.lat, view.lng], view.zoom);
+    dx = now.x - was.x;
+    dy = now.y - was.y;
+    reusable = Math.abs(dx) <= pad * 0.9 && Math.abs(dy) <= pad * 0.9;
+  }
+  if (!reusable) {
+    const cw = Math.round(w + pad * 2);
+    const ch = Math.round(h + pad * 2);
+    if (!cache || cache.pad !== pad || cache.canvas.width !== cw || cache.canvas.height !== ch) {
+      const canvas = document.createElement('canvas');
+      canvas.width = cw;
+      canvas.height = ch;
+      const cctx = canvas.getContext('2d');
+      if (!cctx) return;
+      cache = {
+        canvas, ctx: cctx, w, h, pad, view: { ...view }, sig: '', dark, veiled: false, pending: false, retryAt: 0,
+      };
+      if (baseCaches.size >= 4) baseCaches.delete(baseCaches.keys().next().value as string);
+      baseCaches.set(key, cache);
+    }
+    paintBasemap(cache, provider, view, plan.z, design, dark);
+    basemapStats.paints++;
+    dx = 0;
+    dy = 0;
+  }
 
   const opacity = Math.max(0, Math.min(1, design.mapOpacity));
-  const saturation = Math.max(0, Math.min(2, design.mapSaturation));
-  const brightness = Math.max(0.4, Math.min(1.6, design.mapBrightness));
+  // Keep the most recently used frame sizes cached (preview, export, framed variant…).
+  if (baseCaches.get(key) === cache) {
+    baseCaches.delete(key);
+    baseCaches.set(key, cache!);
+  }
+  const src = cache!.canvas;
+  /**
+   * Offsets snap to whole pixels: a plain copy stays a straight copy for the compositor,
+   * while fractional offsets force a bilinear resample of the whole padded layer every frame.
+   * A stale half-pixel on a pale background is invisible; a resample is not free.
+   */
+  const step = 1;
+  const ox = Math.round((-dx - pad) / step) * step;
+  const oy = Math.round((-dy - pad) / step) * step;
   ctx.save();
   ctx.globalAlpha = opacity;
-  // Desaturating pale basemaps is what makes coloured lines pop in the reference videos.
-  if (Math.abs(saturation - 1) > 0.02 || Math.abs(brightness - 1) > 0.02) {
-    try {
-      ctx.filter = `saturate(${saturation.toFixed(2)}) brightness(${brightness.toFixed(2)})`;
-    } catch { /* older browsers: draw untinted tiles */ }
-  }
-  plan.layers.forEach((layer) => {
-    for (let tx = x0; tx <= x1; tx++) {
-      const wx = ((tx % n) + n) % n;
-      for (let ty = y0; ty <= y1; ty++) {
-        const dx = tx * tilePx - originX;
-        const dy = ty * tilePx - originY;
-        const img = requestTile(provider, layer, retina, tz, wx, ty);
-        if (img) {
-          ctx.drawImage(img, dx, dy, tilePx + 0.5, tilePx + 0.5);
-          continue;
-        }
-        // Not there yet: upscale the closest cached parent tile so the map is never blank.
-        for (let up = 1; up <= 3 && tz - up >= 1; up++) {
-          const factor = 1 << up;
-          const pImg = cachedTile(provider, layer, retina, tz - up, Math.floor(wx / factor), Math.floor(ty / factor));
-          if (pImg) {
-            const sub = 256 / factor;
-            ctx.drawImage(pImg, (wx % factor) * sub, (ty % factor) * sub, sub, sub, dx, dy, tilePx + 0.5, tilePx + 0.5);
-            break;
-          }
-        }
-      }
-    }
-  });
+  ctx.drawImage(src, ox, oy);
+  ctx.restore();
+  basemapStats.blits++;
   ctx.restore();
 
   const veil = Math.max(0, Math.min(0.75, design.mapVeil));
-  if (veil > 0.002) {
+  if (veil > 0.002 && !cache!.veiled) {
     ctx.fillStyle = dark ? `rgba(18, 20, 24, ${veil})` : `rgba(250, 250, 248, ${veil})`;
     ctx.fillRect(0, 0, w, h);
   }
@@ -1180,13 +1383,19 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
 
   const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-  const simDate = new Date(simT);
-  const dayNum = simDate.getDate();
-  const monthShort = MONTHS_SHORT[simDate.getMonth()] ?? '';
-  const monthLong = MONTHS_LONG[simDate.getMonth()] ?? '';
-  const dateLabel = design.dateStyle === 'numeric'
-    ? `${String(dayNum).padStart(2, '0')}.${String(simDate.getMonth() + 1).padStart(2, '0')}.${simDate.getFullYear()}`
-    : design.dateStyle === 'long' ? `${dayNum} ${monthLong}` : `${dayNum} ${monthShort}.`;
+  /**
+   * The HUD has its own clock: it runs *during* a beat (from the previous date to the beat's
+   * date) instead of being frozen on the beat date, so the year/date tick forward as the new
+   * stations open. `simT` still drives the geometry, which must stay on the beat's date.
+   */
+  const hudTs = design.smoothCounter ? (o.hudTs ?? simT) : simT;
+  const simDate = new Date(hudTs);
+  const formatHudDate = (d: Date) => design.dateStyle === 'numeric'
+    ? `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}.${d.getFullYear()}`
+    : design.dateStyle === 'long'
+      ? `${d.getDate()} ${MONTHS_LONG[d.getMonth()] ?? ''}`
+      : `${d.getDate()} ${MONTHS_SHORT[d.getMonth()] ?? ''}.`;
+  const dateLabel = formatHudDate(simDate);
 
   // ---- 8a. Caption (bottom-left by default, big bold text with a soft halo) ----
   const customCaption = fb ? (state.captions?.[fb.date]?.trim() ?? '') : '';
@@ -1228,8 +1437,12 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     const dateFont = fontOf(design, 800, datePx);
     const counterFont = fontOf(design, 600, counterPx);
     const yearStr = String(simDate.getFullYear());
+    // Odometer-style change: the previous value slides out while the new one slides in.
+    const yearRoll = design.smoothCounter
+      ? rollText(`year:${w}x${h}`, yearStr, o.uMs, 340)
+      : { from: yearStr, p: 1 };
     ctx.font = yearFont;
-    const yearW = ctx.measureText(yearStr).width;
+    const yearW = Math.max(ctx.measureText(yearStr).width, ctx.measureText(yearRoll.from).width);
     ctx.font = dateFont;
     const dateW = ctx.measureText(dateLabel).width;
     const counterStr = `${openStationCount} station${openStationCount === 1 ? '' : 's'} · ${activeLineCount} line${activeLineCount === 1 ? '' : 's'} in service`;
@@ -1248,17 +1461,39 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     const align: CanvasTextAlign = left ? 'left' : 'right';
     const x = left ? rect.x : rect.x + rect.w;
     const yearBase = rect.y + yearPx * 0.79;
-    haloText(ctx, yearStr, x, yearBase, {
-      font: yearFont, fill: text, halo: haloCol,
-      haloWidth: design.nameHalo > 0 ? Math.max(2, yearPx * 0.035) : 0, align,
-    });
+    const yearHalo = design.nameHalo > 0 ? Math.max(2, yearPx * 0.035) : 0;
+    if (yearRoll.p < 1) {
+      // Clip a band around the number, then slide the old year up and the new one in.
+      const bandTop = yearBase - yearPx * 0.82;
+      const bandH = yearPx * 1.02;
+      const bandW = yearW + yearPx * 0.2;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(left ? x - 2 : x - bandW, bandTop, bandW, bandH);
+      ctx.clip();
+      // Both values stay fully opaque: the clip band turns the slide into an odometer roll
+      // instead of a muddy cross-fade.
+      haloText(ctx, yearRoll.from, x, yearBase - yearRoll.p * yearPx * 0.95, {
+        font: yearFont, fill: text, halo: haloCol, haloWidth: yearHalo, align,
+      });
+      haloText(ctx, yearStr, x, yearBase + (1 - yearRoll.p) * yearPx * 0.95, {
+        font: yearFont, fill: text, halo: haloCol, haloWidth: yearHalo, align,
+      });
+      ctx.restore();
+    } else {
+      haloText(ctx, yearStr, x, yearBase, {
+        font: yearFont, fill: text, halo: haloCol, haloWidth: yearHalo, align,
+      });
+    }
     if (showDate) {
       const dx = inline
         ? (left ? x + yearW + yearPx * 0.12 : x - yearW - yearPx * 0.12)
         : x;
-      haloText(ctx, dateLabel, dx, inline ? yearBase : yearBase + datePx * 1.45, {
-        font: dateFont, fill: text, halo: haloCol,
-        haloWidth: design.nameHalo > 0 ? Math.max(1.5, datePx * 0.22) : 0, align,
+      const dy = inline ? yearBase : yearBase + datePx * 1.45;
+      const dateHalo = design.nameHalo > 0 ? Math.max(1.5, datePx * 0.22) : 0;
+      // The day changes many times while the counter catches up, so it snaps rather than rolls.
+      haloText(ctx, dateLabel, dx, dy, {
+        font: dateFont, fill: text, halo: haloCol, haloWidth: dateHalo, align,
       });
     }
     if (design.showCounters) {
@@ -1392,7 +1627,7 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
 
   // ---- 8d. Statistics panel (stations & track length per network / line) ----
   if (design.showStats) {
-    const stats: NetworkStats = computeNetworkStats(state, simT, design.statsMode);
+    const stats: NetworkStats = computeNetworkStats(state, hudTs, design.statsMode);
     if (stats.rows.length) {
       const scale = clampNum(design.statsScale, 0.4, 2.5);
       const labelPx = Math.max(8, Math.round(HU * 0.0165 * scale));

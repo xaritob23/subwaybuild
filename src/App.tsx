@@ -78,6 +78,7 @@ export function cleanDesign(raw: unknown): DesignSettings {
     showLineNumbers: bool(r.showLineNumbers, d.showLineNumbers),
     showStationRipple: bool(r.showStationRipple, d.showStationRipple),
     showYear: bool(r.showYear, d.showYear),
+    smoothCounter: bool(r.smoothCounter, d.smoothCounter),
     yearAnchor: oneOf(r.yearAnchor, corners, d.yearAnchor),
     yearScale: num(r.yearScale, 0.3, 2, d.yearScale),
     showDate: bool(r.showDate, d.showDate),

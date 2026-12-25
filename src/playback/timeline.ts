@@ -70,7 +70,15 @@ export interface TimelineOptions {
 
 export interface TimelineSample {
   uMs: number;
+  /** Geometry clock: what is on the map (frozen on the beat's date while it grows). */
   simT: number;
+  /**
+   * Display clock for the year / date / statistics.
+   *
+   * It runs *during* the beat: from the previous date to the beat's own date as the stations
+   * open, so the big counter moves with the animation instead of jumping once the event ends.
+   */
+  hudTs: number;
   view: View;
   activeBeatIdx: number;
   focusBeat: TimelineBeat | null;
@@ -84,6 +92,7 @@ export interface TimelineSample {
   actionTs: number | null;
 }
 
+const easeOutCubic = (t: number) => 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
 const Z_REF = PATH_REF_ZOOM;
 const INTRO_HOLD_MS = 550;
 const INTRO_FLY_MS = 1250;
@@ -400,15 +409,15 @@ export function remapTimelineTime(previous: BuiltTimeline, next: BuiltTimeline, 
 /** Deterministic evaluation of camera, simulated date and animation progress at `uMs`. */
 export function evaluateTimeline(tl: BuiltTimeline, uMs: number, w: number, h: number): TimelineSample {
   const { beats, overview } = tl;
-  const idle: TimelineSample = { uMs: 0, simT: Date.now(), view: { ...overview }, activeBeatIdx: -1, focusBeat: null, focusAlpha: 0, actionProgress: 1, growthDistance: null, eventProgress: 1, actionTs: null };
+  const idle: TimelineSample = { uMs: 0, simT: Date.now(), hudTs: Date.now(), view: { ...overview }, activeBeatIdx: -1, focusBeat: null, focusAlpha: 0, actionProgress: 1, growthDistance: null, eventProgress: 1, actionTs: null };
   if (!beats.length) return idle;
   const u = Math.max(0, Math.min(tl.totalDurationMs, uMs));
   const first = beats[0];
   const last = beats[beats.length - 1];
 
-  if (u < tl.introHoldMs) return { ...idle, uMs: u, simT: first.ts - 1000 };
+  if (u < tl.introHoldMs) return { ...idle, uMs: u, simT: first.ts - 1000, hudTs: first.ts - 1000 };
   if (u < first.holdStartMs) {
-    return { ...idle, uMs: u, simT: first.ts - 1000, view: flyBetween(overview, camIn(first), (u - tl.introHoldMs) / Math.max(1, first.holdStartMs - tl.introHoldMs), overview.zoom, w, h) };
+    return { ...idle, uMs: u, simT: first.ts - 1000, hudTs: first.ts - 1000, view: flyBetween(overview, camIn(first), (u - tl.introHoldMs) / Math.max(1, first.holdStartMs - tl.introHoldMs), overview.zoom, w, h) };
   }
   for (let i = 0; i < beats.length; i++) {
     const b = beats[i];
@@ -425,8 +434,13 @@ export function evaluateTimeline(tl: BuiltTimeline, uMs: number, w: number, h: n
       } else {
         view = b.view;
       }
+      // The display clock walks from the previous date to this beat's date over the hold.
+      const prevTs = i > 0 ? beats[i - 1].ts : b.ts - 1000;
+      // The counter reaches the beat's date with a third of the hold still to go, so the final
+      // network is watched with its final date on screen (and the date never spins for long).
+      const hudProgress = easeOutCubic(Math.max(0, Math.min(1, elapsed / Math.max(1, (b.holdEndMs - b.holdStartMs) * 0.65))));
       return {
-        uMs: u, simT: b.ts, activeBeatIdx: i, focusBeat: b,
+        uMs: u, simT: b.ts, hudTs: prevTs + (b.ts - prevTs) * hudProgress, activeBeatIdx: i, focusBeat: b,
         focusAlpha: Math.max(0, Math.min(1, elapsed / 220, remain / 320)),
         actionProgress, growthDistance: distance, eventProgress,
         actionTs: b.ts,
@@ -436,14 +450,17 @@ export function evaluateTimeline(tl: BuiltTimeline, uMs: number, w: number, h: n
     const next = beats[i + 1];
     if (next && u < next.holdStartMs) {
       const p = (u - b.holdEndMs) / Math.max(1, next.holdStartMs - b.holdEndMs);
-      return { ...idle, uMs: u, activeBeatIdx: i, simT: Math.min(next.ts - 1, b.ts + (next.ts - b.ts) * easeInOutCubic(p)), view: flyBetween(leaveView(b), camIn(next), p, overview.zoom, w, h) };
+      // Between beats the counter holds the date the beat ended on; it starts moving again
+      // when the next event's stations begin to open.
+      return { ...idle, uMs: u, activeBeatIdx: i, simT: Math.min(next.ts - 1, b.ts + (next.ts - b.ts) * easeInOutCubic(p)), hudTs: b.ts, view: flyBetween(leaveView(b), camIn(next), p, overview.zoom, w, h) };
     }
   }
   const outroElapsed = u - last.holdEndMs;
   const from = leaveView(last);
   if (outroElapsed < tl.outroFlyMs) {
     const p = outroElapsed / Math.max(1, tl.outroFlyMs);
-    return { ...idle, uMs: u, activeBeatIdx: beats.length - 1, simT: last.ts + (tl.endSimT - last.ts) * easeInOutCubic(p), view: flyBetween(from, overview, p, overview.zoom, w, h) };
+    const outroTs = last.ts + (tl.endSimT - last.ts) * easeInOutCubic(p);
+    return { ...idle, uMs: u, activeBeatIdx: beats.length - 1, simT: outroTs, hudTs: outroTs, view: flyBetween(from, overview, p, overview.zoom, w, h) };
   }
-  return { ...idle, uMs: u, activeBeatIdx: beats.length - 1, simT: tl.endSimT, view: { ...overview } };
+  return { ...idle, uMs: u, activeBeatIdx: beats.length - 1, simT: tl.endSimT, hudTs: tl.endSimT, view: { ...overview } };
 }

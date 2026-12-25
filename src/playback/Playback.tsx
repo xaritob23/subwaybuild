@@ -359,6 +359,12 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
                       </>
                     )}
                     <Toggle label="Line about stations & lines" hint="“12 stations · 1 line in service”" checked={design.showCounters} onChange={(v) => setDesign({ showCounters: v })} />
+                    <Toggle
+                      label="Counter moves during an event"
+                      hint="The year/date/statistics run from the previous date to this event's date while it plays, instead of jumping when it ends"
+                      checked={design.smoothCounter}
+                      onChange={(v) => setDesign({ smoothCounter: v })}
+                    />
                   </>
                 )}
                 <label className="flex items-center justify-between gap-3 py-1.5 text-xs font-semibold text-[var(--text)]">
@@ -852,7 +858,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       const drawOpts = (width: number, height: number) => ({
         w: width, h: height, dark: p.dark, showMapBg: p.settings.showMapBg, showLegend: p.settings.showLegend,
         showLegendBg: p.settings.showLegendBg, overviewZoom: tl.overview.zoom,
-        simT: sample.simT, view: activeView, focusBeat: sample.focusBeat, focusAlpha: sample.focusAlpha,
+        simT: sample.simT, hudTs: sample.hudTs, uMs: uRef.current, view: activeView,
+        focusBeat: sample.focusBeat, focusAlpha: sample.focusAlpha,
         actionProgress: sample.actionProgress, eventProgress: sample.eventProgress, actionTs: sample.actionTs,
         showNames: p.settings.showNames, nowMs,
         stationScale: p.settings.stationScale, lineWidth: p.settings.lineWidth, nameScale: p.settings.nameScale,
@@ -1028,7 +1035,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
     drawScene(ctx, {
       w: canvasEl.width, h: canvasEl.height, dark, showMapBg: settings.showMapBg, showLegend: settings.showLegend,
       showLegendBg: settings.showLegendBg, overviewZoom: exportTimeline.overview.zoom,
-      simT: sample.simT, view: viewOverride ?? sample.view,
+      simT: sample.simT, hudTs: sample.hudTs, uMs, view: viewOverride ?? sample.view,
       focusBeat: sample.focusBeat, focusAlpha: sample.focusAlpha,
       actionProgress: sample.actionProgress, eventProgress: sample.eventProgress, actionTs: sample.actionTs,
       showNames: settings.showNames, nowMs: performance.now(),

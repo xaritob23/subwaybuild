@@ -313,3 +313,38 @@ test('both camera modes render throughout the timeline', () => {
     }
   }
 });
+test('the counter clock runs during a beat and lands on its date', () => {
+  const tl = timeline(false, 0.5);
+  const second = tl.beats[1];
+  const prev = tl.beats[0];
+  assert.ok(second && prev);
+  const at = (u: number) => evaluateTimeline(tl, u, W, H);
+
+  const start = at(second.holdStartMs);
+  assert.equal(start.simT, second.ts, 'geometry stays on the beat date');
+  assert.ok(start.hudTs >= prev.ts - 1000 && start.hudTs <= second.ts);
+  assert.ok(start.hudTs < second.ts, 'the counter does not jump to the new date at the start');
+
+  const mid = at(second.holdStartMs + (second.holdEndMs - second.holdStartMs) * 0.4);
+  assert.ok(mid.hudTs > start.hudTs, 'the counter advances while the stations open');
+  assert.ok(mid.hudTs < second.ts);
+
+  const end = at(second.holdEndMs);
+  assert.equal(end.hudTs, second.ts, 'it lands exactly on the beat date');
+
+  const flight = at(second.holdEndMs + 400);
+  assert.equal(flight.hudTs, second.ts, 'and holds there until the next event');
+});
+
+test('the counter clock never goes backwards', () => {
+  for (const follow of [false, true]) {
+    const tl = timeline(follow, 0.5);
+    let last = -Infinity;
+    for (let u = 0; u <= tl.totalDurationMs; u += 37) {
+      const sample = evaluateTimeline(tl, u, W, H);
+      assert.ok(sample.hudTs >= last - 1, `counter went back at ${u}`);
+      last = sample.hudTs;
+    }
+    assert.equal(last, tl.endSimT, 'it ends on the final date');
+  }
+});

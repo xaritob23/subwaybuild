@@ -27,7 +27,7 @@ export const TILE_BUDGET = 192;
 /** Concurrent decoded-image cache entries (~256 KB each) shared by every tile request. */
 const TILE_CACHE_LIMIT = 640;
 /** Tiles the renderer may have in flight at once. */
-const MAX_TILE_LOADS = 12;
+const MAX_TILE_LOADS = 16;
 /** Concurrent requests issued by the preloader. */
 const PRELOAD_CONCURRENCY = 6;
 
@@ -65,6 +65,14 @@ export function cachedTile(
 ): HTMLImageElement | null {
   const entry = tileCache.get(tileKey(provider.id, layer, retina, z, x, y));
   return isDecodedTile(entry) ? entry : null;
+}
+
+/** True while a tile is still on its way (loading or not requested yet) — the frame must retry. */
+export function tileWaiting(
+  provider: BasemapProvider, layer: TileLayerName, retina: boolean, z: number, x: number, y: number,
+): boolean {
+  const entry = tileCache.get(tileKey(provider.id, layer, retina, z, x, y));
+  return entry === undefined || entry === 'loading';
 }
 
 /** Request a tile for drawing. Returns it when it is already decoded, otherwise starts a load. */
@@ -125,7 +133,12 @@ export interface TileFramePlan {
   layers: TileLayerName[];
 }
 
-function frameRange(view: View, w: number, h: number, z: number) {
+/**
+ * Geometry of one frame at a *fixed* tile zoom: where the tiles sit and which columns/rows
+ * are covered. Exported so the renderer can paint a padded cache area at the zoom that the
+ * frame plan chose.
+ */
+export function tileFrame(view: View, w: number, h: number, z: number) {
   const n = Math.pow(2, z);
   const scale = Math.pow(2, view.zoom - z);
   const tilePx = 256 * scale;
@@ -152,11 +165,11 @@ export function tilePlan(
   const wanted = detail === 'max' ? provider.maxZoom : detail === 'sharp' ? camZ + 1 : nativeZ;
   const targetZ = Math.max(1, Math.min(provider.maxZoom, Math.round(wanted)));
   let z = targetZ;
-  let range = frameRange(view, w, h, z);
+  let range = tileFrame(view, w, h, z);
   let reduced = z < targetZ;
   while (range.count > TILE_BUDGET && z > nativeZ) {
     z -= 1;
-    range = frameRange(view, w, h, z);
+    range = tileFrame(view, w, h, z);
     reduced = true;
   }
   return { provider, ...range, reduced, layers: provider.labelUrl ? ['base', 'labels'] : ['base'] };
