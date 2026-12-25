@@ -48,7 +48,9 @@ interface LineMeasure {
   stations: Set<string>;
 }
 
-function measureLine(state: AppState, lineId: string, t: number): LineMeasure | null {
+function measureLine(
+  state: AppState, lineId: string, t: number, appeared?: ReadonlySet<string>,
+): LineMeasure | null {
   const base = state.lines[lineId];
   if (!base) return null;
   const line = styledLineAt(base, t);
@@ -63,17 +65,30 @@ function measureLine(state: AppState, lineId: string, t: number): LineMeasure | 
       const [, from, to] = link.key.split(':');
       if (from && to && closures.trackVanished(from, to)) return;
     }
+    // While a line is being drawn, the track only counts once one of its stations has
+    // appeared — so the length column grows with the animation instead of jumping to the
+    // final value. A link next to an existing station always counts, which keeps the length
+    // exact when a new station is inserted into a line that is already running.
+    if (appeared) {
+      const parts = link.key.split(':');
+      const from = parts[1];
+      const to = parts[2];
+      if (!(from && appeared.has(from)) && !(to && appeared.has(to))) return;
+    }
     km += pathKm(link.pts);
   });
   const stations = new Set<string>();
   lineNodesAt(line, state, t).forEach((node) => {
     if (node.type !== 'station') return;
     const sid = node.id;
+    if (appeared && !appeared.has(sid)) return;
     if (!stopStartedAt(line.id, sid, state, t)) return;
     if (stationVanishedAt(sid, state, t)) return;
     if (stationClosedAt(sid, state, t)) return;
     stations.add(sid);
   });
+  // A line whose stations have not appeared yet is not part of the panel at all.
+  if (appeared && stations.size === 0) return null;
   const identity = lineIdentityAt(base, t);
   const network = (base.network ?? '').trim();
   return { id: lineId, network, label: identity.displayName, color: line.bg, km, stations };
@@ -84,20 +99,29 @@ const cache = new WeakMap<AppState, Map<string, NetworkStats>>();
 /**
  * Station count and track length of the network as it exists at `t`.
  * `mode`: one total row, one row per network (`Line.network`), or one row per line.
+ *
+ * `appeared` (optional) restricts the station count to the stations that are already drawn:
+ * the animation panel uses it so the number ticks up while the stations open, instead of
+ * jumping once the event is over. Track length stays the length in service at `t`. Such a
+ * call is not cached, because the set changes every frame.
  */
-export function computeNetworkStats(state: AppState, t: number, mode: StatsMode): NetworkStats {
+export function computeNetworkStats(
+  state: AppState, t: number, mode: StatsMode, appeared?: ReadonlySet<string>,
+): NetworkStats {
   const key = `${mode}:${Math.round(t / 60_000)}`;
   let perState = cache.get(state);
   if (!perState) {
     perState = new Map();
     cache.set(state, perState);
   }
-  const hit = perState.get(key);
-  if (hit) return hit;
+  if (!appeared) {
+    const hit = perState.get(key);
+    if (hit) return hit;
+  }
 
   const measures: LineMeasure[] = [];
   Object.keys(state.lines).sort().forEach((id) => {
-    const m = measureLine(state, id, t);
+    const m = measureLine(state, id, t, appeared);
     if (m) measures.push(m);
   });
 
@@ -141,6 +165,7 @@ export function computeNetworkStats(state: AppState, t: number, mode: StatsMode)
   }
 
   const stats: NetworkStats = { rows, totalStations: totalStations.size, totalKm, lineCount: measures.length };
+  if (appeared) return stats;
   perState.set(key, stats);
   if (perState.size > 240) {
     const oldest = perState.keys().next().value;

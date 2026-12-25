@@ -8,6 +8,7 @@ import { measurePath, PATH_REF_ZOOM, projectPath, slicePath, vertexAtDistance, t
 import { drawScene } from '../src/playback/render';
 import { buildTimeline, evaluateTimeline, remapTimelineTime, type TimelineSample } from '../src/playback/timeline';
 import { lineTrackAt } from '../src/playback/track';
+import { computeNetworkStats } from '../src/playback/stats';
 
 const W = 960;
 const H = 600;
@@ -313,38 +314,22 @@ test('both camera modes render throughout the timeline', () => {
     }
   }
 });
-test('the counter clock runs during a beat and lands on its date', () => {
-  const tl = timeline(false, 0.5);
-  const second = tl.beats[1];
-  const prev = tl.beats[0];
-  assert.ok(second && prev);
-  const at = (u: number) => evaluateTimeline(tl, u, W, H);
+test('the statistics counter grows while the stations of a beat open', () => {
+  const tl = timeline(true, 0.5);
+  const beat = tl.beats.find((b) => b.date === '1960-01-01');
+  assert.ok(beat, 'the fixture has a 1960 beat');
+  const ts = beat.ts;
+  const full = computeNetworkStats(state, ts, 'total');
+  assert.equal(full.totalStations, 4);
 
-  const start = at(second.holdStartMs);
-  assert.equal(start.simT, second.ts, 'geometry stays on the beat date');
-  assert.ok(start.hudTs >= prev.ts - 1000 && start.hudTs <= second.ts);
-  assert.ok(start.hudTs < second.ts, 'the counter does not jump to the new date at the start');
-
-  const mid = at(second.holdStartMs + (second.holdEndMs - second.holdStartMs) * 0.4);
-  assert.ok(mid.hudTs > start.hudTs, 'the counter advances while the stations open');
-  assert.ok(mid.hudTs < second.ts);
-
-  const end = at(second.holdEndMs);
-  assert.equal(end.hudTs, second.ts, 'it lands exactly on the beat date');
-
-  const flight = at(second.holdEndMs + 400);
-  assert.equal(flight.hudTs, second.ts, 'and holds there until the next event');
-});
-
-test('the counter clock never goes backwards', () => {
-  for (const follow of [false, true]) {
-    const tl = timeline(follow, 0.5);
-    let last = -Infinity;
-    for (let u = 0; u <= tl.totalDurationMs; u += 37) {
-      const sample = evaluateTimeline(tl, u, W, H);
-      assert.ok(sample.hudTs >= last - 1, `counter went back at ${u}`);
-      last = sample.hudTs;
-    }
-    assert.equal(last, tl.endSimT, 'it ends on the final date');
-  }
+  // Mimic the reveal: A, B and C existed before the beat, D pops in during it.
+  const appeared = new Set(['A', 'B', 'C']);
+  const before = computeNetworkStats(state, ts, 'total', appeared);
+  appeared.add('D');
+  const after = computeNetworkStats(state, ts, 'total', appeared);
+  assert.equal(before.totalStations, 3);
+  assert.ok(before.totalStations < after.totalStations, 'the counter ticks up during the event');
+  assert.equal(after.totalStations, full.totalStations);
+  assert.ok(before.totalKm <= full.totalKm, 'the length column never runs ahead of the map');
+  assert.ok(after.totalKm >= before.totalKm);
 });

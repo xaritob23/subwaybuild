@@ -54,43 +54,11 @@ export interface DrawOpts {
   innerFrame?: boolean;
   /** Internal: skip the optional map credit (used for the minimap inset). */
   noCredit?: boolean;
-  /**
-   * Display clock for the year / date / statistics (defaults to `simT`). It runs during an
-   * event so the counters move with the animation instead of jumping after it ends.
-   */
-  hudTs?: number;
-  /** Position on the timeline, used only to time the counter animations. */
-  uMs?: number;
 }
 
 const CLOSED_GREY = '#8a8f98';
 const BASE_TRACK_WIDTH = 5.5; // px at zoom 12, before lineWidth multiplier
 const BASE_STATION_RADIUS = 7.8;
-
-/** Text-change animations (year / date odometer), keyed per drawn canvas. */
-interface TextRoll { to: string; from: string; since: number; lastSeen: number }
-const textRolls = new Map<string, TextRoll>();
-
-/**
- * Tracks the previous value of a HUD text and returns how far its slide-in animation is.
- *
- * Two rules keep it honest: a change that arrives while the previous slide is still running
- * snaps (a fast clock must never freeze the counter on the old value), and a redraw at the
- * same timeline position shows the final value (a paused preview must not sit mid-roll).
- */
-function rollText(slot: string, text: string, nowMs: number | undefined, durMs: number): { from: string; p: number } {
-  if (nowMs === undefined) return { from: text, p: 1 };
-  const st = textRolls.get(slot);
-  if (st && st.lastSeen === nowMs) return { from: text, p: 1 };
-  if (!st || st.to !== text) {
-    const finished = !st || st.from === st.to || nowMs - st.since >= durMs;
-    const from = st && finished ? st.to : text;
-    textRolls.set(slot, { to: text, from, since: nowMs, lastSeen: nowMs });
-    return from === text ? { from: text, p: 1 } : { from, p: 0 };
-  }
-  st.lastSeen = nowMs;
-  return { from: st.from, p: Math.min(1, Math.max(0, (nowMs - st.since) / durMs)) };
-}
 
 const easeOutCubic = (t: number) => 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
 const easeOutBack = (t: number) => {
@@ -1038,6 +1006,12 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
   const revealedStations = new Map<string, DrawnStation>();
   const drawn: DrawnStation[] = [];
   let openStationCount = 0;
+  /**
+   * Stations that have already appeared on screen at this moment. The statistics panel counts
+   * these instead of the whole date, so its numbers grow while the stations open rather than
+   * jumping once the event is over.
+   */
+  const appearedStations = new Set<string>();
   Object.values(state.stations).forEach((st) => {
     if (!stationVisibleAt(st.id, state, simT)) return;
     const closedNow = stationClosedAt(st.id, state, simT);
@@ -1064,6 +1038,7 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
       revealScale = Math.max(0.05, easeOutBack(popProgress));
     }
     if (!closed) openStationCount++;
+    appearedStations.add(st.id);
     const pt = sx(projectLL(stationPositionAt(st, simT, actionTs, eventProgress), view.zoom));
     const eff = stationEffectiveDate(st.id, state);
     const isNew = actionTs !== null && (eff === actionTs || (!closed && stationClosedAt(st.id, state, actionTs - 1)));
@@ -1383,19 +1358,13 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
 
   const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-  /**
-   * The HUD has its own clock: it runs *during* a beat (from the previous date to the beat's
-   * date) instead of being frozen on the beat date, so the year/date tick forward as the new
-   * stations open. `simT` still drives the geometry, which must stay on the beat's date.
-   */
-  const hudTs = design.smoothCounter ? (o.hudTs ?? simT) : simT;
-  const simDate = new Date(hudTs);
-  const formatHudDate = (d: Date) => design.dateStyle === 'numeric'
-    ? `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}.${d.getFullYear()}`
-    : design.dateStyle === 'long'
-      ? `${d.getDate()} ${MONTHS_LONG[d.getMonth()] ?? ''}`
-      : `${d.getDate()} ${MONTHS_SHORT[d.getMonth()] ?? ''}.`;
-  const dateLabel = formatHudDate(simDate);
+  const simDate = new Date(simT);
+  const dayNum = simDate.getDate();
+  const monthShort = MONTHS_SHORT[simDate.getMonth()] ?? '';
+  const monthLong = MONTHS_LONG[simDate.getMonth()] ?? '';
+  const dateLabel = design.dateStyle === 'numeric'
+    ? `${String(dayNum).padStart(2, '0')}.${String(simDate.getMonth() + 1).padStart(2, '0')}.${simDate.getFullYear()}`
+    : design.dateStyle === 'long' ? `${dayNum} ${monthLong}` : `${dayNum} ${monthShort}.`;
 
   // ---- 8a. Caption (bottom-left by default, big bold text with a soft halo) ----
   const customCaption = fb ? (state.captions?.[fb.date]?.trim() ?? '') : '';
@@ -1437,12 +1406,8 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     const dateFont = fontOf(design, 800, datePx);
     const counterFont = fontOf(design, 600, counterPx);
     const yearStr = String(simDate.getFullYear());
-    // Odometer-style change: the previous value slides out while the new one slides in.
-    const yearRoll = design.smoothCounter
-      ? rollText(`year:${w}x${h}`, yearStr, o.uMs, 340)
-      : { from: yearStr, p: 1 };
     ctx.font = yearFont;
-    const yearW = Math.max(ctx.measureText(yearStr).width, ctx.measureText(yearRoll.from).width);
+    const yearW = ctx.measureText(yearStr).width;
     ctx.font = dateFont;
     const dateW = ctx.measureText(dateLabel).width;
     const counterStr = `${openStationCount} station${openStationCount === 1 ? '' : 's'} · ${activeLineCount} line${activeLineCount === 1 ? '' : 's'} in service`;
@@ -1461,39 +1426,17 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     const align: CanvasTextAlign = left ? 'left' : 'right';
     const x = left ? rect.x : rect.x + rect.w;
     const yearBase = rect.y + yearPx * 0.79;
-    const yearHalo = design.nameHalo > 0 ? Math.max(2, yearPx * 0.035) : 0;
-    if (yearRoll.p < 1) {
-      // Clip a band around the number, then slide the old year up and the new one in.
-      const bandTop = yearBase - yearPx * 0.82;
-      const bandH = yearPx * 1.02;
-      const bandW = yearW + yearPx * 0.2;
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(left ? x - 2 : x - bandW, bandTop, bandW, bandH);
-      ctx.clip();
-      // Both values stay fully opaque: the clip band turns the slide into an odometer roll
-      // instead of a muddy cross-fade.
-      haloText(ctx, yearRoll.from, x, yearBase - yearRoll.p * yearPx * 0.95, {
-        font: yearFont, fill: text, halo: haloCol, haloWidth: yearHalo, align,
-      });
-      haloText(ctx, yearStr, x, yearBase + (1 - yearRoll.p) * yearPx * 0.95, {
-        font: yearFont, fill: text, halo: haloCol, haloWidth: yearHalo, align,
-      });
-      ctx.restore();
-    } else {
-      haloText(ctx, yearStr, x, yearBase, {
-        font: yearFont, fill: text, halo: haloCol, haloWidth: yearHalo, align,
-      });
-    }
+    haloText(ctx, yearStr, x, yearBase, {
+      font: yearFont, fill: text, halo: haloCol,
+      haloWidth: design.nameHalo > 0 ? Math.max(2, yearPx * 0.035) : 0, align,
+    });
     if (showDate) {
       const dx = inline
         ? (left ? x + yearW + yearPx * 0.12 : x - yearW - yearPx * 0.12)
         : x;
-      const dy = inline ? yearBase : yearBase + datePx * 1.45;
-      const dateHalo = design.nameHalo > 0 ? Math.max(1.5, datePx * 0.22) : 0;
-      // The day changes many times while the counter catches up, so it snaps rather than rolls.
-      haloText(ctx, dateLabel, dx, dy, {
-        font: dateFont, fill: text, halo: haloCol, haloWidth: dateHalo, align,
+      haloText(ctx, dateLabel, dx, inline ? yearBase : yearBase + datePx * 1.45, {
+        font: dateFont, fill: text, halo: haloCol,
+        haloWidth: design.nameHalo > 0 ? Math.max(1.5, datePx * 0.22) : 0, align,
       });
     }
     if (design.showCounters) {
@@ -1627,7 +1570,7 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
 
   // ---- 8d. Statistics panel (stations & track length per network / line) ----
   if (design.showStats) {
-    const stats: NetworkStats = computeNetworkStats(state, hudTs, design.statsMode);
+    const stats: NetworkStats = computeNetworkStats(state, simT, design.statsMode, appearedStations);
     if (stats.rows.length) {
       const scale = clampNum(design.statsScale, 0.4, 2.5);
       const labelPx = Math.max(8, Math.round(HU * 0.0165 * scale));

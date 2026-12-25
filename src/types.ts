@@ -259,11 +259,6 @@ export interface DesignSettings {
   showStationRipple: boolean;
   /* ---- year + date counter ---- */
   showYear: boolean;
-  /**
-   * Let the year/date counter run *during* an event (from the previous date to the event's
-   * date) instead of holding the event date and jumping afterwards.
-   */
-  smoothCounter: boolean;
   yearAnchor: Corner;
   yearScale: number;
   showDate: boolean;
@@ -333,7 +328,6 @@ export const DEFAULT_DESIGN_SETTINGS: DesignSettings = {
   showLineNumbers: true,
   showStationRipple: true,
   showYear: true,
-  smoothCounter: true,
   yearAnchor: 'bottom-left',
   yearScale: 1,
   showDate: true,
