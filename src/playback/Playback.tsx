@@ -3,13 +3,18 @@ import {
   DEFAULT_DESIGN_SETTINGS, type AppState, type Corner, type DesignSettings, type PlayerSettings,
 } from '../types';
 import { fmtDate, projectLL, unprojectLL } from '../geo';
-import { normalizeTrackGrowthSpeed, TRACK_GROWTH_SPEED_MAX, TRACK_GROWTH_SPEED_MIN } from '../playerSettings';
+import {
+  clampEventDuration, EVENT_DURATION_MAX, EVENT_DURATION_MIN, normalizeEventDurations,
+  normalizeTrackGrowthSpeed, TRACK_GROWTH_SPEED_MAX, TRACK_GROWTH_SPEED_MIN,
+} from '../playerSettings';
 import { drawScene } from './render';
-import { buildTimeline, evaluateTimeline, remapTimelineTime, type BuiltTimeline, type TimelineBeat, type View } from './timeline';
+import { buildTimeline, evaluateTimeline, remapTimelineTime, sampleViews, type BuiltTimeline, type TimelineBeat, type View } from './timeline';
+import { animationTileZoom } from './tiles';
 import { recordCanvas, supportedVideoFormats, videoFrameSize, type VideoFormat, type VideoSession } from './video';
 import { BASEMAPS, BASEMAP_ORDER, basemapOf, onBasemapUnavailable, resetBasemapAvailability } from '../mapTiles';
 import { planWindowTiles, preloadWindow } from './preload';
 import { audioEngine, MUSIC_TRACKS, type SfxKind } from './audio';
+import { t, useLang, useT } from '../i18n';
 
 interface Props {
   state: AppState;
@@ -116,15 +121,16 @@ function Segmented<T extends string | number>({ options, value, onChange, disabl
   );
 }
 
-const CORNER_OPTIONS: { value: Corner; label: string }[] = [
-  { value: 'top-left', label: '↖ Top left' },
-  { value: 'top-right', label: '↗ Top right' },
-  { value: 'bottom-left', label: '↙ Bottom left' },
-  { value: 'bottom-right', label: '↘ Bottom right' },
+// Built on every render (not once at import), so the labels follow the interface language.
+const cornerOptions = (): { value: Corner; label: string }[] => [
+  { value: 'top-left', label: t('↖ Top left') },
+  { value: 'top-right', label: t('↗ Top right') },
+  { value: 'bottom-left', label: t('↙ Bottom left') },
+  { value: 'bottom-right', label: t('↘ Bottom right') },
 ];
-const UNIT_OPTIONS: { value: string; label: string }[] = [
-  { value: 'metric', label: 'Kilometres' },
-  { value: 'imperial', label: 'Miles' },
+const unitOptions = (): { value: string; label: string }[] => [
+  { value: 'metric', label: t('Kilometres') },
+  { value: 'imperial', label: t('Miles') },
 ];
 const DESIGN_INPUT = 'rounded-md border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-[11px] font-semibold text-[var(--text)]';
 
@@ -143,7 +149,7 @@ function SelectRow({ label, value, options, onChange }: {
   options?: { value: string; label: string }[];
   onChange: (v: string) => void;
 }) {
-  const list = options ?? CORNER_OPTIONS;
+  const list = options ?? cornerOptions();
   return (
     <label className="flex items-center justify-between gap-3 py-1.5 text-xs font-semibold text-[var(--text)]">
       {label}
@@ -154,14 +160,17 @@ function SelectRow({ label, value, options, onChange }: {
   );
 }
 
-function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }: {
+function SettingsDialog({ settings, formats, previewAspect, beats, onChange, onClose }: {
   settings: PlayerSettings;
   formats: VideoFormat[];
+  /** Stages of the current timeline, listed in the timing section. */
+  beats: TimelineBeat[];
   /** Preview dimensions, used to preview the 'Preview' frame shape. */
   previewAspect: { w: number; h: number };
   onChange: (next: PlayerSettings) => void;
   onClose: () => void;
 }) {
+  const t = useT();
   const [tab, setTab] = useState<Tab>('design');
   const [previewing, setPreviewing] = useState<string | null>(null);
   const [speedDraft, setSpeedDraft] = useState<string | null>(null);
@@ -224,10 +233,10 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
   };
 
   const tabs: { id: Tab; label: string; icon: string }[] = [
-    { id: 'design', label: 'Design', icon: '🎨' },
-    { id: 'animation', label: 'Animation', icon: '🎬' },
-    { id: 'video', label: 'Video', icon: '🎥' },
-    { id: 'audio', label: 'Sound', icon: '🔊' },
+    { id: 'design', label: t('Design'), icon: '🎨' },
+    { id: 'animation', label: t('Animation'), icon: '🎬' },
+    { id: 'video', label: t('Video'), icon: '🎥' },
+    { id: 'audio', label: t('Sound'), icon: '🔊' },
   ];
   const design = settings.design ?? DEFAULT_DESIGN_SETTINGS;
   const setDesign = (patch: Partial<DesignSettings>) => set({ design: { ...design, ...patch } });
@@ -235,15 +244,15 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
 
   return (
     <div className="fixed inset-0 z-[1100] flex items-center justify-center bg-black/55 p-4" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div role="dialog" aria-modal="true" aria-label="Player settings"
+      <div role="dialog" aria-modal="true" aria-label={t('Player settings')}
         className="flex max-h-[90vh] w-full max-w-[620px] flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--panel)] shadow-2xl">
         <div className="flex items-center gap-3 border-b border-[var(--border)] bg-[var(--panel-2)] px-5 py-3">
           <span className="text-xl">⚙️</span>
           <div className="min-w-0 flex-1">
-            <div className="truncate text-sm font-bold text-[var(--text)]">Settings</div>
+            <div className="truncate text-sm font-bold text-[var(--text)]">{t('Settings')}</div>
             <div className="text-[10px] text-[var(--text-2)]">Press {SETTINGS_KEY} any time in the player to open this window</div>
           </div>
-          <button onClick={onClose} className={TOOL_BTN} aria-label="Close settings">✕</button>
+          <button onClick={onClose} className={TOOL_BTN} aria-label={t('Close settings')}>✕</button>
         </div>
 
         <div className="flex gap-1 border-b border-[var(--border)] px-3 pt-2">
@@ -259,249 +268,267 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
           {tab === 'design' && (
             <div className="space-y-3">
-              <p className="rounded-md border border-[var(--border)] bg-[var(--panel-2)] px-3 py-2 text-[10px] leading-snug text-[var(--text-2)]">
-                Every element of the animation has its own settings here. The preview, the PNG snapshot and the
-                exported video all use exactly this design.
-              </p>
+              <p className="rounded-md border border-[var(--border)] bg-[var(--panel-2)] px-3 py-2 text-[10px] leading-snug text-[var(--text-2)]">{t('Every element of the animation has its own settings here. The preview, the PNG snapshot and the exported video all use exactly this design.')}</p>
 
-              <Section icon="🗺" title="Basemap">
+              <Section icon="🗺" title={t('Basemap')}>
                 <div className="space-y-2 py-1">
                   <SelectRow
-                    label="Basemap"
+                    label={t('Basemap')}
                     value={design.basemap}
-                    options={BASEMAP_ORDER.map((id) => ({ value: id, label: BASEMAPS[id].label }))}
+                    options={BASEMAP_ORDER.map((id) => ({ value: id, label: t(BASEMAPS[id].label) }))}
                     onChange={(v) => { resetBasemapAvailability(); setDesign({ basemap: v }); }}
                   />
-                  <p className="text-[10px] leading-snug text-[var(--text-2)]">{BASEMAPS[design.basemap as keyof typeof BASEMAPS]?.hint ?? ''}</p>
-                  <p className="text-[10px] leading-snug text-[var(--text-2)]">
-                    Every option works without an API key. If a tile service stops answering, the app switches
-                    to OpenStreetMap automatically so the animation never loses its map.
-                  </p>
-                  <Toggle label="Show map background" hint="Off = clean schematic grid" checked={settings.showMapBg} onChange={(v) => set({ showMapBg: v })} />
-                  <Toggle label="Map credit" hint="Small © Esri / © OpenStreetMap line at the bottom" checked={design.showAttribution} onChange={(v) => setDesign({ showAttribution: v })} />
+                  <p className="text-[10px] leading-snug text-[var(--text-2)]">{t(BASEMAPS[design.basemap as keyof typeof BASEMAPS]?.hint ?? '')}</p>
+                  <p className="text-[10px] leading-snug text-[var(--text-2)]">{t('Every option works without an API key. If a tile service stops answering, the app switches to OpenStreetMap automatically so the animation never loses its map.')}</p>
+                  <Toggle label={t('Show map background')} hint={t('Off = clean schematic grid')} checked={settings.showMapBg} onChange={(v) => set({ showMapBg: v })} />
+                  <Toggle label={t('Map credit')} hint={t('Small © Esri / © OpenStreetMap line at the bottom')} checked={design.showAttribution} onChange={(v) => setDesign({ showAttribution: v })} />
                   <SelectRow
-                    label="Map detail in video"
+                    label={t('Map detail in video')}
                     value={design.mapDetail}
                     options={[
-                      { value: 'camera', label: 'Follow the camera' },
-                      { value: 'sharp', label: 'Sharp (+1 zoom level)' },
-                      { value: 'max', label: 'Maximum detail' },
+                      { value: 'camera', label: t('Follow the camera') },
+                      { value: 'sharp', label: t('Sharp (+1 zoom level)') },
+                      { value: 'max', label: t('Maximum detail') },
                     ]}
                     onChange={(v) => setDesign({ mapDetail: v as DesignSettings['mapDetail'] })}
                   />
-                  <p className="text-[10px] leading-snug text-[var(--text-2)]">
-                    The frame always uses the sharpest zoom it can hold, so the video never shows an upscaled,
-                    blurry map. Only the tiles that actually enter the frame are downloaded — for whichever
-                    format you pick (16:9, 9:16, 1:1…), and never the whole map at that zoom.
-                  </p>
+                  <p className="text-[10px] leading-snug text-[var(--text-2)]">{t('The frame always uses the sharpest zoom it can hold, so the video never shows an upscaled, blurry map. Only the tiles that actually enter the frame are downloaded — for whichever format you pick (16:9, 9:16, 1:1…), and never the whole map at that zoom.')}</p>
                   <Toggle
-                    label="Preload frame tiles"
-                    hint="Fetch just the tiles of the upcoming frames before the recording starts"
+                    label={t('Preload frame tiles')}
+                    hint={t('Fetch just the tiles of the upcoming frames before the recording starts')}
                     checked={design.mapPreload}
                     onChange={(v) => setDesign({ mapPreload: v })}
                   />
-                  <Slider id="d-map-opacity" label="Map opacity" value={design.mapOpacity} min={0.1} max={1} step={0.05}
+                  <Slider id="d-map-opacity" label={t('Map opacity')} value={design.mapOpacity} min={0.1} max={1} step={0.05}
                     format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setDesign({ mapOpacity: v })} />
-                  <Slider id="d-map-sat" label="Map colour" value={design.mapSaturation} min={0} max={1.6} step={0.05}
+                  <Slider id="d-map-sat" label={t('Map colour')} value={design.mapSaturation} min={0} max={1.6} step={0.05}
                     format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setDesign({ mapSaturation: v })} />
-                  <Slider id="d-map-bright" label="Map brightness" value={design.mapBrightness} min={0.7} max={1.4} step={0.02}
+                  <Slider id="d-map-bright" label={t('Map brightness')} value={design.mapBrightness} min={0.7} max={1.4} step={0.02}
                     format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setDesign({ mapBrightness: v })} />
-                  <Slider id="d-map-veil" label="Map veil" value={design.mapVeil} min={0} max={0.7} step={0.02}
+                  <Slider id="d-map-veil" label={t('Map veil')} value={design.mapVeil} min={0} max={0.7} step={0.02}
                     format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setDesign({ mapVeil: v })} />
-                  <p className="text-[10px] leading-snug text-[var(--text-2)]">
-                    Pale, desaturated tiles with a light veil keep the coloured lines readable — the look of the reference videos.
-                  </p>
+                  <p className="text-[10px] leading-snug text-[var(--text-2)]">{t('Pale, desaturated tiles with a light veil keep the coloured lines readable — the look of the reference videos.')}</p>
                 </div>
               </Section>
 
-              <Section icon="🚉" title="Lines, stations & names">
-                <Slider id="set-linewidth" label="🚇 Line thickness" value={settings.lineWidth} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1}
+              <Section icon="🚉" title={t('Lines, stations & names')}>
+                <Slider id="set-linewidth" label={t('🚇 Line thickness')} value={settings.lineWidth} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1}
                   format={(v) => `${v.toFixed(1)}×`} onChange={(v) => set({ lineWidth: clampAppearance(v) })} />
-                <Slider id="set-station" label="🚉 Station size" value={settings.stationScale} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1}
+                <Slider id="set-station" label={t('🚉 Station size')} value={settings.stationScale} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1}
                   format={(v) => `${v.toFixed(1)}×`} onChange={(v) => set({ stationScale: clampAppearance(v) })} />
-                <Slider id="set-namesize" label="🔤 Name size" value={settings.nameScale} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1}
+                <Slider id="set-namesize" label={t('🔤 Name size')} value={settings.nameScale} min={APPEARANCE_MIN} max={APPEARANCE_MAX} step={0.1}
                   format={(v) => `${v.toFixed(1)}×`} onChange={(v) => set({ nameScale: clampAppearance(v) })} />
-                <div className="mt-2 mb-1 text-[10px] font-normal text-[var(--text-2)]">Station ring colour</div>
-                <Segmented options={[{ value: 'line', label: 'Line colour' }, { value: 'ink', label: 'Ink' }, { value: 'white', label: 'White on colour' }]}
+                <div className="mt-2 mb-1 text-[10px] font-normal text-[var(--text-2)]">{t('Station ring colour')}</div>
+                <Segmented options={[{ value: 'line', label: t('Line colour') }, { value: 'ink', label: t('Ink') }, { value: 'white', label: t('White on colour') }]}
                   value={design.stationRing} onChange={(v) => setDesign({ stationRing: v })} />
-                <Slider id="d-ring" label="Ring thickness" value={design.stationRingWidth} min={0.4} max={2.5} step={0.1}
+                <Slider id="d-ring" label={t('Ring thickness')} value={design.stationRingWidth} min={0.4} max={2.5} step={0.1}
                   format={(v) => `${v.toFixed(1)}×`} onChange={(v) => setDesign({ stationRingWidth: v })} />
-                <div className="mt-2 mb-1 text-[10px] font-normal text-[var(--text-2)]">Interchange marker</div>
-                <Segmented options={[{ value: 'double', label: 'Double ring' }, { value: 'single', label: 'Single ring' }, { value: 'disc', label: 'Big disc' }]}
+                <div className="mt-2 mb-1 text-[10px] font-normal text-[var(--text-2)]">{t('Interchange marker')}</div>
+                <Segmented options={[{ value: 'double', label: t('Double ring') }, { value: 'single', label: t('Single ring') }, { value: 'disc', label: t('Big disc') }]}
                   value={design.interchange} onChange={(v) => setDesign({ interchange: v })} />
-                <Slider id="d-halo" label="Name halo" value={design.nameHalo} min={0} max={2} step={0.1}
+                <Slider id="d-halo" label={t('Name halo')} value={design.nameHalo} min={0} max={2} step={0.1}
                   format={(v) => (v <= 0.05 ? 'off' : `${v.toFixed(1)}×`)} onChange={(v) => setDesign({ nameHalo: v })} />
-                <div className="mt-2 mb-1 text-[10px] font-normal text-[var(--text-2)]">Labels shown when names would overlap</div>
-                <Segmented options={[{ value: 'auto', label: 'All that fit' }, { value: 'all', label: 'Always all' }, { value: 'major', label: 'Interchanges only' }]}
+                <div className="mt-2 mb-1 text-[10px] font-normal text-[var(--text-2)]">{t('Labels shown when names would overlap')}</div>
+                <Segmented options={[{ value: 'auto', label: t('All that fit') }, { value: 'all', label: t('Always all') }, { value: 'major', label: t('Interchanges only') }]}
                   value={design.labelDensity} onChange={(v) => setDesign({ labelDensity: v })} />
-                <Toggle label="Show station names" checked={settings.showNames} onChange={(v) => set({ showNames: v })} />
-                <Toggle label="Line numbers on the track" hint="The line's badge as plain digits above the track" checked={design.showLineNumbers} onChange={(v) => setDesign({ showLineNumbers: v })} />
-                <Toggle label="Station ripple" hint="Spreading rings around stations that open, rename or move" checked={design.showStationRipple} onChange={(v) => setDesign({ showStationRipple: v })} />
+                <Toggle label={t('Show station names')} checked={settings.showNames} onChange={(v) => set({ showNames: v })} />
+                <Toggle label={t('Line numbers on the track')} hint={t('The line\'s badge as plain digits above the track')} checked={design.showLineNumbers} onChange={(v) => setDesign({ showLineNumbers: v })} />
+                <Toggle label={t('Station ripple')} hint={t('Spreading rings around stations that open, rename or move')} checked={design.showStationRipple} onChange={(v) => setDesign({ showStationRipple: v })} />
               </Section>
 
-              <Section icon="🗓" title="Year & date">
-                <Toggle label="Show year counter" checked={design.showYear} onChange={(v) => setDesign({ showYear: v })} />
+              <Section icon="🗓" title={t('Year & date')}>
+                <Toggle label={t('Show year counter')} checked={design.showYear} onChange={(v) => setDesign({ showYear: v })} />
                 {design.showYear && (
                   <>
-                    <SelectRow label="Position" value={design.yearAnchor} onChange={(v) => setDesign({ yearAnchor: v as Corner })} />
-                    <Slider id="d-year" label="Year size" value={design.yearScale} min={0.4} max={1.8} step={0.05}
+                    <SelectRow label={t('Position')} value={design.yearAnchor} onChange={(v) => setDesign({ yearAnchor: v as Corner })} />
+                    <Slider id="d-year" label={t('Year size')} value={design.yearScale} min={0.4} max={1.8} step={0.05}
                       format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setDesign({ yearScale: v })} />
-                    <Toggle label="Show date" checked={design.showDate} onChange={(v) => setDesign({ showDate: v })} />
+                    <Toggle label={t('Show date')} checked={design.showDate} onChange={(v) => setDesign({ showDate: v })} />
                     {design.showDate && (
                       <>
-                        <SelectRow label="Date style" value={design.dateStyle}
+                        <SelectRow label={t('Date style')} value={design.dateStyle}
                           options={[{ value: 'short', label: '23 Dec.' }, { value: 'long', label: '23 December' }, { value: 'numeric', label: '23.12.1865' }]}
                           onChange={(v) => setDesign({ dateStyle: v as DesignSettings['dateStyle'] })} />
                         <div className="py-1">
-                          <Segmented options={[{ value: 'below', label: 'Under the year' }, { value: 'inline', label: 'Next to the year' }]}
+                          <Segmented options={[{ value: 'below', label: t('Under the year') }, { value: 'inline', label: t('Next to the year') }]}
                             value={design.dateLayout} onChange={(v) => setDesign({ dateLayout: v })} />
                         </div>
                       </>
                     )}
-                    <Toggle label="Line about stations & lines" hint="“12 stations · 1 line in service”" checked={design.showCounters} onChange={(v) => setDesign({ showCounters: v })} />
+                    <Toggle label={t('Line about stations & lines')} hint={t('“12 stations · 1 line in service”')} checked={design.showCounters} onChange={(v) => setDesign({ showCounters: v })} />
                   </>
                 )}
-                <label className="flex items-center justify-between gap-3 py-1.5 text-xs font-semibold text-[var(--text)]">
-                  Text colour
-                  <input type="color" aria-label="Text colour" value={design.inkColor}
+                <label className="flex items-center justify-between gap-3 py-1.5 text-xs font-semibold text-[var(--text)]">{t('Text colour')}<input type="color" aria-label={t('Text colour')} value={design.inkColor}
                     onChange={(e) => setDesign({ inkColor: e.target.value })}
                     className="h-7 w-12 cursor-pointer rounded border border-[var(--border)]" />
                 </label>
-                <SelectRow label="Palette" value={design.palette}
-                  options={[{ value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }, { value: 'auto', label: 'Editor theme' }]}
+                <SelectRow label={t('Palette')} value={design.palette}
+                  options={[{ value: 'light', label: t('Light') }, { value: 'dark', label: t('Dark') }]}
                   onChange={(v) => setDesign({ palette: v as DesignSettings['palette'] })} />
-                <SelectRow label="Font" value={design.font}
-                  options={[{ value: 'sans', label: 'Sans' }, { value: 'condensed', label: 'Condensed' }, { value: 'serif', label: 'Serif' }, { value: 'mono', label: 'Mono' }]}
+                <SelectRow label={t('Font')} value={design.font}
+                  options={[{ value: 'sans', label: t('Sans') }, { value: 'condensed', label: t('Condensed') }, { value: 'serif', label: t('Serif') }, { value: 'mono', label: t('Mono') }]}
                   onChange={(v) => setDesign({ font: v as DesignSettings['font'] })} />
               </Section>
 
-              <Section icon="💬" title="Caption">
-                <Toggle label="Show caption" hint="Custom caption for the stage (editable in the stage list)" checked={design.showCaption} onChange={(v) => setDesign({ showCaption: v })} />
+              <Section icon="💬" title={t('Caption')}>
+                <Toggle label={t('Show caption')} hint={t('Custom caption for the stage (editable in the stage list)')} checked={design.showCaption} onChange={(v) => setDesign({ showCaption: v })} />
                 {design.showCaption && (
                   <>
-                    <SelectRow label="Position" value={design.captionAnchor} onChange={(v) => setDesign({ captionAnchor: v as Corner })} />
-                    <Slider id="d-cap" label="Caption size" value={design.captionScale} min={0.4} max={2} step={0.05}
+                    <SelectRow label={t('Position')} value={design.captionAnchor} onChange={(v) => setDesign({ captionAnchor: v as Corner })} />
+                    <Slider id="d-cap" label={t('Caption size')} value={design.captionScale} min={0.4} max={2} step={0.05}
                       format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setDesign({ captionScale: v })} />
-                    <Slider id="d-capw" label="Text width" value={design.captionWidth} min={0.25} max={1} step={0.02}
+                    <Slider id="d-capw" label={t('Text width')} value={design.captionWidth} min={0.25} max={1} step={0.02}
                       format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setDesign({ captionWidth: v })} />
-                    <Toggle label="Upper case" checked={design.captionUppercase} onChange={(v) => setDesign({ captionUppercase: v })} />
+                    <Toggle label={t('Upper case')} checked={design.captionUppercase} onChange={(v) => setDesign({ captionUppercase: v })} />
                   </>
                 )}
               </Section>
 
-              <Section icon="📋" title="Legend">
-                <Toggle label="Show legend" checked={settings.showLegend} onChange={(v) => set({ showLegend: v })} />
+              <Section icon="📋" title={t('Legend')}>
+                <Toggle label={t('Show legend')} checked={settings.showLegend} onChange={(v) => set({ showLegend: v })} />
                 {settings.showLegend && (
                   <>
                     <div className="py-1">
-                      <Segmented options={[{ value: 'plain', label: 'Plain' }, { value: 'card', label: 'Card' }, { value: 'discs', label: 'Badges' }]}
+                      <Segmented options={[{ value: 'plain', label: t('Plain') }, { value: 'card', label: t('Card') }, { value: 'discs', label: t('Badges') }]}
                         value={design.legendStyle} onChange={(v) => setDesign({ legendStyle: v })} />
                     </div>
-                    <SelectRow label="Position" value={design.legendAnchor} onChange={(v) => setDesign({ legendAnchor: v as Corner })} />
-                    <Slider id="d-legend" label="Legend size" value={design.legendScale} min={0.5} max={2} step={0.05}
+                    <SelectRow label={t('Position')} value={design.legendAnchor} onChange={(v) => setDesign({ legendAnchor: v as Corner })} />
+                    <Slider id="d-legend" label={t('Legend size')} value={design.legendScale} min={0.5} max={2} step={0.05}
                       format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setDesign({ legendScale: v })} />
-                    <label className="block py-1.5 text-xs font-semibold text-[var(--text)]">Title
-                      <input type="text" value={design.legendTitle} onChange={(e) => setDesign({ legendTitle: e.target.value })}
+                    <label className="block py-1.5 text-xs font-semibold text-[var(--text)]">{t('Title')}<input type="text" value={design.legendTitle} onChange={(e) => setDesign({ legendTitle: e.target.value })}
                         className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs font-normal text-[var(--text)]" />
                     </label>
-                    <Toggle label="Stations per line" checked={design.legendCounts} onChange={(v) => setDesign({ legendCounts: v })} />
+                    <Toggle label={t('Stations per line')} checked={design.legendCounts} onChange={(v) => setDesign({ legendCounts: v })} />
                   </>
                 )}
               </Section>
 
-              <Section icon="📊" title="Statistics panel">
-                <Toggle label="Show statistics" hint="Stations and track length, like the corner table in the reference videos" checked={design.showStats} onChange={(v) => setDesign({ showStats: v })} />
+              <Section icon="📊" title={t('Statistics panel')}>
+                <Toggle label={t('Show statistics')} hint={t('Stations and track length, like the corner table in the reference videos')} checked={design.showStats} onChange={(v) => setDesign({ showStats: v })} />
                 {design.showStats && (
                   <>
-                    <SelectRow label="Rows" value={design.statsMode}
-                      options={[{ value: 'byNetwork', label: 'One per network' }, { value: 'byLine', label: 'One per line' }, { value: 'total', label: 'Network total' }]}
+                    <SelectRow label={t('Rows')} value={design.statsMode}
+                      options={[{ value: 'byNetwork', label: t('One per network') }, { value: 'byLine', label: t('One per line') }, { value: 'total', label: t('Network total') }]}
                       onChange={(v) => setDesign({ statsMode: v as DesignSettings['statsMode'] })} />
-                    <SelectRow label="Position" value={design.statsAnchor} onChange={(v) => setDesign({ statsAnchor: v as Corner })} />
-                    <Slider id="d-stats" label="Panel size" value={design.statsScale} min={0.5} max={2} step={0.05}
+                    <SelectRow label={t('Position')} value={design.statsAnchor} onChange={(v) => setDesign({ statsAnchor: v as Corner })} />
+                    <Slider id="d-stats" label={t('Panel size')} value={design.statsScale} min={0.5} max={2} step={0.05}
                       format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setDesign({ statsScale: v })} />
-                    <Toggle label="Column headers" checked={design.statsShowHeader} onChange={(v) => setDesign({ statsShowHeader: v })} />
-                    <SelectRow label="Units" value={design.statsUnits} options={UNIT_OPTIONS}
+                    <Toggle label={t('Column headers')} checked={design.statsShowHeader} onChange={(v) => setDesign({ statsShowHeader: v })} />
+                    <SelectRow label={t('Units')} value={design.statsUnits} options={unitOptions()}
                       onChange={(v) => setDesign({ statsUnits: v as DesignSettings['statsUnits'] })} />
-                    <p className="text-[10px] leading-snug text-[var(--text-2)]">
-                      Networks come from each line's <b>Network</b> field in the editor (Underground, DLR…). Length is measured along the track as it exists at the shown date.
-                    </p>
+                    <p className="text-[10px] leading-snug text-[var(--text-2)]">{t('Networks come from each line\'s')}<b>Network</b>{t('field in the editor (Underground, DLR…). Length is measured along the track as it exists at the shown date.')}</p>
                   </>
                 )}
               </Section>
 
-              <Section icon="🗺" title="Minimap inset">
-                <Toggle label="Show minimap" hint="Small overview of the whole network with the current viewport" checked={design.showInset} onChange={(v) => setDesign({ showInset: v })} />
+              <Section icon="🗺" title={t('Minimap inset')}>
+                <Toggle label={t('Show minimap')} hint={t('Small overview of the whole network with the current viewport')} checked={design.showInset} onChange={(v) => setDesign({ showInset: v })} />
                 {design.showInset && (
                   <>
-                    <SelectRow label="Position" value={design.insetAnchor} onChange={(v) => setDesign({ insetAnchor: v as Corner })} />
-                    <Slider id="d-inset" label="Width" value={design.insetWidth} min={0.12} max={0.4} step={0.01}
+                    <SelectRow label={t('Position')} value={design.insetAnchor} onChange={(v) => setDesign({ insetAnchor: v as Corner })} />
+                    <Slider id="d-inset" label={t('Width')} value={design.insetWidth} min={0.12} max={0.4} step={0.01}
                       format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setDesign({ insetWidth: v })} />
-                    <Toggle label="Viewport rectangle" checked={design.insetShowViewport} onChange={(v) => setDesign({ insetShowViewport: v })} />
+                    <Toggle label={t('Viewport rectangle')} checked={design.insetShowViewport} onChange={(v) => setDesign({ insetShowViewport: v })} />
                   </>
                 )}
               </Section>
 
-              <Section icon="📏" title="Scale bar">
-                <Toggle label="Show scale bar" checked={design.showScaleBar} onChange={(v) => setDesign({ showScaleBar: v })} />
+              <Section icon="📏" title={t('Scale bar')}>
+                <Toggle label={t('Show scale bar')} checked={design.showScaleBar} onChange={(v) => setDesign({ showScaleBar: v })} />
                 {design.showScaleBar && (
                   <>
-                    <SelectRow label="Position" value={design.scaleAnchor} onChange={(v) => setDesign({ scaleAnchor: v as Corner })} />
-                    <Slider id="d-scale" label="Size" value={design.scaleScale} min={0.5} max={2} step={0.05}
+                    <SelectRow label={t('Position')} value={design.scaleAnchor} onChange={(v) => setDesign({ scaleAnchor: v as Corner })} />
+                    <Slider id="d-scale" label={t('Size')} value={design.scaleScale} min={0.5} max={2} step={0.05}
                       format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setDesign({ scaleScale: v })} />
-                    <SelectRow label="Units" value={design.scaleUnits} options={UNIT_OPTIONS}
+                    <SelectRow label={t('Units')} value={design.scaleUnits} options={unitOptions()}
                       onChange={(v) => setDesign({ scaleUnits: v as DesignSettings['scaleUnits'] })} />
                   </>
                 )}
               </Section>
 
-              <Section icon="🖼" title="Video frame">
-                <SelectRow label="Frame" value={design.frameStyle}
-                  options={[{ value: 'none', label: 'Full bleed' }, { value: 'solid', label: 'Border around the map' }]}
+              <Section icon="🖼" title={t('Video frame')}>
+                <SelectRow label={t('Frame')} value={design.frameStyle}
+                  options={[{ value: 'none', label: t('Full bleed') }, { value: 'solid', label: t('Border around the map') }]}
                   onChange={(v) => setDesign({ frameStyle: v as DesignSettings['frameStyle'], ...(v === 'solid' && design.framePadding < 1 ? { framePadding: 4 } : {}) })} />
                 {design.frameStyle === 'solid' && (
                   <>
-                    <label className="flex items-center justify-between gap-3 py-1.5 text-xs font-semibold text-[var(--text)]">
-                      Frame colour
-                      <input type="color" value={design.frameColor} onChange={(e) => setDesign({ frameColor: e.target.value })}
+                    <label className="flex items-center justify-between gap-3 py-1.5 text-xs font-semibold text-[var(--text)]">{t('Frame colour')}<input type="color" value={design.frameColor} onChange={(e) => setDesign({ frameColor: e.target.value })}
                         className="h-7 w-12 cursor-pointer rounded border border-[var(--border)]" />
                     </label>
-                    <Slider id="d-frame-pad" label="Frame padding" value={design.framePadding} min={1} max={12} step={0.5}
+                    <Slider id="d-frame-pad" label={t('Frame padding')} value={design.framePadding} min={1} max={12} step={0.5}
                       format={(v) => `${v.toFixed(1)}%`} onChange={(v) => setDesign({ framePadding: v })} />
-                    <Slider id="d-frame-rad" label="Corner radius" value={design.frameRadius} min={0} max={48} step={1}
+                    <Slider id="d-frame-rad" label={t('Corner radius')} value={design.frameRadius} min={0} max={48} step={1}
                       format={(v) => `${Math.round(v)} px`} onChange={(v) => setDesign({ frameRadius: v })} />
                   </>
                 )}
               </Section>
 
-              <button onClick={() => set({ design: DEFAULT_DESIGN_SETTINGS })} className={TOOL_BTN + ' w-full'}>
-                ↺ Reset the whole design
-              </button>
+              <button onClick={() => set({ design: DEFAULT_DESIGN_SETTINGS })} className={TOOL_BTN + ' w-full'}>{t('↺ Reset the whole design')}</button>
             </div>
           )}
 
           {tab === 'animation' && (
             <div className="space-y-3">
               <div>
-                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">🎥 Camera on openings</div>
-                <Segmented options={[{ value: 'follow', label: 'Follow the opening point' }, { value: 'frame', label: 'Show the whole section' }]}
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">{t('🎥 Camera on openings')}</div>
+                <Segmented options={[{ value: 'follow', label: t('Follow the opening point') }, { value: 'frame', label: t('Show the whole section') }]}
                   value={settings.cameraMode} onChange={(v) => set({ cameraMode: v })} />
                 <p className="mt-1 text-[10px] leading-snug text-[var(--text-2)]">
                   {settings.cameraMode === 'follow'
-                    ? 'The camera travels along the new track together with the running tip of the line; longer sections take longer to draw.'
-                    : 'The camera frames the whole new section at once while the line is drawn (the classic view).'}
+                    ? t('The camera travels along the new track together with the running tip of the line; longer sections take longer to draw.')
+                    : t('The camera frames the whole new section at once while the line is drawn (the classic view).')}
                 </p>
               </div>
               <div className="border-t border-[var(--border)] pt-2">
-                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Track drawing</div>
-                <Slider id="set-track-growth-speed" label="Drawing speed" value={settings.trackGrowthSpeed}
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">{t('Track drawing')}</div>
+                <Slider id="set-track-growth-speed" label={t('Drawing speed')} value={settings.trackGrowthSpeed}
                   min={TRACK_GROWTH_SPEED_MIN} max={TRACK_GROWTH_SPEED_MAX} step={0.1} format={(v) => fmtSpeed(v)}
                   onChange={(v) => set({ trackGrowthSpeed: normalizeTrackGrowthSpeed(v) })} />
-                <p className="text-[10px] leading-snug text-[var(--text-2)]">
-                  Lower values draw new sections more slowly. This is separate from the overall animation speed and applies to both camera modes and video.
-                </p>
+                <p className="text-[10px] leading-snug text-[var(--text-2)]">{t('Lower values draw new sections more slowly. This is separate from the overall animation speed and applies to both camera modes and video.')}</p>
               </div>
               <div className="border-t border-[var(--border)] pt-2">
-                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">⏩ Animation speed</div>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">{t('⏱ Time of each stage')}</div>
+                  {Object.keys(settings.eventDurations ?? {}).length > 0 && (
+                    <button type="button" onClick={() => set({ eventDurations: {} })}
+                      className="text-[10px] font-semibold text-[var(--accent)] hover:underline">{t('reset all')}</button>
+                  )}
+                </div>
+                <p className="mb-1 text-[10px] leading-snug text-[var(--text-2)]">{t('How long a stage takes to play. The camera distance follows this time: a stage that lasts longer is shown from closer, a quick one from further away. Empty = automatic (the camera frames the section).')}</p>
+                <div className="max-h-56 space-y-0.5 overflow-y-auto pr-1">
+                  {beats.length === 0 && <p className="py-1 text-[11px] text-[var(--text-2)]">{t('No stages yet.')}</p>}
+                  {beats.map((b) => {
+                    const key = String(b.ts);
+                    const custom = settings.eventDurations?.[key];
+                    return (
+                      <label key={b.id} className="flex items-center gap-2 rounded-md px-1 py-0.5 text-[11px] hover:bg-[var(--panel-2)]">
+                        <span className="w-[54px] flex-shrink-0 font-mono text-[10px] text-[var(--text-2)]">{b.date}</span>
+                        <span className="min-w-0 flex-1 truncate text-[var(--text)]" title={`${b.title} — ${b.detail}`}>{b.title}</span>
+                        <input
+                          type="number" min={EVENT_DURATION_MIN} max={EVENT_DURATION_MAX} step={0.5}
+                          aria-label={`Time of ${b.title}`}
+                          value={custom ?? ''}
+                          placeholder={(Math.max(0.5, b.actionMs / 1000)).toFixed(1)}
+                          onChange={(e) => {
+                            const raw = e.target.value.trim();
+                            const next = { ...(settings.eventDurations ?? {}) };
+                            if (!raw) delete next[key];
+                            else {
+                              const v = Number(raw);
+                              if (!Number.isFinite(v) || v <= 0) return;
+                              next[key] = clampEventDuration(v);
+                            }
+                            set({ eventDurations: normalizeEventDurations(next) });
+                          }}
+                          className="w-16 rounded-md border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-right text-[11px] text-[var(--text)]" />
+                        <span className="w-3 flex-shrink-0 text-[10px] text-[var(--text-2)]">s</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="border-t border-[var(--border)] pt-2">
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">{t('⏩ Animation speed')}</div>
                 <div className="flex flex-wrap gap-1">
                   {SPEED_PRESETS.map((sp) => (
                     <button key={sp} type="button" onClick={() => set({ playbackSpeed: sp })}
@@ -511,11 +538,11 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
                     </button>
                   ))}
                 </div>
-                <Slider id="set-speed" label="Speed" value={Math.min(5, settings.playbackSpeed)} min={SPEED_MIN} max={5} step={0.05} format={(v) => fmtSpeed(v)}
+                <Slider id="set-speed" label={t('Speed')} value={Math.min(5, settings.playbackSpeed)} min={SPEED_MIN} max={5} step={0.05} format={(v) => fmtSpeed(v)}
                   onChange={(v) => set({ playbackSpeed: clampSpeed(v) })} />
                 <div className="flex items-center gap-2 py-1 text-xs text-[var(--text-2)]">
-                  <span className="w-[120px] flex-shrink-0">Custom speed</span>
-                  <input type="number" aria-label="Custom animation speed" min={SPEED_MIN} max={SPEED_MAX} step={0.05}
+                  <span className="w-[120px] flex-shrink-0">{t('Custom speed')}</span>
+                  <input type="number" aria-label={t('Custom animation speed')} min={SPEED_MIN} max={SPEED_MAX} step={0.05}
                     value={speedDraft ?? settings.playbackSpeed}
                     onChange={(e) => setSpeedDraft(e.target.value)}
                     onBlur={() => {
@@ -525,9 +552,9 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
                     }}
                     onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
                     className="w-24 rounded-md border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs text-[var(--text)]" />
-                  <span className="text-[10px]">× (0.1–10, saved in the project JSON)</span>
+                  <span className="text-[10px]">{t('× (0.1–10, saved in the project JSON)')}</span>
                 </div>
-                <Toggle label="Record at 1× speed" hint="Video always plays at the timeline's own pace, whatever the preview speed is. Off = record at the preview speed." checked={settings.recordAtNormalSpeed} onChange={(v) => set({ recordAtNormalSpeed: v })} />
+                <Toggle label={t('Record at 1× speed')} hint={t("Video always plays at the timeline's own pace, whatever the preview speed is. Off = record at the preview speed.")} checked={settings.recordAtNormalSpeed} onChange={(v) => set({ recordAtNormalSpeed: v })} />
               </div>
             </div>
           )}
@@ -535,37 +562,34 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
           {tab === 'video' && (
             <div className="space-y-3">
               {!formatsSupported && (
-                <p className="rounded-md border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-3 py-2 text-[11px] text-[var(--text)]">Video recording is not available in this browser.</p>
+                <p className="rounded-md border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-3 py-2 text-[11px] text-[var(--text)]">{t('Video recording is not available in this browser.')}</p>
               )}
               <div>
-                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Format</div>
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">{t('Format')}</div>
                 <Segmented options={[{ value: 'mp4', label: 'MP4 (H.264)' }, { value: 'webm', label: 'WebM' }]} value={effFormat} onChange={(v) => set({ videoFormat: v })} />
-                {!formats.includes('mp4') && <p className="mt-1 text-[10px] text-[var(--text-2)]">MP4 is not supported by this browser; WebM will be used.</p>}
+                {!formats.includes('mp4') && <p className="mt-1 text-[10px] text-[var(--text-2)]">{t('MP4 is not supported by this browser; WebM will be used.')}</p>}
                 {formats.includes('mp4') && settings.audioEnabled && (settings.musicTrack !== 'none' || settings.sfxEnabled) && (
-                  <p className="mt-1 text-[10px] text-[var(--text-2)]">Some browsers can't mux sound into MP4. If that happens, the recording automatically falls back to WebM so the sound is preserved.</p>
+                  <p className="mt-1 text-[10px] text-[var(--text-2)]">{t('Some browsers can\'t mux sound into MP4. If that happens, the recording automatically falls back to WebM so the sound is preserved.')}</p>
                 )}
               </div>
               <div>
-                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Frame shape</div>
-                <Segmented options={[{ value: '16:9', label: '16:9' }, { value: '9:16', label: '9:16' }, { value: '1:1', label: '1:1' }, { value: 'source', label: 'Preview' }]}
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">{t('Frame shape')}</div>
+                <Segmented options={[{ value: '16:9', label: '16:9' }, { value: '9:16', label: '9:16' }, { value: '1:1', label: '1:1' }, { value: 'source', label: t('Preview') }]}
                   value={settings.videoAspect} onChange={(v) => set({ videoAspect: v })} />
-                <p className="mt-1 text-[10px] text-[var(--text-2)]">16:9 is the YouTube standard; 9:16 suits Shorts, 1:1 works everywhere.</p>
+                <p className="mt-1 text-[10px] text-[var(--text-2)]">{t('16:9 is the YouTube standard; 9:16 suits Shorts, 1:1 works everywhere.')}</p>
               </div>
               <div>
-                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Resolution</div>
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">{t('Resolution')}</div>
                 <Segmented options={[{ value: '480p', label: '480p' }, { value: '720p', label: '720p' }, { value: '1080p', label: '1080p' }, { value: '1440p', label: '1440p' }, { value: '4k', label: '4K' }]}
                   value={settings.videoQuality} onChange={(v) => set({ videoQuality: v })} />
-                <p className="mt-1 text-[10px] text-[var(--text-2)]">
-                  Output <b className="tabular-nums">{size.w}×{size.h}</b> px. The scene is rendered natively at this size — not scaled up from the preview window — so text stays sharp.
-                </p>
+                <p className="mt-1 text-[10px] text-[var(--text-2)]">{t('Output')}<b className="tabular-nums">{size.w}×{size.h}</b>{t('px. The scene is rendered natively at this size — not scaled up from the preview window — so text stays sharp.')}</p>
               </div>
               <div>
-                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Frame rate</div>
-                <Segmented options={[{ value: 30, label: '30 fps' }, { value: 60, label: '60 fps' }]} value={settings.videoFps} onChange={(v) => set({ videoFps: v })} />
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">{t('Frame rate')}</div>
+                <Segmented options={[{ value: 30, label: t('30 fps') }, { value: 60, label: t('60 fps') }]} value={settings.videoFps} onChange={(v) => set({ videoFps: v })} />
               </div>
-              <Slider id="set-bitrate" label="Bitrate" value={settings.videoBitrateKbps} min={1000} max={40000} step={500} format={(v) => `${(v / 1000).toFixed(1)} Mbps`} onChange={(v) => set({ videoBitrateKbps: v })} />
-              <p className="text-[10px] leading-snug text-[var(--text-2)]">
-                Higher resolution, frame rate and bitrate give a sharper but larger file. Sound from the <b>Sound</b> tab is mixed into the video when the browser allows it.
+              <Slider id="set-bitrate" label={t('Bitrate')} value={settings.videoBitrateKbps} min={1000} max={40000} step={500} format={(v) => `${(v / 1000).toFixed(1)} Mbps`} onChange={(v) => set({ videoBitrateKbps: v })} />
+              <p className="text-[10px] leading-snug text-[var(--text-2)]">{t('Higher resolution, frame rate and bitrate give a sharper but larger file. Sound from the')}<b>{t('Sound')}</b> tab is mixed into the video when the browser allows it.
                 While recording, the preview shows exactly what is written to the file.
               </p>
             </div>
@@ -573,10 +597,10 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
 
           {tab === 'audio' && (
             <div className="space-y-3">
-              <Toggle label="Sound enabled" hint="Master switch for music and effects (also mixed into the video)" checked={settings.audioEnabled} onChange={(v) => set({ audioEnabled: v })} />
+              <Toggle label={t('Sound enabled')} hint={t('Master switch for music and effects (also mixed into the video)')} checked={settings.audioEnabled} onChange={(v) => set({ audioEnabled: v })} />
               <div className={settings.audioEnabled ? '' : 'pointer-events-none opacity-50'}>
-                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">Background music</div>
-                <Segmented options={[{ value: 'none', label: 'None' }, ...MUSIC_TRACKS.map((t) => ({ value: t.id, label: t.name }))]} value={settings.musicTrack} onChange={(v) => { set({ musicTrack: v }); if (v === 'none') { audioEngine.stopMusic(); setPreviewing(null); } }} />
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">{t('Background music')}</div>
+                <Segmented options={[{ value: 'none', label: t('None') }, ...MUSIC_TRACKS.map((t) => ({ value: t.id, label: t.name }))]} value={settings.musicTrack} onChange={(v) => { set({ musicTrack: v }); if (v === 'none') { audioEngine.stopMusic(); setPreviewing(null); } }} />
                 {settings.musicTrack !== 'none' && !customTrackId(settings.musicTrack) && (
                   <div className="mt-2 flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--panel-2)] px-3 py-2">
                     <span className="min-w-0 flex-1 text-[10px] text-[var(--text-2)]">{MUSIC_TRACKS.find((t) => t.id === settings.musicTrack)?.hint}</span>
@@ -584,11 +608,11 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
                   </div>
                 )}
                 <div className="mt-3">
-                  <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">🎵 My music</div>
+                  <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">{t('🎵 My music')}</div>
                   <input ref={musicFileRef} type="file" accept="audio/*,.mp3,.wav,.ogg,.m4a,.aac,.flac,.webm" multiple className="hidden"
                     onChange={(e) => onMusicFiles(e.target.files)} />
-                  <button type="button" onClick={() => musicFileRef.current?.click()} className={TOOL_BTN + ' w-full'}>＋ Add music file(s)</button>
-                  <p className="mt-1 text-[10px] leading-snug text-[var(--text-2)]">You can add several songs. They are stored inside the project JSON and loop during the animation / video recording.</p>
+                  <button type="button" onClick={() => musicFileRef.current?.click()} className={TOOL_BTN + ' w-full'}>{t('＋ Add music file(s)')}</button>
+                  <p className="mt-1 text-[10px] leading-snug text-[var(--text-2)]">{t('You can add several songs. They are stored inside the project JSON and loop during the animation / video recording.')}</p>
                   {settings.customTracks.length > 0 && (
                     <div className="mt-2 space-y-1.5">
                       {settings.customTracks.map((t) => {
@@ -614,22 +638,22 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
                     </div>
                   )}
                 </div>
-                <Slider id="set-music-vol" label="Music volume" value={settings.musicVolume} min={0} max={1} step={0.05} format={(v) => `${Math.round(v * 100)}%`}
+                <Slider id="set-music-vol" label={t('Music volume')} value={settings.musicVolume} min={0} max={1} step={0.05} format={(v) => `${Math.round(v * 100)}%`}
                   onChange={(v) => { set({ musicVolume: v }); audioEngine.setMusicVolume(v); }} />
                 <div className="mt-2 border-t border-[var(--border)] pt-2">
-                  <Toggle label="Sound effects on events" hint="Chime for openings, thud for closures, sweep for realignments…" checked={settings.sfxEnabled} onChange={(v) => set({ sfxEnabled: v })} />
-                  <Slider id="set-sfx-vol" label="Effects volume" value={settings.sfxVolume} min={0} max={1} step={0.05} format={(v) => `${Math.round(v * 100)}%`}
+                  <Toggle label={t('Sound effects on events')} hint={t('Chime for openings, thud for closures, sweep for realignments…')} checked={settings.sfxEnabled} onChange={(v) => set({ sfxEnabled: v })} />
+                  <Slider id="set-sfx-vol" label={t('Effects volume')} value={settings.sfxVolume} min={0} max={1} step={0.05} format={(v) => `${Math.round(v * 100)}%`}
                     onChange={(v) => { set({ sfxVolume: v }); audioEngine.setSfxVolume(v); }} />
                 </div>
               </div>
-              <p className="text-[10px] leading-snug text-[var(--text-2)]">Built-in music and effects are synthesised in the browser; your own songs are stored in the project JSON. Browsers allow sound only after a click or key press.</p>
+              <p className="text-[10px] leading-snug text-[var(--text-2)]">{t('Built-in music and effects are synthesised in the browser; your own songs are stored in the project JSON. Browsers allow sound only after a click or key press.')}</p>
             </div>
           )}
         </div>
 
         <div className="flex items-center gap-2 border-t border-[var(--border)] bg-[var(--panel-2)] px-5 py-3">
-          <button onClick={() => { audioEngine.stopMusic(); setPreviewing(null); }} className={TOOL_BTN}>Stop preview</button>
-          <button onClick={onClose} className="ml-auto rounded-md bg-[var(--accent)] px-4 py-1.5 text-xs font-bold text-white">Done</button>
+          <button onClick={() => { audioEngine.stopMusic(); setPreviewing(null); }} className={TOOL_BTN}>{t('Stop preview')}</button>
+          <button onClick={onClose} className="ml-auto rounded-md bg-[var(--accent)] px-4 py-1.5 text-xs font-bold text-white">{t('Done')}</button>
         </div>
       </div>
     </div>
@@ -639,15 +663,20 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
 /* ---------------- Player ---------------- */
 
 export default function Playback({ state, dark, settings, onSettingsChange, onUpdateEventCaption, onClose, onAutoAssignDates, onHelp }: Props) {
+  const t = useT();
+  // Language, so the stage labels (built inside buildTimeline → t()) follow a switch.
+  const lang = useLang();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
 
   const [canvasSize, setCanvasSize] = useState<{ w: number; h: number }>({ w: 960, h: 600 });
   const followCamera = settings.cameraMode === 'follow';
   const timeline: BuiltTimeline = useMemo(
-    () => buildTimeline(state, canvasSize.w, canvasSize.h, { follow: followCamera, trackGrowthSpeed: settings.trackGrowthSpeed }),
+    () => buildTimeline(state, canvasSize.w, canvasSize.h, {
+      follow: followCamera, trackGrowthSpeed: settings.trackGrowthSpeed, eventDurations: settings.eventDurations,
+    }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [state.stations, state.lines, state.transfers, state.closures, state.notes, canvasSize.w, canvasSize.h, followCamera, settings.trackGrowthSpeed],
+    [state.stations, state.lines, state.transfers, state.closures, state.notes, canvasSize.w, canvasSize.h, followCamera, settings.trackGrowthSpeed, settings.eventDurations, lang],
   );
 
   // The exported file is rendered on its own canvas at the exact output resolution,
@@ -657,9 +686,21 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
     [settings.videoQuality, settings.videoAspect, canvasSize.w, canvasSize.h],
   );
   const exportTimeline: BuiltTimeline = useMemo(
-    () => buildTimeline(state, exportSize.w, exportSize.h, { follow: followCamera, trackGrowthSpeed: settings.trackGrowthSpeed }),
+    () => buildTimeline(state, exportSize.w, exportSize.h, {
+      follow: followCamera, trackGrowthSpeed: settings.trackGrowthSpeed, eventDurations: settings.eventDurations,
+    }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [state.stations, state.lines, state.transfers, state.closures, state.notes, exportSize.w, exportSize.h, followCamera, settings.trackGrowthSpeed],
+    [state.stations, state.lines, state.transfers, state.closures, state.notes, exportSize.w, exportSize.h, followCamera, settings.trackGrowthSpeed, settings.eventDurations, lang],
+  );
+  // One tile zoom for the whole clip: the base map keeps its scale while the camera flies,
+  // so tiles never pop in at another detail level mid-animation.
+  const previewTileZoom = useMemo(
+    () => animationTileZoom(basemapOf(settings.design.basemap), sampleViews(timeline, canvasSize.w, canvasSize.h), canvasSize.w, canvasSize.h, settings.design.mapDetail),
+    [timeline, canvasSize.w, canvasSize.h, settings.design.basemap, settings.design.mapDetail],
+  );
+  const exportTileZoom = useMemo(
+    () => animationTileZoom(basemapOf(settings.design.basemap), sampleViews(exportTimeline, exportSize.w, exportSize.h), exportSize.w, exportSize.h, settings.design.mapDetail),
+    [exportTimeline, exportSize.w, exportSize.h, settings.design.basemap, settings.design.mapDetail],
   );
   const exportCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const ensureExportCanvas = (w: number, h: number): HTMLCanvasElement => {
@@ -704,8 +745,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
   const preloadAbortRef = useRef<AbortController | null>(null);
   const previousTimelineRef = useRef(timeline);
 
-  const liveRef = useRef({ state, timeline, exportTimeline, exportSize, dark, speedMul: settings.playbackSpeed, settings });
-  liveRef.current = { state, timeline, exportTimeline, exportSize, dark, speedMul: settings.playbackSpeed, settings };
+  const liveRef = useRef({ state, timeline, exportTimeline, exportSize, dark, speedMul: settings.playbackSpeed, settings, previewTileZoom, exportTileZoom });
+  liveRef.current = { state, timeline, exportTimeline, exportSize, dark, speedMul: settings.playbackSpeed, settings, previewTileZoom, exportTileZoom };
   manualViewRef.current = manualView;
 
   useLayoutEffect(() => {
@@ -784,7 +825,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
     if (st.busy) return;
     st.busy = true;
     st.lastAt = performance.now();
-    void preloadWindow(tl, size, design, fromU, fromU + ms, { stepMs: 240 })
+    const tileZoom = tl === liveRef.current.exportTimeline ? liveRef.current.exportTileZoom : liveRef.current.previewTileZoom;
+    void preloadWindow(tl, size, design, fromU, fromU + ms, { stepMs: 240, tileZoom })
       .catch(() => undefined)
       .finally(() => { st.busy = false; });
   };
@@ -859,6 +901,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
         showLineNumbers: p.settings.design.showLineNumbers, showStationRipple: p.settings.design.showStationRipple,
         design: p.settings.design,
         growthDistance: sample.growthDistance, actionMs: sample.focusBeat?.actionMs,
+        tileZoom: recordingNow ? p.exportTileZoom : p.previewTileZoom,
       });
 
       const ctx = canvas.getContext('2d');
@@ -1036,6 +1079,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       showLineNumbers: settings.design.showLineNumbers, showStationRipple: settings.design.showStationRipple,
       design: settings.design,
       growthDistance: sample.growthDistance, actionMs: sample.focusBeat?.actionMs,
+      tileZoom: exportTileZoom,
     }, state);
   };
 
@@ -1049,7 +1093,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       const stopAt = window.setTimeout(() => ac.abort(), 2500);
       try {
         await preloadWindow(exportTimeline, { w: exp.width, h: exp.height }, settings.design,
-          uRef.current, uRef.current + 1, { signal: ac.signal, stepMs: 200 });
+          uRef.current, uRef.current + 1, { signal: ac.signal, stepMs: 200, tileZoom: exportTileZoom });
       } catch { /* fall back to whatever is cached */ }
       window.clearTimeout(stopAt);
       setPrepLabel(null);
@@ -1100,7 +1144,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       setPreparing(true);
       // A short head start: the rolling prefetch keeps the rest of the recording fed.
       const windowMs = Math.min(exportTimeline.totalDurationMs || 900, 900);
-      const planned = planWindowTiles(exportTimeline, exportSize, settings.design, 0, windowMs);
+      const planned = planWindowTiles(exportTimeline, exportSize, settings.design, 0, windowMs, 220, exportTileZoom);
       setPrepLabel(`🗺 Map tiles 0/${planned.length}`);
       const ac = new AbortController();
       preloadAbortRef.current?.abort();
@@ -1110,6 +1154,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
         await preloadWindow(exportTimeline, exportSize, settings.design, 0, windowMs, {
           signal: ac.signal,
           stepMs: 200,
+          tileZoom: exportTileZoom,
           onProgress: (pr) => setPrepLabel(`🗺 Map tiles ${pr.loaded + pr.failed}/${pr.total}`),
         });
       } catch { /* a slow tile service must never block a recording */ }
@@ -1179,7 +1224,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/70 p-6">
         <div className="max-w-md rounded-xl border border-[var(--border)] bg-[var(--panel)] p-6 text-center shadow-2xl">
           <div className="mb-3 text-4xl">🎬</div>
-          <h2 className="mb-2 text-lg font-bold text-[var(--text)]">No dated events yet</h2>
+          <h2 className="mb-2 text-lg font-bold text-[var(--text)]">{t('No dated events yet')}</h2>
           <p className="mb-4 text-sm text-[var(--text-2)]">
             {stationCount > 0
               ? 'Your stations do not have opening dates assigned yet. Assign dates per station in the side panel, or generate sequential dates automatically:'
@@ -1187,13 +1232,9 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
           </p>
           <div className="flex justify-center gap-2">
             {stationCount > 0 && (
-              <button onClick={onAutoAssignDates} className="rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-white hover:opacity-90">
-                ✨ Auto-assign sequential dates
-              </button>
+              <button onClick={onAutoAssignDates} className="rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-white hover:opacity-90">{t('✨ Auto-assign sequential dates')}</button>
             )}
-            <button onClick={onClose} className="rounded-lg border border-[var(--border)] bg-[var(--panel-2)] px-4 py-2 text-sm font-semibold text-[var(--text)]">
-              Back to editor
-            </button>
+            <button onClick={onClose} className="rounded-lg border border-[var(--border)] bg-[var(--panel-2)] px-4 py-2 text-sm font-semibold text-[var(--text)]">{t('Back to editor')}</button>
           </div>
         </div>
       </div>
@@ -1214,19 +1255,17 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--panel)] px-4 py-2">
         <span className="text-lg">🎬</span>
         <div className="min-w-0 flex-1">
-          <div className="truncate text-sm font-bold text-[var(--text)]">Development Animation</div>
+          <div className="truncate text-sm font-bold text-[var(--text)]">{t('Development Animation')}</div>
           <div className="text-[11px] text-[var(--text-2)]">
             {fmtDate(uiSample.simT)} · stage {Math.max(1, uiSample.activeBeatIdx + 1)}/{timeline.beats.length}
             {recording && recInfo && <span className="ml-2 font-semibold text-red-500">● REC {recInfo}</span>}
           </div>
         </div>
         {manualView && (
-          <button onClick={() => setManualView(null)} className={TOOL_BTN + ' !border-[var(--accent)] !bg-[var(--accent-soft)] !text-[var(--accent)]'} title="Return to automatic event camera">
-            🎯 Auto camera
-          </button>
+          <button onClick={() => setManualView(null)} className={TOOL_BTN + ' !border-[var(--accent)] !bg-[var(--accent-soft)] !text-[var(--accent)]'} title={t('Return to automatic event camera')}>{t('🎯 Auto camera')}</button>
         )}
-        <button onClick={onHelp} className={TOOL_BTN} title="Tutorial">❓</button>
-        <button onClick={() => { void snapshotPng(); }} className={TOOL_BTN} title="Save the current frame as PNG">📸 PNG</button>
+        <button onClick={onHelp} className={TOOL_BTN} title={t('Tutorial')}>❓</button>
+        <button onClick={() => { void snapshotPng(); }} className={TOOL_BTN} title={t('Save the current frame as PNG')}>{t('📸 PNG')}</button>
         {prepLabel && <span className="text-[11px] font-medium text-[var(--text-2)]">{prepLabel}</span>}
         <button onClick={recording ? stopRecording : startRecording} disabled={!formats.length || preparing}
           className={'rounded-md px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap text-white disabled:opacity-50 ' +
@@ -1234,8 +1273,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
           title={`Record ${exportSize.w}×${exportSize.h} · ${settings.videoFps} fps · ${effFormat.toUpperCase()}${settings.audioEnabled && settings.musicTrack !== 'none' ? ' · music' : ''}`}>
           {recording ? '⏹ Stop and save' : preparing ? `⏳ ${prepLabel ?? 'Preparing…'}` : `⏺ Record ${effFormat.toUpperCase()}`}
         </button>
-        <button onClick={() => { void audioEngine.unlock(); setSettingsOpen(true); }} className={TOOL_BTN} title={`Settings (${SETTINGS_KEY})`}>⚙️ Settings</button>
-        <button onClick={onClose} disabled={recording} className={TOOL_BTN}>✕ Close</button>
+        <button onClick={() => { void audioEngine.unlock(); setSettingsOpen(true); }} className={TOOL_BTN} title={`Settings (${SETTINGS_KEY})`}>{t('⚙️ Settings')}</button>
+        <button onClick={onClose} disabled={recording} className={TOOL_BTN}>{t('✕ Close')}</button>
       </div>
 
       {basemapNotice && (
@@ -1288,7 +1327,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
                     <input
                       type="text"
                       aria-label={`Bottom caption for ${beat.date}`}
-                      placeholder="💬 Add bottom caption…"
+                      placeholder={t('💬 Add bottom caption…')}
                       value={beatCaption}
                       onFocus={() => pauseForInspect()}
                       onChange={(e) => onUpdateEventCaption(beat.date, e.target.value)}
@@ -1305,21 +1344,21 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       {/* Transport */}
       <div className="border-t border-[var(--border)] bg-[var(--panel)] px-4 py-3">
         <div className="mb-2 flex items-center gap-2">
-          <button onClick={() => { setManualView(null); seekMs(0); }} disabled={recording} className={TOOL_BTN} title="Restart">⏮</button>
-          <button onClick={() => stepBeat(-1)} disabled={recording} className={TOOL_BTN} title="Previous event (←)">⏪</button>
+          <button onClick={() => { setManualView(null); seekMs(0); }} disabled={recording} className={TOOL_BTN} title={t('Restart')}>⏮</button>
+          <button onClick={() => stepBeat(-1)} disabled={recording} className={TOOL_BTN} title={t('Previous event (←)')}>⏪</button>
           <button onClick={togglePlay} disabled={recording} className="rounded-md bg-[var(--accent)] px-4 py-1.5 text-xs font-bold text-white hover:opacity-90 disabled:opacity-50">
             {playing ? '⏸ Pause' : '▶ Play'}
           </button>
-          <button onClick={() => stepBeat(1)} disabled={recording} className={TOOL_BTN} title="Next event (→)">⏩</button>
-          <select aria-label="Animation speed" value={settings.playbackSpeed} disabled={recording}
+          <button onClick={() => stepBeat(1)} disabled={recording} className={TOOL_BTN} title={t('Next event (→)')}>⏩</button>
+          <select aria-label={t('Animation speed')} value={settings.playbackSpeed} disabled={recording}
             onChange={(e) => onSettingsChange({ ...settings, playbackSpeed: clampSpeed(Number(e.target.value)) })}
             className="rounded-md border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-xs text-[var(--text)] disabled:opacity-50">
-            <option value={0.5}>0.5× speed</option>
-            <option value={0.75}>0.75× speed</option>
-            <option value={1}>1× speed</option>
-            <option value={1.5}>1.5× speed</option>
-            <option value={2}>2× speed</option>
-            <option value={3}>3× speed</option>
+            <option value={0.5}>{t('0.5× speed')}</option>
+            <option value={0.75}>{t('0.75× speed')}</option>
+            <option value={1}>{t('1× speed')}</option>
+            <option value={1.5}>{t('1.5× speed')}</option>
+            <option value={2}>{t('2× speed')}</option>
+            <option value={3}>{t('3× speed')}</option>
             {![0.5, 0.75, 1, 1.5, 2, 3].includes(settings.playbackSpeed) && (
               <option value={settings.playbackSpeed}>{fmtSpeed(settings.playbackSpeed)} speed (custom)</option>
             )}
@@ -1334,7 +1373,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
               <span key={b.id} className="absolute top-0 h-2 w-0.5 rounded" style={{ left: `${(b.holdStartMs / total) * 100}%`, background: b.color, opacity: 0.9 }} />
             ))}
           </div>
-          <input type="range" aria-label="Animation timeline" disabled={recording} min={0} max={total} step={16} value={uMs}
+          <input type="range" aria-label={t('Animation timeline')} disabled={recording} min={0} max={total} step={16} value={uMs}
             onChange={(e) => { setManualView(null); seekMs(Number(e.target.value)); }}
             className="tl-range relative w-full"
             style={{ background: `linear-gradient(to right, var(--accent) ${pct}%, var(--switch-off) ${pct}%)` }} />
@@ -1347,7 +1386,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       </div>
 
       {settingsOpen && (
-        <SettingsDialog settings={settings} formats={formats} previewAspect={canvasSize}
+        <SettingsDialog settings={settings} formats={formats} previewAspect={canvasSize} beats={timeline.beats}
           onChange={onSettingsChange} onClose={() => setSettingsOpen(false)} />
       )}
     </div>

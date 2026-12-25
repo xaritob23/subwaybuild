@@ -6,6 +6,7 @@ import {
 import { normalizeTrackGrowthSpeed } from '../playerSettings';
 import { integratePath, measurePath, PATH_REF_ZOOM, trailingPoint, type IntegratedPath, type PathPoint } from './path';
 import { closureRunsAt, growthTracksAt } from './track';
+import { t } from '../i18n';
 
 export interface View {
   lat: number;
@@ -66,6 +67,12 @@ export interface TimelineOptions {
   follow?: boolean;
   /** Multiplier applied only to the drawing of newly opened track. */
   trackGrowthSpeed?: number;
+  /**
+   * Per-event travel time in seconds, keyed by the stage timestamp. When a stage has an
+   * entry, its action lasts exactly that long and the camera is placed accordingly
+   * (a short stage is shown from further away, a long one from closer).
+   */
+  eventDurations?: Record<string, number>;
 }
 
 export interface TimelineSample {
@@ -158,32 +165,32 @@ function summarizeBeat(evs: MapEvent[], state: AppState): { kind: TimelineBeat['
   const openings = evs.filter((e) => e.kind === 'line');
   const transfers = evs.filter((e) => e.kind === 'transfer');
   if (openings.length === 1 && openings.length + transfers.length === evs.length) {
-    return { kind: 'line', title: openings[0].title, detail: `${openings[0].detail} | ${transfers.length} new ${transfers.length === 1 ? 'transfer' : 'transfers'}`, color: openings[0].color };
+    return { kind: 'line', title: openings[0].title, detail: `${openings[0].detail} | ${transfers.length === 1 ? t('{n} new transfer', { n: 1 }) : t('{n} new transfers', { n: transfers.length })}`, color: openings[0].color };
   }
   if (transfers.length === evs.length) {
-    return { kind: 'transfer', title: `${evs.length} transfers open`, detail: transfers.map((e) => e.title).join(' / '), color: evs[0].color };
+    return { kind: 'transfer', title: t('{n} transfers open', { n: evs.length }), detail: transfers.map((e) => e.title).join(' / '), color: evs[0].color };
   }
   if (kind === 'rename' && evs.every((e) => e.kind === 'rename')) {
-    const noun = evs.every((e) => Boolean(e.stationId)) ? 'stations renamed' : evs.every((e) => !e.stationId && Boolean(e.lineId)) ? 'lines renamed' : 'renames';
+    const noun = evs.every((e) => Boolean(e.stationId)) ? t('stations renamed') : evs.every((e) => !e.stationId && Boolean(e.lineId)) ? t('lines renamed') : t('renames');
     return { kind: 'rename', title: `${evs.length} ${noun}`, detail: evs.slice(0, 3).map((e) => e.title).join(', '), color: evs[0].color };
   }
   if (kind === 'relocate' && evs.every((e) => e.kind === 'relocate')) {
-    return { kind: 'relocate', title: `${evs.length} stations relocated`, detail: evs.slice(0, 3).map((e) => e.title).join(', '), color: evs[0].color };
+    return { kind: 'relocate', title: t('{n} stations relocated', { n: evs.length }), detail: evs.slice(0, 3).map((e) => e.title).join(', '), color: evs[0].color };
   }
   if ((kind === 'close' || kind === 'reopen') && evs.every((e) => e.kind === kind)) {
-    return { kind, title: `${evs.length} ${kind === 'close' ? 'closures' : 'reopenings'}`, detail: evs.slice(0, 3).map((e) => e.title).join(', '), color: evs[0].color };
+    return { kind, title: t('{n} {what}', { n: evs.length, what: kind === 'close' ? t('closures') : t('reopenings') }), detail: evs.slice(0, 3).map((e) => e.title).join(', '), color: evs[0].color };
   }
   if (stEvs.length === evs.length) {
     const lineIds = Array.from(new Set(stEvs.map((e) => e.lineId).filter(Boolean)));
     if (lineIds.length === 1 && lineIds[0] && state.lines[lineIds[0]]) {
-      return { kind: 'line', title: `${lineIdentityAt(state.lines[lineIds[0]], evs[0].ts).displayName}: ${stEvs.length} stations opened`, detail: `${stEvs[0].title} — ${stEvs[stEvs.length - 1].title}`, color: state.lines[lineIds[0]].bg };
+      return { kind: 'line', title: t('{line}: {n} stations opened', { line: lineIdentityAt(state.lines[lineIds[0]], evs[0].ts).displayName, n: stEvs.length }), detail: `${stEvs[0].title} — ${stEvs[stEvs.length - 1].title}`, color: state.lines[lineIds[0]].bg };
     }
-    return { kind: 'multi', title: `${stEvs.length} stations opened`, detail: stEvs.slice(0, 3).map((e) => e.title).join(', '), color: stEvs[0].color };
+    return { kind: 'multi', title: t('{n} stations opened', { n: stEvs.length }), detail: stEvs.slice(0, 3).map((e) => e.title).join(', '), color: stEvs[0].color };
   }
   if (wpEvs.length === evs.length) {
-    return { kind: 'wpmove', title: `Alignment updated (${wpEvs.length} points)`, detail: wpEvs[0].detail, color: wpEvs[0].color };
+    return { kind: 'wpmove', title: t('Alignment updated ({n} points)', { n: wpEvs.length }), detail: wpEvs[0].detail, color: wpEvs[0].color };
   }
-  return { kind: 'multi', title: `${evs.length} network updates`, detail: evs.slice(0, 2).map((e) => e.title).join(' · '), color: evs[0].color };
+  return { kind: 'multi', title: t('{n} network updates', { n: evs.length }), detail: evs.slice(0, 2).map((e) => e.title).join(' · '), color: evs[0].color };
 }
 
 function flyDurationMs(from: View, to: View): number {
@@ -194,7 +201,10 @@ function flyDurationMs(from: View, to: View): number {
   return Math.round(Math.max(1050, Math.min(1750, 950 + distPx * 0.45)));
 }
 
-function planGrowth(state: AppState, ts: number, view: View, overview: View, w: number, h: number, speed: number, follow: boolean) {
+function planGrowth(
+  state: AppState, ts: number, view: View, overview: View, w: number, h: number, speed: number, follow: boolean,
+  durationMs?: number | null,
+) {
   const distancesByLine = new Map<string, readonly number[]>();
   let longestPoints: PathPoint[] = [];
   let length = 0;
@@ -220,14 +230,27 @@ function planGrowth(state: AppState, ts: number, view: View, overview: View, w: 
     }
   }
   if (length <= 1e-9) return null;
-  const wanted = Z_REF + Math.log2((Math.min(w, h) * 1.6) / length);
   const lo = Math.max(view.zoom + 0.5, overview.zoom + 1.2);
   const hi = Math.min(overview.zoom + 3.2, 16.5);
-  const zoom = Math.max(1.5, Math.min(Math.max(wanted, lo), hi));
   // One screen-space pace; longer runs take proportionally more time instead of speeding up.
   const speedPx = GROWTH_PX_PER_MS * speed;
-  const distancePerMs = speedPx / Math.pow(2, zoom - Z_REF);
-  const actionMs = length / distancePerMs;
+  let zoom: number;
+  let actionMs: number;
+  if (durationMs && durationMs > 0) {
+    // The stage has a time of its own: the camera distance follows it. The same on-screen
+    // pace is kept, so a stage that takes longer is watched from closer and a quick one
+    // from further away — without the track ever racing or crawling.
+    actionMs = Math.max(250, durationMs);
+    // A stage with a time of its own may legitimately be shown wider than the framing of the
+    // section (a very quick opening), so the lower bound is relaxed for it.
+    const timeLo = Math.max(1.5, Math.min(lo, overview.zoom - 0.8));
+    zoom = Math.max(1.5, Math.min(Math.max(Z_REF + Math.log2((speedPx * actionMs) / length), timeLo), hi));
+  } else {
+    const wanted = Z_REF + Math.log2((Math.min(w, h) * 1.6) / length);
+    zoom = Math.max(1.5, Math.min(Math.max(wanted, lo), hi));
+    actionMs = length / (speedPx / Math.pow(2, zoom - Z_REF));
+  }
+  const distancePerMs = length / actionMs;
   const growth: TrackGrowth = { length, distancePerMs, distancesByLine };
   const track: FollowTrack | null = follow ? {
     path: integratePath(measurePath(longestPoints)), zoom,
@@ -308,8 +331,12 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
     if (surveys) view = { ...overview };
     // Calculate growth independently of camera mode, including on overview/note days.
     const opensTrack = evs.some((e) => e.kind === 'station' || e.kind === 'line' || e.kind === 'transfer' || e.kind === 'close' || e.kind === 'reopen');
-    const plan = opensTrack ? planGrowth(state, ts, view, overview, safeW, safeH, growthSpeed, Boolean(opts.follow) && !surveys) : null;
-    const actionMs = plan?.actionMs ?? ACTION_MS;
+    const customSec = opts.eventDurations?.[String(ts)];
+    const customMs = customSec && customSec > 0 ? customSec * 1000 : null;
+    const plan = opensTrack
+      ? planGrowth(state, ts, view, overview, safeW, safeH, growthSpeed, Boolean(opts.follow) && !surveys, customMs)
+      : null;
+    const actionMs = plan?.actionMs ?? customMs ?? ACTION_MS;
     const summary = summarizeBeat(evs, state);
     const beat: TimelineBeat = {
       id: `beat_${ts}_${index}`, index, date: evs[0].date, ts, events: evs, ...summary, highlightPts, view,
@@ -332,7 +359,7 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
     const next = at < beats.length ? beats[at] : null;
     const todayEvent: MapEvent = {
       id: 'ev_today_overview', date: todayIso, ts: todayTs, kind: 'note',
-      title: 'Today', detail: 'Current network', latlng: [overview.lat, overview.lng],
+      title: t('Today'), detail: t('Current network'), latlng: [overview.lat, overview.lng],
       highlightPts: [], color: '#0b5fd1',
     };
     const flyIn = prev ? flyDurationMs(camOut(prev), overview) : 0;
@@ -340,7 +367,7 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
     const holdEndMs = holdStartMs + HOLD_MS;
     const todayBeat: TimelineBeat = {
       id: `beat_today_${todayTs}`, index: at, date: todayIso, ts: todayTs, events: [todayEvent],
-      kind: 'note', title: 'Today', detail: 'Current network', color: '#0b5fd1',
+      kind: 'note', title: t('Today'), detail: t('Current network'), color: '#0b5fd1',
       highlightPts: [], view: { ...overview }, actionMs: ACTION_MS, growth: null, follow: null, holdStartMs, holdEndMs,
     };
     if (next) {
@@ -363,6 +390,16 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
   const endSimT = maxVanish !== null && maxVanish > lastTs ? maxVanish + DAY : lastTs;
   const outroFlyMs = endSimT > lastTs ? Math.max(OUTRO_FLY_MS, 1800) : OUTRO_FLY_MS;
   return { beats, overview, endSimT, totalDurationMs: cursor + outroFlyMs + OUTRO_HOLD_MS, introHoldMs: INTRO_HOLD_MS, introFlyMs: INTRO_FLY_MS, outroFlyMs, outroHoldMs: OUTRO_HOLD_MS };
+}
+
+/**
+ * Camera views sampled across the whole clip — used to choose one base-map zoom for the
+ * animation, so the tiles never change scale while the camera flies.
+ */
+export function sampleViews(tl: BuiltTimeline, w: number, h: number, steps = 96): View[] {
+  const out: View[] = [];
+  for (let i = 0; i <= steps; i++) out.push(evaluateTimeline(tl, (tl.totalDurationMs * i) / steps, w, h).view);
+  return out;
 }
 
 /** Preserve the current beat and its progress when timing settings rebuild the timeline. */

@@ -5,8 +5,12 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:desktop": "vite --mode desktop",
     "build": "vite build",
-    "preview": "vite preview"
+    "build:desktop": "vite build --mode desktop",
+    "preview": "vite preview",
+    "desktop": "npm run build:desktop && electron .",
+    "desktop:dev": "electron . --dev"
   },
   "dependencies": {
     "@types/leaflet": "^1.9.23",
@@ -22,9 +26,11 @@
     "@types/react": "19.2.7",
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "5.1.1",
+    "electron": "^33.2.0",
     "tailwindcss": "4.1.17",
     "typescript": "5.9.3",
     "vite": "7.3.7",
     "vite-plugin-singlefile": "2.3.0"
-  }
+  },
+  "main": "electron/main.cjs"
 }

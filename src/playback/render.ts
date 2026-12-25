@@ -18,7 +18,11 @@ import { chainAnchor, closureTracks, lineTracksAt, trackSegments } from './track
 export interface DrawOpts {
   w: number;
   h: number;
-  dark: boolean;
+  /**
+   * @deprecated The palette of the animation comes from `design.palette`; the app's theme is
+   * not allowed to change a single pixel of the render. Kept optional so old callers compile.
+   */
+  dark?: boolean;
   showMapBg: boolean;
   showLegend: boolean;
   /** Draw the translucent box behind the line legend (default true; false = text directly on the map). */
@@ -50,6 +54,11 @@ export interface DrawOpts {
   growthDistance: number | null;
   /** Duration of the current beat's action in ms (keeps station pop-ins brisk on long runs). */
   actionMs?: number;
+  /**
+   * One base-map tile zoom for the whole clip (see `animationTileZoom`). Missing = the
+   * per-frame detail rule, where the zoom may change as the camera does.
+   */
+  tileZoom?: number | null;
   /** Internal: this draw is the map area inside a video frame (no nested frame). */
   innerFrame?: boolean;
   /** Internal: skip the optional map credit (used for the minimap inset). */
@@ -311,11 +320,14 @@ const baseSignature = (provider: BasemapProvider, design: DesignSettings, dark: 
  * centre: while the camera moves less than that padding, a frame is a single `drawImage`
  * instead of hundreds of tile draws (and the colour tint is baked in, not re-applied).
  */
-function drawBasemap(ctx: CanvasRenderingContext2D, w: number, h: number, view: View, design: DesignSettings, dark: boolean) {
+function drawBasemap(
+  ctx: CanvasRenderingContext2D, w: number, h: number, view: View, design: DesignSettings, dark: boolean,
+  tileZoom?: number | null,
+) {
   const provider = basemapOf(design.basemap);
   if (!provider.url) return;
-  const plan = tilePlan(provider, view, w, h, design.mapDetail);
-  if (plan.count > TILE_BUDGET * 2) return; // absurdly wide frame: keep the schematic grid
+  const plan = tilePlan(provider, view, w, h, design.mapDetail, tileZoom);
+  if (plan.count > TILE_BUDGET * (tileZoom == null ? 2 : 4)) return; // absurdly wide frame: keep the schematic grid
   const pad = basePad(w, h);
   const key = `${w}x${h}`;
   const sig = baseSignature(provider, design, dark);
@@ -492,7 +504,8 @@ function minimapLines(state: AppState, t: number): MiniLine[] {
 
 export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppState) {
   const design = o.design ?? DEFAULT_DESIGN_SETTINGS;
-  const dark = design.palette === 'dark' ? true : design.palette === 'light' ? false : o.dark;
+  // The animation palette is its own: the app's dark theme must never leak into the render.
+  const dark = design.palette === 'dark';
   // ---- 0. Optional video frame: render the map into an inset card, then blit it back ----
   const padPct = design.frameStyle === 'solid' && !o.innerFrame ? Math.max(0, Math.min(14, design.framePadding)) : 0;
   if (padPct > 0.01) {
@@ -524,8 +537,10 @@ export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: App
 }
 
 function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppState) {
-  const { w, h, dark, simT, view, actionProgress, actionTs, stationScale, lineWidth } = o;
+  const { w, h, simT, view, actionProgress, actionTs, stationScale, lineWidth } = o;
   const design = o.design ?? DEFAULT_DESIGN_SETTINGS;
+  // The palette of the animation, never the app's theme (see `DrawOpts.dark`).
+  const dark = design.palette === 'dark';
   const bg = dark ? '#141619' : '#f4f4f1';
   const text = dark ? '#f0f2f5' : design.inkColor || '#16181c';
   const textSub = dark ? '#9aa0a6' : '#5f6670';
@@ -547,7 +562,7 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     for (let y = offY; y < h; y += grid) { ctx.moveTo(0, y); ctx.lineTo(w, y); }
     ctx.stroke();
   }
-  if (o.showMapBg) drawBasemap(ctx, w, h, view, design, dark);
+  if (o.showMapBg) drawBasemap(ctx, w, h, view, design, dark, o.tileZoom);
 
   const sx = (p: { x: number; y: number }): Px => ({ x: p.x - c.x + w / 2, y: p.y - c.y + h / 2 });
   const onScreen = (p: Px, m = 180) => p.x > -m && p.x < w + m && p.y > -m && p.y < h + m;

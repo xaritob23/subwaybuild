@@ -159,7 +159,16 @@ export function tileFrame(view: View, w: number, h: number, z: number) {
  */
 export function tilePlan(
   provider: BasemapProvider, view: View, w: number, h: number, detail: MapDetail = 'max',
+  fixedZoom?: number | null,
 ): TileFramePlan {
+  // One zoom for the whole clip: the base map never rescales while the camera moves.
+  if (fixedZoom !== undefined && fixedZoom !== null && Number.isFinite(fixedZoom)) {
+    const z = Math.max(1, Math.min(provider.maxZoom, Math.round(fixedZoom)));
+    return {
+      provider, ...tileFrame(view, w, h, z), reduced: false,
+      layers: provider.labelUrl ? ['base', 'labels'] : ['base'],
+    };
+  }
   const camZ = Math.max(1, Math.min(provider.maxZoom, view.zoom));
   const nativeZ = Math.max(1, Math.min(provider.maxZoom, Math.round(camZ)));
   const wanted = detail === 'max' ? provider.maxZoom : detail === 'sharp' ? camZ + 1 : nativeZ;
@@ -175,11 +184,36 @@ export function tilePlan(
   return { provider, ...range, reduced, layers: provider.labelUrl ? ['base', 'labels'] : ['base'] };
 }
 
+/**
+ * The single tile zoom used by a whole animation.
+ *
+ * The camera may still fly and zoom, but the tiles keep one scale for the entire clip: the
+ * map is drawn as one image of the city that the camera flies over, so tiles never pop or
+ * blur-in between zoom levels. The zoom is the sharpest one the animation asks for, lowered
+ * only when the widest frame of the clip would need an unreasonable number of tiles.
+ */
+export function animationTileZoom(
+  provider: BasemapProvider, views: readonly View[], w: number, h: number, detail: MapDetail = 'max',
+): number | null {
+  if (!views.length || w < 2 || h < 2) return null;
+  const zooms = views.map((v) => Math.max(1, Math.min(provider.maxZoom, v.zoom)));
+  const maxCam = Math.max(...zooms);
+  const wanted = detail === 'max' ? provider.maxZoom : detail === 'sharp' ? maxCam + 1 : Math.round(maxCam);
+  let z = Math.max(1, Math.min(provider.maxZoom, Math.round(wanted)));
+  const widest = views[zooms.indexOf(Math.min(...zooms))];
+  // The widest frame of the clip has to stay paintable, and it is the one that decides how
+  // far down the zoom may go. Lowering the zoom makes the tiles bigger, so this always ends.
+  const cap = TILE_BUDGET * 3;
+  while (z > 1 && tileFrame(widest, w, h, z).count > cap) z -= 1;
+  return z;
+}
+
 /** Every tile that this frame draws, both layers, wrapped x. Deduplicated. */
 export function planTileRefs(
   provider: BasemapProvider, view: View, w: number, h: number, detail: MapDetail = 'max',
+  fixedZoom?: number | null,
 ): TileRef[] {
-  const plan = tilePlan(provider, view, w, h, detail);
+  const plan = tilePlan(provider, view, w, h, detail, fixedZoom);
   const n = Math.pow(2, plan.z);
   const out: TileRef[] = [];
   const seen = new Set<string>();
