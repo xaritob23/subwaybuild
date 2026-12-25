@@ -6,6 +6,7 @@ import {
 import { normalizeTrackGrowthSpeed } from '../playerSettings';
 import { integratePath, measurePath, PATH_REF_ZOOM, trailingPoint, type IntegratedPath, type PathPoint } from './path';
 import { closureRunsAt, growthTracksAt } from './track';
+import { t } from '../i18n';
 
 export interface View {
   lat: number;
@@ -164,32 +165,32 @@ function summarizeBeat(evs: MapEvent[], state: AppState): { kind: TimelineBeat['
   const openings = evs.filter((e) => e.kind === 'line');
   const transfers = evs.filter((e) => e.kind === 'transfer');
   if (openings.length === 1 && openings.length + transfers.length === evs.length) {
-    return { kind: 'line', title: openings[0].title, detail: `${openings[0].detail} | ${transfers.length} new ${transfers.length === 1 ? 'transfer' : 'transfers'}`, color: openings[0].color };
+    return { kind: 'line', title: openings[0].title, detail: `${openings[0].detail} | ${transfers.length === 1 ? t('{n} new transfer', { n: 1 }) : t('{n} new transfers', { n: transfers.length })}`, color: openings[0].color };
   }
   if (transfers.length === evs.length) {
-    return { kind: 'transfer', title: `${evs.length} transfers open`, detail: transfers.map((e) => e.title).join(' / '), color: evs[0].color };
+    return { kind: 'transfer', title: t('{n} transfers open', { n: evs.length }), detail: transfers.map((e) => e.title).join(' / '), color: evs[0].color };
   }
   if (kind === 'rename' && evs.every((e) => e.kind === 'rename')) {
-    const noun = evs.every((e) => Boolean(e.stationId)) ? 'stations renamed' : evs.every((e) => !e.stationId && Boolean(e.lineId)) ? 'lines renamed' : 'renames';
+    const noun = evs.every((e) => Boolean(e.stationId)) ? t('stations renamed') : evs.every((e) => !e.stationId && Boolean(e.lineId)) ? t('lines renamed') : t('renames');
     return { kind: 'rename', title: `${evs.length} ${noun}`, detail: evs.slice(0, 3).map((e) => e.title).join(', '), color: evs[0].color };
   }
   if (kind === 'relocate' && evs.every((e) => e.kind === 'relocate')) {
-    return { kind: 'relocate', title: `${evs.length} stations relocated`, detail: evs.slice(0, 3).map((e) => e.title).join(', '), color: evs[0].color };
+    return { kind: 'relocate', title: t('{n} stations relocated', { n: evs.length }), detail: evs.slice(0, 3).map((e) => e.title).join(', '), color: evs[0].color };
   }
   if ((kind === 'close' || kind === 'reopen') && evs.every((e) => e.kind === kind)) {
-    return { kind, title: `${evs.length} ${kind === 'close' ? 'closures' : 'reopenings'}`, detail: evs.slice(0, 3).map((e) => e.title).join(', '), color: evs[0].color };
+    return { kind, title: t('{n} {what}', { n: evs.length, what: kind === 'close' ? t('closures') : t('reopenings') }), detail: evs.slice(0, 3).map((e) => e.title).join(', '), color: evs[0].color };
   }
   if (stEvs.length === evs.length) {
     const lineIds = Array.from(new Set(stEvs.map((e) => e.lineId).filter(Boolean)));
     if (lineIds.length === 1 && lineIds[0] && state.lines[lineIds[0]]) {
-      return { kind: 'line', title: `${lineIdentityAt(state.lines[lineIds[0]], evs[0].ts).displayName}: ${stEvs.length} stations opened`, detail: `${stEvs[0].title} — ${stEvs[stEvs.length - 1].title}`, color: state.lines[lineIds[0]].bg };
+      return { kind: 'line', title: t('{line}: {n} stations opened', { line: lineIdentityAt(state.lines[lineIds[0]], evs[0].ts).displayName, n: stEvs.length }), detail: `${stEvs[0].title} — ${stEvs[stEvs.length - 1].title}`, color: state.lines[lineIds[0]].bg };
     }
-    return { kind: 'multi', title: `${stEvs.length} stations opened`, detail: stEvs.slice(0, 3).map((e) => e.title).join(', '), color: stEvs[0].color };
+    return { kind: 'multi', title: t('{n} stations opened', { n: stEvs.length }), detail: stEvs.slice(0, 3).map((e) => e.title).join(', '), color: stEvs[0].color };
   }
   if (wpEvs.length === evs.length) {
-    return { kind: 'wpmove', title: `Alignment updated (${wpEvs.length} points)`, detail: wpEvs[0].detail, color: wpEvs[0].color };
+    return { kind: 'wpmove', title: t('Alignment updated ({n} points)', { n: wpEvs.length }), detail: wpEvs[0].detail, color: wpEvs[0].color };
   }
-  return { kind: 'multi', title: `${evs.length} network updates`, detail: evs.slice(0, 2).map((e) => e.title).join(' · '), color: evs[0].color };
+  return { kind: 'multi', title: t('{n} network updates', { n: evs.length }), detail: evs.slice(0, 2).map((e) => e.title).join(' · '), color: evs[0].color };
 }
 
 function flyDurationMs(from: View, to: View): number {
@@ -358,7 +359,7 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
     const next = at < beats.length ? beats[at] : null;
     const todayEvent: MapEvent = {
       id: 'ev_today_overview', date: todayIso, ts: todayTs, kind: 'note',
-      title: 'Today', detail: 'Current network', latlng: [overview.lat, overview.lng],
+      title: t('Today'), detail: t('Current network'), latlng: [overview.lat, overview.lng],
       highlightPts: [], color: '#0b5fd1',
     };
     const flyIn = prev ? flyDurationMs(camOut(prev), overview) : 0;
@@ -366,7 +367,7 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
     const holdEndMs = holdStartMs + HOLD_MS;
     const todayBeat: TimelineBeat = {
       id: `beat_today_${todayTs}`, index: at, date: todayIso, ts: todayTs, events: [todayEvent],
-      kind: 'note', title: 'Today', detail: 'Current network', color: '#0b5fd1',
+      kind: 'note', title: t('Today'), detail: t('Current network'), color: '#0b5fd1',
       highlightPts: [], view: { ...overview }, actionMs: ACTION_MS, growth: null, follow: null, holdStartMs, holdEndMs,
     };
     if (next) {

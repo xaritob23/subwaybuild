@@ -3,6 +3,8 @@
  * No audio files are needed; everything is generated in the browser.
  */
 
+import { t } from '../i18n';
+
 export type MusicTrackId = 'none' | 'ambient' | 'pulse' | 'curious' | (string & {});
 
 export interface TrackDef {
@@ -27,9 +29,9 @@ export interface TrackDef {
 }
 
 export const MUSIC_TRACKS: TrackDef[] = [
-  { id: 'ambient', name: 'Ambient', hint: 'Slow warm pads, sparse bells', root: 55, scale: [0, 3, 5, 7, 10], bpm: 60, padWave: 'sine', leadWave: 'sine', density: 0.35, cutoff: 900 },
-  { id: 'pulse', name: 'Pulse', hint: 'Soft pulsing bass and arpeggio', root: 49, scale: [0, 2, 3, 7, 9], bpm: 84, padWave: 'triangle', leadWave: 'triangle', density: 0.6, cutoff: 1200 },
-  { id: 'curious', name: 'Curious', hint: 'Light marimba-like melody', root: 65, scale: [0, 2, 4, 7, 9], bpm: 96, padWave: 'sine', leadWave: 'sine', density: 0.75, cutoff: 1500 },
+  { id: 'ambient', name: 'Ambient', hint: t('Slow warm pads, sparse bells'), root: 55, scale: [0, 3, 5, 7, 10], bpm: 60, padWave: 'sine', leadWave: 'sine', density: 0.35, cutoff: 900 },
+  { id: 'pulse', name: 'Pulse', hint: t('Soft pulsing bass and arpeggio'), root: 49, scale: [0, 2, 3, 7, 9], bpm: 84, padWave: 'triangle', leadWave: 'triangle', density: 0.6, cutoff: 1200 },
+  { id: 'curious', name: 'Curious', hint: t('Light marimba-like melody'), root: 65, scale: [0, 2, 4, 7, 9], bpm: 96, padWave: 'sine', leadWave: 'sine', density: 0.75, cutoff: 1500 },
 ];
 
 /** Kind of UI event the player reports for sound effects. */

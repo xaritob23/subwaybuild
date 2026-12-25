@@ -22,7 +22,9 @@ import Timeline from './editor/Timeline';
 import Tutorial, { TUTORIAL_SEEN_KEY } from './Tutorial';
 import MenuBar, { type MenuDef } from './desktop/MenuBar';
 import { AppSettingsDialog, ScenePicker } from './desktop/Dialogs';
+import { desktopBridge } from './desktop/bridge';
 import { loadAppSettings, saveAppSettings, themeIsDark, type AppSettings } from './appSettings';
+import { setLang, t, useT } from './i18n';
 import {
   AUTOSAVE_ID, autosaveScene, listScenes, putScene, readScene,
   autosavedScene, deleteScene, clearScenes, type SceneSummary,
@@ -274,7 +276,14 @@ function buildDemoState(): AppState {
 export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' } = {}) {
   /** The desktop build adds a window menu and keeps scenes in the browser. */
   const shell = variant === 'desktop';
-  const [appSettings, setAppSettings] = useState<AppSettings>(() => loadAppSettings({ autosave: shell }));
+  const [appSettings, setAppSettings] = useState<AppSettings>(() => {
+    const loaded = loadAppSettings({ autosave: shell });
+    // Applied before the editor renders, so the very first paint is in the right language.
+    setLang(loaded.lang);
+    return loaded;
+  });
+  // Subscribed to the language: a switch re-renders the whole editor.
+  useT();
   const [state, setState] = useState<AppState>({ stations: {}, lines: {}, transfers: {}, closures: {}, notes: {}, captions: {} });
   const [activeLineId, setActiveLineId] = useState<string | null>(null);
   const [selectedStationId, setSelectedStationId] = useState<string | null>(null);
@@ -336,6 +345,11 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
 
   // The theme is an app preference: it is stored with the app, not with the project, and it
   // only ever affects the editor chrome — the animation has a palette of its own.
+  useEffect(() => {
+    setLang(appSettings.lang);
+    // Keeps screen readers and the browser's own UI in the right language.
+    document.documentElement.lang = appSettings.lang;
+  }, [appSettings.lang]);
   useEffect(() => { setDark(themeIsDark(appSettings.theme)); }, [appSettings.theme]);
   useEffect(() => { saveAppSettings(appSettings); }, [appSettings]);
   useEffect(() => {
@@ -381,7 +395,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
   useEffect(() => onBasemapUnavailable((failed, fallback) => {
     if (editorBasemapRef.current !== failed) return;
     setEditorBasemap(fallback === 'none' ? 'osm' : fallback);
-    showToast('That basemap is unavailable — switched to OpenStreetMap');
+    showToast(t('That basemap is unavailable — switched to OpenStreetMap'));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), []);
 
@@ -391,7 +405,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     const line: Line = { id, label: def.label, title: def.title, bg: def.bg, fg: def.fg, lineStyle: def.lineStyle, openDate: def.openDate, circular: false, smooth: true, nodes: [] };
     setState((p) => ({ ...p, lines: { ...p.lines, [id]: line } }));
     setActiveLineId(id);
-    showToast(`Line ${def.label} added — click the map to place stations`);
+    showToast(t('Line {label} added — click the map to place stations', { label: def.label }));
   };
   const updateLine = (id: string, patch: Partial<Line>) => {
     setState((p) => {
@@ -440,7 +454,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     });
     if (activeLineId === id) setActiveLineId(null);
     setSelectedWaypointId(null);
-    showToast('Line deleted');
+    showToast(t('Line deleted'));
   };
 
   /**
@@ -565,7 +579,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     setSelectedWaypointId(null);
     setSelectedStationId(sid);
     if (autoStepMonths > 0 && editorDate) setEditorDate(stepIsoDate(editorDate, autoStepMonths));
-    showToast(`Station added · opens ${placed.effectiveDate || '(no date)'}`);
+    showToast(t('Station added · opens {date}', { date: placed.effectiveDate || t('(no date)') }));
   };
   const addStationToActiveLine = (sid: string) => {
     if (!activeLineId) return;
@@ -589,7 +603,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     });
     setSelectedWaypointId(null);
     setSelectedStationId(sid);
-    showToast(`Interchange added · transfer opens ${interchangeDate || 'automatically'}`);
+    showToast(t('Interchange added · transfer opens {date}', { date: interchangeDate || t('automatically') }));
   };
   /** New pedestrian passage between two different stations; opening date = current Event date. */
   const addTransfer = (a: string, b: string, openingDate: string | null = editorDate || null) => {
@@ -598,7 +612,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
       (t) => (t.a === a && t.b === b) || (t.a === b && t.b === a),
     );
     if (exists) {
-      showToast('These stations are already connected by a transfer');
+      showToast(t('These stations are already connected by a transfer'));
       return;
     }
     const id = genId();
@@ -607,7 +621,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
         ? { ...p, transfers: { ...(p.transfers ?? {}), [id]: { id, a, b, openDate: openingDate || null } } }
         : p
     ));
-    showToast(`Transfer to ${state.stations[b].name} added · opens ${openingDate || 'automatically'}`);
+    showToast(t('Transfer to {name} added · opens {date}', { name: state.stations[b].name, date: openingDate || t('automatically') }));
   };
   const deleteTransfer = (id: string) => {
     setState((p) => {
@@ -615,7 +629,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
       delete transfers[id];
       return { ...p, transfers };
     });
-    showToast('Transfer removed');
+    showToast(t('Transfer removed'));
   };
   const updateStation = (id: string, patch: Partial<Station>) => {
     setState((p) => {
@@ -634,8 +648,8 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
       return { ...p, stations: { ...p.stations, [id]: next } };
     });
     if (commit) {
-      showToast(!recordMoves ? 'Station moved in the editor. Location history unchanged.'
-        : date ? `Station position saved for ${date}` : 'Latest station position updated');
+      showToast(!recordMoves ? t('Station moved in the editor. Location history unchanged.')
+        : date ? t('Station position saved for {date}', { date }) : t('Latest station position updated'));
     }
   };
   const updateStationMoveDate = (stationId: string, moveId: string, date: string) => {
@@ -655,7 +669,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
       }
       return { ...p, stations: { ...p.stations, [stationId]: { ...st, latlng: remaining[remaining.length - 1].latlng, moves: st.moves.filter((m) => m.id !== moveId) } } };
     });
-    showToast('Relocation removed');
+    showToast(t('Relocation removed'));
   };
   const addStationRename = (stationId: string) => {
     const date = editorDate || today();
@@ -737,7 +751,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
       return { stations, lines, transfers, closures, notes: p.notes ?? {}, captions: p.captions ?? {} };
     });
     if (selectedStationId === id) setSelectedStationId(null);
-    showToast('Station deleted');
+    showToast(t('Station deleted'));
   };
   const focusStation = (id: string) => {
     setSelectedWaypointId(null);
@@ -795,9 +809,9 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     if (commit) {
       const wpNow = state.lines[lineId]?.nodes.find((n) => n.id === wpId);
       const before = wpNow?.type === 'waypoint' && date && parseDate(wpNow.events?.[0]?.date ?? null) !== null && (parseDate(date) ?? 0) < (parseDate(wpNow.events[0].date) ?? 0);
-      showToast(before ? 'Waypoint is not built yet on this date — its starting position was updated'
-        : !recordMoves ? 'Waypoint moved in the editor. History unchanged.'
-        : date ? `Waypoint position saved for ${date}` : 'Latest waypoint position updated');
+      showToast(before ? t('Waypoint is not built yet on this date — its starting position was updated')
+        : !recordMoves ? t('Waypoint moved in the editor. History unchanged.')
+        : date ? t('Waypoint position saved for {date}', { date }) : t('Latest waypoint position updated'));
     }
   };
   const updateWaypointEventDate = (lineId: string, wpId: string, evIdx: number, date: string | null) => {
@@ -855,7 +869,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
       };
     });
     if (selectedWaypointId === wpId) setSelectedWaypointId(null);
-    showToast('Waypoint deleted');
+    showToast(t('Waypoint deleted'));
   };
 
   // ---------- Interactive closures ----------
@@ -878,7 +892,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     setSelectedStationId(null);
     setSelectedWaypointId(null);
     setClosureDraft({ closeDate: editorDate || today(), reopenDate: null, disappearAfterMonths: null, disappearDate: null, stationIds: [], segments: [] });
-    showToast('Click track sections and stations on the map to select them for closure');
+    showToast(t('Click track sections and stations on the map to select them for closure'));
   };
   const editClosure = (cl: NetworkClosure) => {
     setSelectedStationId(null);
@@ -922,8 +936,8 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
   };
   const saveClosureDraft = () => {
     if (!closureDraft) return;
-    if (!readClosurePeriod(closureDraft)) { showToast('Enter a valid closing/reopening date range'); return; }
-    if (!closureDraft.stationIds.length && !closureDraft.segments.length) { showToast('Select at least one station or track section on the map'); return; }
+    if (!readClosurePeriod(closureDraft)) { showToast(t('Enter a valid closing/reopening date range')); return; }
+    if (!closureDraft.stationIds.length && !closureDraft.segments.length) { showToast(t('Select at least one station or track section on the map')); return; }
     const id = closureDraft.id ?? genId();
     const reopen = closureDraft.reopenDate || null;
     const prevCl = closureDraft.id ? state.closures?.[closureDraft.id] : undefined;
@@ -956,7 +970,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
       return { ...p, lines, closures: { ...(p.closures ?? {}), [id]: next } };
     });
     setClosureDraft(null);
-    showToast('Closure saved');
+    showToast(t('Closure saved'));
   };
   /**
    * Continue a line past a permanently closed section from `fromStationId` (the last open station).
@@ -980,7 +994,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     setSelectedWaypointId(null);
     setContinuation({ lineId: seg.lineId, afterStationId: res.anchorId, originStationId: fromStationId, from: res.cutFrom, dir: res.dir });
     if (editorDate < res.cutFrom) setEditorDate(res.cutFrom);
-    showToast(`Line continues from ${state.stations[fromStationId]?.name ?? 'station'} — click the map to add stations or waypoints`);
+    showToast(t('Line continues from {name} — click the map to add stations or waypoints', { name: state.stations[fromStationId]?.name ?? t('station') }));
   };
   /** Start building / extending `lineId` directly from a selected station. */
   const buildFromStation = (lineId: string, stationId: string, dir: 'after' | 'before' = 'after') => {
@@ -1005,7 +1019,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     setSelectedStationId(null);
     setSelectedWaypointId(null);
     setContinuation({ lineId, afterStationId: anchorId, originStationId: stationId, from: null, dir });
-    showToast(`Building Line ${line.label} from ${state.stations[stationId]?.name ?? 'station'} — click the map`);
+    showToast(t('Building Line {label} from {name} — click the map', { label: line.label, name: state.stations[stationId]?.name ?? t('station') }));
   };
   const stopContinuation = () => setContinuation(null);
 
@@ -1051,7 +1065,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
       return { ...p, lines, closures };
     });
     if (closureDraft?.id === id) setClosureDraft(null);
-    showToast('Closure removed');
+    showToast(t('Closure removed'));
   };
 
   // ---------- Notes ("Примечание") ----------
@@ -1059,7 +1073,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     const id = genId();
     const date = editorDate || today();
     setState((p) => ({ ...p, notes: { ...(p.notes ?? {}), [id]: { id, date, text: '' } } }));
-    showToast('Note added — type its text');
+    showToast(t('Note added — type its text'));
   };
   const updateNote = (id: string, patch: { date?: string; text?: string }) => {
     setState((p) => {
@@ -1073,7 +1087,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
       delete notes[id];
       return { ...p, notes };
     });
-    showToast('Note removed');
+    showToast(t('Note removed'));
   };
   const updateEventCaption = (date: string, text: string) => {
     if (!date) return;
@@ -1103,7 +1117,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
       });
       return { ...p, stations };
     });
-    showToast('Sequential opening dates assigned!');
+    showToast(t('Sequential opening dates assigned!'));
   };
   const loadDemo = () => {
     const demo = buildDemoState();
@@ -1117,7 +1131,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
       const pts = Object.values(demo.stations).map((s) => s.latlng);
       mapRef.current.fitBounds([[Math.min(...pts.map((p) => p[0])), Math.min(...pts.map((p) => p[1]))], [Math.max(...pts.map((p) => p[0])), Math.max(...pts.map((p) => p[1]))]], { padding: [50, 50], maxZoom: 13 });
     }
-    showToast('Demo Metro loaded — click "🎬 Animate" to watch!');
+    showToast(t('Demo Metro loaded — click "🎬 Animate" to watch!'));
   };
 
   // ---------- Search / Save / Load ----------
@@ -1131,9 +1145,9 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
       const coords = f?.geometry?.coordinates;
       if (f && coords?.length >= 2) {
         mapRef.current.flyTo([coords[1], coords[0]], 12, { duration: 1.2 });
-        showToast('Moved to ' + (f.properties?.name || query));
-      } else showToast('Not found');
-    } catch { showToast('Search failed'); }
+        showToast('→ ' + (f.properties?.name || query));
+      } else showToast(t('Not found'));
+    } catch { showToast(t('Search failed')); }
   };
 
   /** Everything a project file holds: the map, the animation settings and the view state. */
@@ -1153,7 +1167,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     a.download = 'metro-timeline-' + Date.now() + '.json';
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 2000);
-    showToast('Saved');
+    showToast(t('Saved'));
   };
 
   const loadFromFile = () => fileRef.current?.click();
@@ -1418,10 +1432,10 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
         if (pts.length && mapRef.current) {
           mapRef.current.fitBounds([[Math.min(...pts.map((p) => p[0])), Math.min(...pts.map((p) => p[1]))], [Math.max(...pts.map((p) => p[0])), Math.max(...pts.map((p) => p[1]))]], { padding: [45, 45], maxZoom: 14 });
         }
-        showToast(`Opened ${name}: ${Object.keys(stations).length} stations, ${Object.keys(lines).length} lines`);
+        showToast(`${name}: ${Object.keys(stations).length} ${t('stations')}, ${Object.keys(lines).length} ${t('lines')}`);
         return true;
       } catch (err) {
-        showToast('Load failed: ' + (err instanceof Error ? err.message : 'unknown error'));
+        showToast(t('Load failed') + ': ' + (err instanceof Error ? err.message : 'unknown error'));
         return false;
       }
   };
@@ -1430,7 +1444,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onerror = () => showToast('Could not read file');
+    reader.onerror = () => showToast(t('Could not read file'));
     reader.onload = (ev) => { applyProjectData(String(ev.target?.result), file.name); };
     reader.readAsText(file);
     e.target.value = '';
@@ -1446,23 +1460,23 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
   };
 
   const clearAll = () => {
-    if (!window.confirm('Clear the whole map?')) return;
+    if (!window.confirm(t('Clear the whole map?'))) return;
     resetScene();
-    showToast('Cleared');
+    showToast(t('Cleared'));
   };
 
   const newScene = () => {
-    if (!window.confirm('Start a new scene? The map on the screen will be cleared (saved scenes stay).')) return;
+    if (!window.confirm(t('Start a new scene? The map on the screen will be cleared (saved scenes stay).'))) return;
     resetScene();
     setEditorDate(today());
-    showToast('New scene');
+    showToast(t('New scene'));
   };
 
   /** Save the current scene in this browser (File ▸ Save scene). */
   const saveSceneNow = () => {
     const stamp = new Date().toLocaleString();
     const suggested = `Scene ${stamp}`;
-    const asked = window.prompt('Scene name', suggested);
+    const asked = window.prompt(t('Scene name'), suggested);
     if (asked === null) return;
     const name = asked.trim() || suggested;
     const data = JSON.stringify(projectPayload());
@@ -1470,13 +1484,13 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     const same = scenes.find((sc) => sc.name === name);
     const summary = putScene(same?.id ?? `s${Date.now()}`, data, name);
     setScenes(listScenes());
-    showToast(summary ? `Scene “${name}” saved` : 'Could not save the scene — browser storage is full');
+    showToast(summary ? t('Scene “{name}” saved', { name }) : t('Could not save the scene — browser storage is full'));
   };
 
   const openScene = (id: string) => {
     const data = readScene(id);
     setScenePicker(false);
-    if (!data) { showToast('That scene is gone'); return; }
+    if (!data) { showToast(t('That scene is gone')); return; }
     applyProjectData(data, id === AUTOSAVE_ID ? 'autosave' : 'scene');
   };
 
@@ -1489,8 +1503,11 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     if (appSettings.autosave) {
       try { autosaveScene(JSON.stringify(projectPayload())); } catch { /* ignore */ }
     }
+    // Inside the Electron shell the window really closes the application.
+    const bridge = desktopBridge();
+    if (bridge) { bridge.quit(); return; }
     window.close();
-    // A browser window cannot always close itself — offer a way back instead.
+    // A browser tab cannot always close itself — offer a way back instead.
     window.setTimeout(() => setExited(true), 220);
   };
 
@@ -1500,6 +1517,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
   };
 
   const toggleDark = () => setTheme(dark ? 'light' : 'dark');
+  const toggleLang = () => setAppSettings((prev) => ({ ...prev, lang: prev.lang === 'ru' ? 'en' : 'ru' }));
 
   // Keep the scene in this browser while the user works (File ▸ Open scene lists it).
   useEffect(() => {
@@ -1525,33 +1543,33 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
   // ---- Desktop window menu ----
   const menuDefs: MenuDef[] = [
     {
-      label: 'File',
+      label: t('File'),
       items: [
-        { label: 'New scene', hint: 'Ctrl+N', onSelect: newScene },
-        { label: 'Open scene…', hint: 'Ctrl+O', onSelect: () => { setScenes(listScenes()); setScenePicker(true); } },
-        { label: 'Save scene', hint: 'Ctrl+S', onSelect: saveSceneNow },
+        { label: t('New scene'), hint: 'Ctrl+N', onSelect: newScene },
+        { label: t('Open scene…'), hint: 'Ctrl+O', onSelect: () => { setScenes(listScenes()); setScenePicker(true); } },
+        { label: t('Save scene'), hint: 'Ctrl+S', onSelect: saveSceneNow },
         { separator: true },
-        { label: 'Open a project file…', onSelect: loadFromFile },
-        { label: 'Save to a file…', onSelect: saveToFile },
+        { label: t('Open a project file…'), onSelect: loadFromFile },
+        { label: t('Save to a file…'), onSelect: saveToFile },
         { separator: true },
-        { label: 'Load the demo map', onSelect: loadDemo },
-        { label: 'Clear everything', onSelect: clearAll },
+        { label: t('Load the demo map'), onSelect: loadDemo },
+        { label: t('Clear everything'), onSelect: clearAll },
         { separator: true },
-        { label: 'Exit', hint: 'Ctrl+Q', onSelect: exitApp },
+        { label: t('Exit'), hint: 'Ctrl+Q', onSelect: exitApp },
       ],
     },
     {
-      label: 'View',
+      label: t('View'),
       items: [
-        { label: 'Animation', hint: 'Ctrl+Enter', onSelect: () => setShowPlayback(true) },
-        { label: 'Dark theme', hint: dark ? 'on' : 'off', onSelect: toggleDark },
-        { label: 'Tutorial', onSelect: () => openTutorial(0) },
+        { label: t('Animation'), hint: 'Ctrl+Enter', onSelect: () => setShowPlayback(true) },
+        { label: t('Dark theme'), hint: dark ? 'on' : 'off', onSelect: toggleDark },
+        { label: t('Tutorial'), onSelect: () => openTutorial(0) },
       ],
     },
     {
-      label: 'Settings',
+      label: t('Settings'),
       items: [
-        { label: 'Application settings…', onSelect: () => { setScenes(listScenes()); setShowAppSettings(true); } },
+        { label: t('Application settings…'), onSelect: () => { setScenes(listScenes()); setShowAppSettings(true); } },
       ],
     },
   ];
@@ -1581,17 +1599,19 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
 
   const activeLine = activeLineId ? state.lines[activeLineId] : null;
   const modeLabel = closureDraft
-    ? '🚧 Closure selection — click track sections and stations on the map to toggle them (Esc = cancel)'
+    ? t('🚧 Closure selection — click track sections and stations on the map to toggle them (Esc = cancel)')
     : !activeLine
-      ? 'Select or create a line, then click the map'
-      : `Line ${activeLine.label} — click to add ${editMode === 'waypoint' ? 'waypoints' : 'stations'} · 1 station · 2 waypoint · drag markers to move`;
+      ? t('Select or create a line, then click the map')
+      : t('Line {label} — click to add {what} · 1 station · 2 waypoint · drag markers to move', {
+        label: activeLine.label, what: editMode === 'waypoint' ? t('waypoints') : t('stations'),
+      });
 
   return (
     <div className={(shell ? 'flex h-dvh w-screen flex-col overflow-hidden ' : 'flex h-dvh w-screen overflow-hidden ') + 'bg-[var(--bg)] text-[var(--text)]'}>
       {shell && (
         <MenuBar
           menus={menuDefs}
-          right={<span className="pr-1 text-[10px] font-semibold text-[var(--text-2)]">Desktop build</span>}
+          right={<span className="pr-1 text-[10px] font-semibold text-[var(--text-2)]">{t('Desktop build')}</span>}
         />
       )}
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -1622,7 +1642,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
 
         <div className="pointer-events-none absolute inset-x-0 bottom-0 z-[750] flex items-center justify-between border-t border-[var(--border)] bg-[var(--panel)]/85 px-3 py-1 text-[10px] text-[var(--text-2)] backdrop-blur">
           <span>{modeLabel}</span>
-          <span className="hidden sm:inline">click station/waypoint = edit dates · drag = move</span>
+          <span className="hidden sm:inline">{t('click station/waypoint = edit dates · drag = move')}</span>
         </div>
 
         <button onClick={() => setMobileOpen(true)}
@@ -1645,7 +1665,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
         setEditMode={setEditMode}
         setSelectedStationId={setSelectedStationId} setSelectedWaypointId={setSelectedWaypointId}
         setEditorDate={setEditorDate} setRecordMoves={setRecordMoves} setAutoStepMonths={setAutoStepMonths}
-        onToggleDark={toggleDark} onToggleMobile={() => setMobileOpen(false)}
+        onToggleDark={toggleDark} onToggleLang={toggleLang} onToggleMobile={() => setMobileOpen(false)}
         onSearch={searchCity}
         onAddLine={addLine} onUpdateLine={updateLine}
         onAddLineRename={addLineRename} onUpdateLineRename={updateLineRename} onDeleteLineRename={deleteLineRename}
@@ -1683,7 +1703,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
           onClose={() => setShowAppSettings(false)}
           scenes={scenes}
           onDeleteScene={removeScene}
-          onClearScenes={() => { clearScenes(); setScenes(listScenes()); showToast('Saved scenes cleared'); }}
+          onClearScenes={() => { clearScenes(); setScenes(listScenes()); showToast(t('Saved scenes cleared')); }}
         />
       )}
 
@@ -1701,9 +1721,9 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
       {shell && exited && (
         <div className="fixed inset-0 z-[1300] flex flex-col items-center justify-center gap-4 bg-[var(--bg)] text-[var(--text)]">
           <span className="text-3xl">🚇</span>
-          <p className="text-sm font-semibold">The window was closed.</p>
-          <p className="max-w-sm text-center text-xs text-[var(--text-2)]">The browser blocked the close — your work is saved in this browser, so you can simply start again.</p>
-          <button type="button" onClick={() => setExited(false)} className="rounded-md bg-[var(--accent)] px-4 py-1.5 text-xs font-bold text-white">Start again</button>
+          <p className="text-sm font-semibold">{t('The window was closed.')}</p>
+          <p className="max-w-sm text-center text-xs text-[var(--text-2)]">{t('The browser blocked the close — your work is saved in this browser, so you can simply start again.')}</p>
+          <button type="button" onClick={() => setExited(false)} className="rounded-md bg-[var(--accent)] px-4 py-1.5 text-xs font-bold text-white">{t('Start again')}</button>
         </div>
       )}
 

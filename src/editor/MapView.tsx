@@ -10,6 +10,7 @@ import {
   retiredTracesAt, waypointRetiredAt, waypointRetireTs, isRetiredId, parseDate,
 } from '../geo';
 import { BASEMAPS, noteBasemapTile, OSM_COPYRIGHT_URL, type BasemapId } from '../mapTiles';
+import { t as tr } from '../i18n';
 
 /** Editor basemaps (everything from the shared registry except the schematic-only option). */
 export type TilesKey = Exclude<BasemapId, 'none'>;
@@ -432,7 +433,7 @@ export default function MapView(props: MapViewProps) {
         const a = props.state.stations[seg.fromStationId];
         const b = props.state.stations[seg.toStationId];
         const endName = (id: string, st: { name: string } | undefined) => id === HEAD_ID ? 'start of line' : id === TAIL_ID || isRetiredId(id) ? 'end of line' : st ? stationNameAt(st as Parameters<typeof stationNameAt>[0]) : id;
-        hit.bindTooltip(`${endName(seg.fromStationId, a)} – ${endName(seg.toStationId, b)} (Line ${line.label}) · ${isSelected ? 'Selected (click to unselect)' : 'Click to select for closure'}`, { sticky: true, direction: 'top', offset: [0, -8], opacity: 0.94 });
+        hit.bindTooltip(`${endName(seg.fromStationId, a)} – ${endName(seg.toStationId, b)} (Line ${line.label}) · ${isSelected ? tr('Selected (click to unselect)') : tr('Click to select for closure')}`, { sticky: true, direction: 'top', offset: [0, -8], opacity: 0.94 });
         hit.on('mouseover', () => { if (!isSelected) hover.setStyle({ opacity: 0.65 }); });
         hit.on('mouseout', () => hover.setStyle({ opacity: 0 }));
         hit.on('click', (ev) => {
@@ -530,8 +531,8 @@ export default function MapView(props: MapViewProps) {
       const latest = stationNameAt(st);
       const name = latest !== st.name ? `${st.name} → ${latest}` : st.name;
       const oneWayHint = st.oneWay ? ` · one-way ${st.oneWay === 'backward' ? '←' : '→'}` : '';
-      if (picking) m.setTooltipContent(`${name} · ${inClosure ? 'Selected for closure (click to unselect)' : 'Click to select station for closure'}`);
-      else m.setTooltipContent(name + (st.openDate ? ' · ' + st.openDate : ' · no date') + oneWayHint);
+      if (picking) m.setTooltipContent(`${name} · ${inClosure ? tr('Selected for closure (click to unselect)') : tr('Click to select station for closure')}`);
+      else m.setTooltipContent(name + (st.openDate ? ' · ' + st.openDate : ' · ' + tr('no date')) + oneWayHint);
     });
     // Trail of the selected station's recorded positions
     const selSt = props.selectedStationId ? stations[props.selectedStationId] : undefined;
@@ -597,7 +598,7 @@ export default function MapView(props: MapViewProps) {
         }
         const wpPos = wpPositionAt(n, props.simT);
         if (draggedMarker.current !== m && !m.getLatLng().equals(wpPos)) m.setLatLng(wpPos);
-        const base = moved ? `Waypoint · ${n.events.length - 1} route change${n.events.length > 2 ? 's' : ''} (click to edit)` : 'Waypoint (drag to move, click for route history)';
+        const base = moved ? `Waypoint · ${n.events.length - 1} route change${n.events.length > 2 ? 's' : ''} (click to edit)` : tr('Waypoint (drag to move, click for route history)');
         m.setTooltipContent(appears ? `${base} · appears ${appears}${present ? '' : ' (not yet)'}` : base);
         if (sel && moved) {
           wpHistoryLayer.current = L.polyline(n.events.map((ev) => ev.latlng), { color: line.bg, weight: 3, opacity: 0.75, dashArray: '5 5', interactive: false }).addTo(map);

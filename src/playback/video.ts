@@ -1,3 +1,4 @@
+import { t } from '../i18n';
 import type { VideoAspect, VideoQuality } from '../types';
 
 export type { VideoQuality } from '../types';
@@ -39,7 +40,7 @@ export function videoFrameSize(
         : aspect === '16:9' ? 16 / 9
           : Math.max(0.25, Math.min(4, (sourceW || 16) / Math.max(1, sourceH || 9)));
   const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
-  // 'Preview' keeps the preview shape at the chosen height; the fixed shapes keep their short side.
+  // t('Preview') keeps the preview shape at the chosen height; the fixed shapes keep their short side.
   if (aspect === 'source' || ratio >= 1) return { w: even(height * ratio), h: even(height) };
   return { w: even(height), h: even(height / ratio) };
 }
@@ -164,7 +165,7 @@ export function recordCanvas(source: HTMLCanvasElement, opts: VideoOptions, onFi
   output.width = Math.max(2, Math.round(target.w / 2) * 2);
   output.height = Math.max(2, Math.round(target.h / 2) * 2);
   const ctx = output.getContext('2d', { alpha: false });
-  if (!ctx) throw new Error('Could not allocate the recording canvas.');
+  if (!ctx) throw new Error(t('Could not allocate the recording canvas.'));
   const frameMs = Math.round(1000 / fps);
 
   for (const attempt of uniq) {

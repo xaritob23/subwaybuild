@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { t } from '../i18n';
 
 /**
  * Desktop-style menu bar: a row of drop-down menus above the editor.
@@ -53,7 +54,7 @@ export default function MenuBar({ menus, brand, right }: {
     <div ref={barRef} className="relative z-[900] flex h-9 flex-shrink-0 select-none items-center gap-1 border-b border-[var(--border)] bg-[var(--panel)] px-2 text-xs text-[var(--text)]">
       <span className="mr-2 flex items-center gap-1.5 pl-1 text-[11px] font-bold tracking-tight text-[var(--text)]">
         <span className="text-[13px]">🚇</span>
-        {brand ?? 'Metro Timeline Studio'}
+        {brand ?? t('Metro Timeline Studio')}
       </span>
       {menus.map((menu, i) => (
         <div key={menu.label} className="relative">

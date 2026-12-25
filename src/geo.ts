@@ -3,6 +3,7 @@ import type {
   LineRename, MapEvent, NetworkClosure, RetiredBranch, SectionClosure, Station,
   StationClosureScope, StationMove, StationRename, StationStop, Transfer, WaypointNode, WPEvent,
 } from './types';
+import { t } from './i18n';
 
 export const LINE_DRAW_STYLES: readonly { id: LineDrawStyle; label: string }[] = [
   { id: 'solid', label: 'Solid' },
@@ -1283,27 +1284,30 @@ export function summarizeNetworkClosure(cl: NetworkClosure, state: AppState, tim
   if (!title) {
     if (stationIds.length === 1 && segments.length === 0) {
       title = nameOf(stationIds[0]);
-      detail = lineNames ? `${lineNames} · Station only` : 'Station only';
+      detail = lineNames ? `${lineNames} · ${t('Station only')}` : t('Station only');
     } else if (stationIds.length > 1 && segments.length === 0) {
-      title = stationIds.length === 2 ? `${nameOf(stationIds[0])}, ${nameOf(stationIds[1])}` : `${nameOf(stationIds[0])} + ${stationIds.length - 1} stations`;
-      detail = lineNames ? `${lineNames} · ${stationIds.length} stations` : `${stationIds.length} stations`;
+      title = stationIds.length === 2 ? `${nameOf(stationIds[0])}, ${nameOf(stationIds[1])}` : t('{name} + {n} stations', { name: nameOf(stationIds[0]), n: stationIds.length - 1 });
+      {
+        const stations = stationIds.length === 1 ? t('{n} station', { n: 1 }) : t('{n} stations', { n: stationIds.length });
+        detail = lineNames ? `${lineNames} · ${stations}` : stations;
+      }
     } else if (segments.length === 1 && stationIds.length === 0) {
       title = `${nameOf(segments[0].fromStationId, segments[0].lineId)} – ${nameOf(segments[0].toStationId, segments[0].lineId)}`;
-      detail = lineNames ? `${lineNames} · Track section` : 'Track section';
+      detail = lineNames ? `${lineNames} · ${t('Track section')}` : t('Track section');
     } else if (segments.length === 1 && stationIds.length === 1 && (stationIds[0] === segments[0].fromStationId || stationIds[0] === segments[0].toStationId)) {
       title = nameOf(stationIds[0]);
-      detail = `${lineNames ? lineNames + ' · ' : ''}Station & track (${nameOf(segments[0].fromStationId, segments[0].lineId)} – ${nameOf(segments[0].toStationId, segments[0].lineId)})`;
+      detail = t('{lines}Station & track ({from} – {to})', { lines: lineNames ? lineNames + ' · ' : '', from: nameOf(segments[0].fromStationId, segments[0].lineId), to: nameOf(segments[0].toStationId, segments[0].lineId) });
     } else {
       const parts: string[] = [];
-      if (stationIds.length) parts.push(`${stationIds.length} station${stationIds.length === 1 ? '' : 's'}`);
-      if (segments.length) parts.push(`${segments.length} track${segments.length === 1 ? '' : 's'}`);
-      title = parts.join(' & ') || 'Closure';
-      detail = lineNames || 'Network closure';
+      if (stationIds.length) parts.push(stationIds.length === 1 ? t('{n} station', { n: 1 }) : t('{n} stations', { n: stationIds.length }));
+      if (segments.length) parts.push(segments.length === 1 ? t('{n} track', { n: 1 }) : t('{n} tracks', { n: segments.length }));
+      title = parts.join(' & ') || t('Closure');
+      detail = lineNames || t('Network closure');
     }
   } else {
     const parts: string[] = [];
-    if (stationIds.length) parts.push(`${stationIds.length} station${stationIds.length === 1 ? '' : 's'}`);
-    if (segments.length) parts.push(`${segments.length} track${segments.length === 1 ? '' : 's'}`);
+    if (stationIds.length) parts.push(stationIds.length === 1 ? t('{n} station', { n: 1 }) : t('{n} stations', { n: stationIds.length }));
+    if (segments.length) parts.push(segments.length === 1 ? t('{n} track', { n: 1 }) : t('{n} tracks', { n: segments.length }));
     detail = [lineNames, parts.join(', ')].filter(Boolean).join(' · ');
   }
   const positionOf = (sid: string): LatLng | null => {
@@ -1342,8 +1346,8 @@ function appendClosureEvents(events: MapEvent[], dates: ClosureDates, targetAt: 
     const stillClosed = kind === 'reopen' && stillClosedAt?.(ts);
     events.push({
       id: `ev_${kind}_${target.id}`,
-      title: stillClosed ? `${target.title}: closure ended` : `${target.title} ${kind === 'close' ? 'closed' : 'reopened'}`,
-      detail: stillClosed ? `${target.detail} | Another closure remains` : target.detail,
+      title: stillClosed ? t('{name}: closure ended', { name: target.title }) : kind === 'close' ? t('{name}: closed', { name: target.title }) : t('{name}: reopened', { name: target.title }),
+      detail: stillClosed ? `${target.detail} | ${t('Another closure remains')}` : target.detail,
       kind, date, ts,
       latlng: centroid(target.points),
       focusPoints: target.points.length > 1 ? target.points : undefined,
@@ -1373,7 +1377,7 @@ export function deriveEvents(state: AppState): MapEvent[] {
         const route = nodesAtOpen.slice(starts[0], starts[starts.length - 1] + 1);
         const pts = pointsAt(route, d);
         const openId = lineIdentityAt(l, d);
-        evs.push({ id: 'ev_line_' + l.id, date: isoDate(d), ts: d, kind: 'line', title: `Line ${openId.label} opens`, detail: openId.displayName,
+        evs.push({ id: 'ev_line_' + l.id, date: isoDate(d), ts: d, kind: 'line', title: t('Line {label} opens', { label: openId.label }), detail: openId.displayName,
           latlng: centroid(pts), focusPoints: pts, highlightPts: stationPtsOf(route), lineId: l.id, color: l.bg });
       }
     }
@@ -1396,7 +1400,7 @@ export function deriveEvents(state: AppState): MapEvent[] {
             evs.push({
               id: `ev_linerename_${l.id}_${r.id}`, date: r.date, ts: r.ts, kind: 'rename',
               title: nextDisplay !== prevDisplay ? `${prevDisplay} → ${nextDisplay}` : `${nextDisplay} (${prevLabel} → ${nextLabel})`,
-              detail: nextLabel !== prevLabel && nextDisplay !== prevDisplay ? `Badge ${prevLabel} → ${nextLabel} | Line renamed` : 'Line renamed',
+              detail: nextLabel !== prevLabel && nextDisplay !== prevDisplay ? t('Badge {from} → {to} | Line renamed', { from: prevLabel, to: nextLabel }) : t('Line renamed'),
               latlng: centroid(pts), focusPoints: pts.length > 1 ? pts : undefined, highlightPts: stationPtsOf(activeNodes), lineId: l.id, color: l.bg,
             });
           }
@@ -1409,7 +1413,7 @@ export function deriveEvents(state: AppState): MapEvent[] {
     appendClosureEvents(evs, l, (time) => {
       const nodesAtClose = lineNodesAt(l, state, time);
       return {
-        id: `line_${l.id}`, title: lineIdentityAt(l, time).displayName, detail: 'Entire line', lineId: l.id, color: l.bg,
+        id: `line_${l.id}`, title: lineIdentityAt(l, time).displayName, detail: t('Entire line'), lineId: l.id, color: l.bg,
         points: pointsAt(nodesAtClose, time), highlightPts: stationPtsOf(nodesAtClose),
       };
     });
@@ -1419,8 +1423,8 @@ export function deriveEvents(state: AppState): MapEvent[] {
       if (!from || !to) continue;
       const nodes = nodesInSection(l, section, state);
       appendClosureEvents(evs, section, (time) => ({
-        id: `section_${l.id}_${section.id}`, title: `${stationNameAt(from, time)} to ${stationNameAt(to, time)}`,
-        detail: `${lineIdentityAt(l, time).displayName} | Track section`, lineId: l.id, color: l.bg,
+        id: `section_${l.id}_${section.id}`, title: t('{from} to {to}', { from: stationNameAt(from, time), to: stationNameAt(to, time) }),
+        detail: `${lineIdentityAt(l, time).displayName} | ${t('Track section')}`, lineId: l.id, color: l.bg,
         points: pointsAt(nodes, time), highlightPts: [nodePos({ type: 'station', id: from.id }, state, time) ?? from.latlng, nodePos({ type: 'station', id: to.id }, state, time) ?? to.latlng],
       }));
     }
@@ -1455,7 +1459,7 @@ export function deriveEvents(state: AppState): MapEvent[] {
         const id = lineIdentityAt(l, t0);
         evs.push({
           id: `ev_track_${l.id}_${t0}`, date: isoDate(t0), ts: t0, kind: 'line',
-          title: `Line ${id.label}: track extended`, detail: id.displayName,
+          title: t('Line {label}: track extended', { label: id.label }), detail: id.displayName,
           latlng: centroid(pts), focusPoints: pts, highlightPts: [], lineId: l.id, color: lineStyleAt(l, t0).bg,
         });
       }
@@ -1466,8 +1470,8 @@ export function deriveEvents(state: AppState): MapEvent[] {
       n.events.forEach((e, i) => {
         const ts = parseDate(e.date);
         if (ts !== null && i > 0) {
-          evs.push({ id: `ev_${n.id}_${i}`, date: e.date as string, ts, kind: 'wpmove', title: 'Alignment update',
-            detail: `${lineIdentityAt(l, ts).displayName} route adjusted`, latlng: e.latlng, highlightPts: [], lineId: l.id, waypointId: n.id, wpEventIndex: i, color: l.bg });
+          evs.push({ id: `ev_${n.id}_${i}`, date: e.date as string, ts, kind: 'wpmove', title: t('Alignment update'),
+            detail: t('{line} route adjusted', { line: lineIdentityAt(l, ts).displayName }), latlng: e.latlng, highlightPts: [], lineId: l.id, waypointId: n.id, wpEventIndex: i, color: l.bg });
         }
       });
     });
@@ -1488,7 +1492,7 @@ export function deriveEvents(state: AppState): MapEvent[] {
     const posAt = (time: number) => stationPositionAt(st, time);
     appendClosureEvents(evs, st, (time) => ({
       id: `station_${st.id}`, title: stationNameAt(st, time),
-      detail: stationClosureScope(st) === 'adjacent' ? 'Station and adjacent tracks' : 'Station only',
+      detail: stationClosureScope(st) === 'adjacent' ? t('Station and adjacent tracks') : t('Station only'),
       stationId: st.id, lineId: firstLine?.id, color, points: [posAt(time)], highlightPts: [posAt(time)],
     }), (time) => stationClosedAt(st.id, state, time));
 
@@ -1496,7 +1500,7 @@ export function deriveEvents(state: AppState): MapEvent[] {
     if (d !== null) {
       const ready = linesOfStation(state, st.id, d).map((id) => state.lines[id]).filter(Boolean);
       evs.push({ id: 'ev_st_' + st.id, date: isoDate(d), ts: d, kind: 'station', title: stationNameAt(st, d),
-        detail: ready.length ? `${ready.map((l) => lineIdentityAt(l, d).displayName).join(' / ')} | Station opened` : 'Station opened',
+        detail: ready.length ? `${ready.map((l) => lineIdentityAt(l, d).displayName).join(' / ')} | ${t('Station opened')}` : t('Station opened'),
         latlng: posAt(d), highlightPts: [posAt(d)], lineId: ready[0]?.id, stationId: st.id, color: ready[0]?.bg ?? '#888' });
     }
 
@@ -1508,7 +1512,7 @@ export function deriveEvents(state: AppState): MapEvent[] {
         if (effOpen === null || r.ts > effOpen) {
           const ready = linesOfStation(state, st.id, r.ts).map((id) => state.lines[id]).filter(Boolean);
           evs.push({ id: `ev_rename_${st.id}_${r.id}`, date: r.date, ts: r.ts, kind: 'rename', title: `${prevName} → ${r.name}`,
-            detail: ready.length ? `${ready.map((l) => lineIdentityAt(l, r.ts).displayName).join(' / ')} | Station renamed` : 'Station renamed',
+            detail: ready.length ? `${ready.map((l) => lineIdentityAt(l, r.ts).displayName).join(' / ')} | ${t('Station renamed')}` : t('Station renamed'),
             latlng: posAt(r.ts), highlightPts: [posAt(r.ts)], stationId: st.id, lineId: ready[0]?.id ?? firstLine?.id, color: ready[0]?.bg ?? color });
         }
         prevName = r.name;
@@ -1524,8 +1528,8 @@ export function deriveEvents(state: AppState): MapEvent[] {
       if ((from[0] === to[0] && from[1] === to[1]) || (effOpen !== null && moveTs <= effOpen)) continue;
       const ready = linesOfStation(state, st.id, moveTs).map((id) => state.lines[id]).filter(Boolean);
       evs.push({ id: `ev_move_${st.id}_${positions[i].id}`, date: positions[i].date as string, ts: moveTs, kind: 'relocate',
-        title: `${stationNameAt(st, moveTs)}: relocated`,
-        detail: ready.length ? `${ready.map((l) => lineIdentityAt(l, moveTs).displayName).join(' / ')} | Station relocated` : 'Station relocated',
+        title: t('{name}: relocated', { name: stationNameAt(st, moveTs) }),
+        detail: ready.length ? `${ready.map((l) => lineIdentityAt(l, moveTs).displayName).join(' / ')} | ${t('Station relocated')}` : t('Station relocated'),
         latlng: to, focusPoints: [from, to], highlightPts: [to], stationId: st.id, lineId: ready[0]?.id ?? firstLine?.id, color: ready[0]?.bg ?? color });
     }
 
@@ -1535,7 +1539,7 @@ export function deriveEvents(state: AppState): MapEvent[] {
       const ready = linesOfStation(state, st.id, interchange).map((id) => state.lines[id]).filter(Boolean);
       const newLine = ready.find((line) => !stopStartedAt(line.id, st.id, state, interchange - 1));
       evs.push({ id: `ev_interchange_${st.id}`, date: isoDate(interchange), ts: interchange, kind: 'transfer',
-        title: `${stationNameAt(st, interchange)}: transfer opens`,
+        title: t('{name}: transfer opens', { name: stationNameAt(st, interchange) }),
         detail: ready.map((line) => lineIdentityAt(line, interchange).displayName).join(' / '),
         latlng: posAt(interchange), highlightPts: [posAt(interchange)], stationId: st.id, lineId: newLine?.id, color: newLine?.bg ?? color });
     }
@@ -1544,7 +1548,7 @@ export function deriveEvents(state: AppState): MapEvent[] {
       if (time === null || time === d || time === interchange) continue;
       const newLines = entries.filter(([, date]) => date === time).map(([id]) => state.lines[id]);
       if (!newLines.some((line) => lineEffectiveDate(line, state) !== time)) continue;
-      evs.push({ id: `ev_stop_${st.id}_${time}`, date: isoDate(time), ts: time, kind: 'station', title: `${stationNameAt(st, time)}: service begins`,
+      evs.push({ id: `ev_stop_${st.id}_${time}`, date: isoDate(time), ts: time, kind: 'station', title: t('{name}: service begins', { name: stationNameAt(st, time) }),
         detail: newLines.map((line) => lineIdentityAt(line, time).displayName).join(' / '),
         latlng: posAt(time), highlightPts: [posAt(time)], stationId: st.id, lineId: newLines[0].id, color: newLines[0].bg });
     }
@@ -1558,16 +1562,16 @@ export function deriveEvents(state: AppState): MapEvent[] {
     if (time !== null) {
       const pa = stationPositionAt(a, time);
       const pb = stationPositionAt(b, time);
-      evs.push({ id: `ev_transfer_${tr.id}`, date: isoDate(time), ts: time, kind: 'transfer', title: `${stationNameAt(a, time)} to ${stationNameAt(b, time)}`,
-        detail: 'Transfer passage opens', latlng: centroid([pa, pb]), focusPoints: [pa, pb], highlightPts: [pa, pb], color: '#465764' });
+      evs.push({ id: `ev_transfer_${tr.id}`, date: isoDate(time), ts: time, kind: 'transfer', title: t('{from} to {to}', { from: stationNameAt(a, time), to: stationNameAt(b, time) }),
+        detail: t('Transfer passage opens'), latlng: centroid([pa, pb]), focusPoints: [pa, pb], highlightPts: [pa, pb], color: '#465764' });
     }
     // Passage closing/reopening is its own dated event, independent of station closures.
     appendClosureEvents(evs, tr, (when) => {
       const pa = stationPositionAt(a, when);
       const pb = stationPositionAt(b, when);
       return {
-        id: `transfer_${tr.id}`, title: `${stationNameAt(a, when)} to ${stationNameAt(b, when)}`,
-        detail: 'Transfer passage', color: '#465764', points: [pa, pb], highlightPts: [pa, pb],
+        id: `transfer_${tr.id}`, title: t('{from} to {to}', { from: stationNameAt(a, when), to: stationNameAt(b, when) }),
+        detail: t('Transfer passage'), color: '#465764', points: [pa, pb], highlightPts: [pa, pb],
       };
     });
   }
@@ -1581,7 +1585,7 @@ export function deriveEvents(state: AppState): MapEvent[] {
     const ts = parseDate(note.date);
     if (!text || ts === null) continue;
     evs.push({ id: `ev_note_${note.id}`, date: isoDate(ts), ts, kind: 'note', title: text,
-      detail: 'Note', latlng: noteCenter, highlightPts: [], color: '#0b5fd1' });
+      detail: t('Note'), latlng: noteCenter, highlightPts: [], color: '#0b5fd1' });
   }
 
   // Event colours follow the line's colour at the event date (a rename can change the colour).

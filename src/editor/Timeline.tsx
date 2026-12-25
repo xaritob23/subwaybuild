@@ -1,3 +1,4 @@
+import { t } from '../i18n';
 import { useMemo } from 'react';
 import type { AppState } from '../types';
 import { DAY, deriveEvents, fmtDate, parseDate } from '../geo';
@@ -64,12 +65,10 @@ export default function Timeline({ state, value, onChange, onUpdateEventCaption 
   const go = (ts: number) => onChange(isoOfDate(new Date(ts)));
 
   return (
-    <div className="rounded-lg border border-[var(--border)] bg-[var(--panel)]/95 px-3 py-2 shadow-lg backdrop-blur" aria-label="Editor timeline">
+    <div className="rounded-lg border border-[var(--border)] bg-[var(--panel)]/95 px-3 py-2 shadow-lg backdrop-blur" aria-label={t('Editor timeline')}>
       <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
-        <span className="text-[10px] font-bold uppercase tracking-widest text-[var(--text-2)]">🕒 Timeline</span>
-        <label className="flex items-center gap-1 text-[10px] font-semibold text-[var(--text-2)]" title="Opening/event date assigned to subsequently placed stations, waypoints, renames, notes and closures">
-          Event date
-          <input type="date" aria-label="Event date" value={value} onChange={(e) => onChange(e.target.value)}
+        <span className="text-[10px] font-bold uppercase tracking-widest text-[var(--text-2)]">{t('🕒 Timeline')}</span>
+        <label className="flex items-center gap-1 text-[10px] font-semibold text-[var(--text-2)]" title={t('Opening/event date assigned to subsequently placed stations, waypoints, renames, notes and closures')}>{t('Event date')}<input type="date" aria-label={t('Event date')} value={value} onChange={(e) => onChange(e.target.value)}
             className="rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--text)]" />
         </label>
         <span className="text-xs font-bold text-[var(--text)]">{fmtDate(curTs)}</span>
@@ -82,7 +81,7 @@ export default function Timeline({ state, value, onChange, onUpdateEventCaption 
           <input
             type="text"
             aria-label={`Event caption for ${value}`}
-            placeholder="💬 Event caption (bottom)…"
+            placeholder={t('💬 Event caption (bottom)…')}
             value={state.captions?.[value] ?? ''}
             onChange={(e) => onUpdateEventCaption(value, e.target.value)}
             className="min-w-[140px] max-w-[240px] flex-1 rounded border border-[var(--border)] bg-[var(--input)] px-2 py-0.5 text-[11px] text-[var(--text)] outline-none focus:border-[var(--accent)]"
@@ -91,13 +90,13 @@ export default function Timeline({ state, value, onChange, onUpdateEventCaption 
         <div className="ml-auto flex gap-1">
           <button type="button" onClick={() => prevMark && go(prevMark.ts)} disabled={!prevMark}
             className="rounded border border-[var(--border)] bg-[var(--panel-2)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text)] hover:border-[var(--accent)] disabled:opacity-40"
-            title="Previous planned event date">◀ event</button>
+            title={t('Previous planned event date')}>{t('◀ event')}</button>
           <button type="button" onClick={() => go(todayTs)} disabled={curTs === todayTs}
             className="rounded border border-[var(--accent)] bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)] disabled:opacity-40"
-            title="Jump to today">Today</button>
+            title={t('Jump to today')}>{t('Today')}</button>
           <button type="button" onClick={() => nextMark && go(nextMark.ts)} disabled={!nextMark}
             className="rounded border border-[var(--border)] bg-[var(--panel-2)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text)] hover:border-[var(--accent)] disabled:opacity-40"
-            title="Next planned event date">event ▶</button>
+            title={t('Next planned event date')}>{t('event ▶')}</button>
         </div>
       </div>
 
@@ -109,13 +108,13 @@ export default function Timeline({ state, value, onChange, onUpdateEventCaption 
             className="absolute top-0 h-3 w-[3px] -translate-x-1/2 rounded-sm opacity-90 hover:scale-y-125"
             style={{ left: `${pct(m.ts)}%`, background: m.color }} />
         ))}
-        <button type="button" onClick={() => go(todayTs)} title="Today"
-          aria-label="Today"
+        <button type="button" onClick={() => go(todayTs)} title={t('Today')}
+          aria-label={t('Today')}
           className="absolute -top-0.5 h-4 w-[5px] -translate-x-1/2 rounded bg-[var(--accent)] ring-2 ring-[var(--accent-soft)]"
           style={{ left: `${pct(todayTs)}%` }} />
       </div>
 
-      <input type="range" aria-label="Timeline date" min={0} max={days} step={1} value={curIdx}
+      <input type="range" aria-label={t('Timeline date')} min={0} max={days} step={1} value={curIdx}
         onChange={(e) => {
           const d = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate() + Number(e.target.value));
           onChange(isoOfDate(shiftDays(d, 0)));
@@ -125,7 +124,7 @@ export default function Timeline({ state, value, onChange, onUpdateEventCaption 
 
       <div className="mt-0.5 flex justify-between gap-2 text-[10px] text-[var(--text-2)]">
         <span>{fmtDate(startDate.getTime())}</span>
-        <span className="hidden truncate sm:inline">Event date is assigned to newly placed objects</span>
+        <span className="hidden truncate sm:inline">{t('Event date is assigned to newly placed objects')}</span>
         <span>{marks.length} planned date{marks.length === 1 ? '' : 's'}</span>
         <span>{fmtDate(startDate.getTime() + days * DAY)}</span>
       </div>

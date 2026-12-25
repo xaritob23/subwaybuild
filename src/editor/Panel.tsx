@@ -9,6 +9,7 @@ import {
 } from '../geo';
 import { ClosureDateFields, ClosurePickerSection, type ClosureDraft } from './ClosureEditor';
 import Collapsible from './Collapsible';
+import { getLang, t, useT } from '../i18n';
 
 export interface PanelProps {
   state: AppState;
@@ -31,6 +32,7 @@ export interface PanelProps {
   setRecordMoves: (record: boolean) => void;
   setAutoStepMonths: (m: number) => void;
   onToggleDark: () => void;
+  onToggleLang: () => void;
   onToggleMobile: () => void;
   onSearch: (q: string) => void;
   onAddLine: (def: { label: string; title: string; bg: string; fg: string; lineStyle: LineDrawStyle; openDate: string | null }) => void;
@@ -128,8 +130,8 @@ function LineStylePicker({ value, color, dark, onChange }: {
 }) {
   return (
     <div>
-      <div className="mb-1 text-[10px] font-semibold text-[var(--text-2)]">Line style</div>
-      <div className="grid grid-cols-2 gap-1" role="radiogroup" aria-label="Line style">
+      <div className="mb-1 text-[10px] font-semibold text-[var(--text-2)]">{t('Line style')}</div>
+      <div className="grid grid-cols-2 gap-1" role="radiogroup" aria-label={t('Line style')}>
         {LINE_DRAW_STYLES.map((opt) => {
           const active = value === opt.id;
           return (
@@ -140,7 +142,7 @@ function LineStylePicker({ value, color, dark, onChange }: {
                   ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                   : 'border-[var(--border)] bg-[var(--panel)] text-[var(--text-2)] hover:text-[var(--text)]')}>
               <LineStyleSwatch style={opt.id} color={color} dark={dark} />
-              <span className="min-w-0 truncate">{opt.label}</span>
+              <span className="min-w-0 truncate">{t(opt.label)}</span>
             </button>
           );
         })}
@@ -150,6 +152,7 @@ function LineStylePicker({ value, color, dark, onChange }: {
 }
 
 export default function Panel(props: PanelProps) {
+  const t = useT();
   const {
     state, events, activeLineId, selectedStationId, selectedWaypointId, editMode, dark, editorDate,
     recordMoves, autoStepMonths, mobileOpen,
@@ -215,47 +218,46 @@ export default function Panel(props: PanelProps) {
     >
       <div className="flex items-center gap-2 border-b border-[var(--border)] bg-[var(--panel-2)] px-3.5 py-3">
         <span className="text-lg">🚇</span>
-        <h1 className="flex-1 truncate text-[15px] font-bold text-[var(--text)]">Metro Timeline Studio</h1>
-        <button onClick={props.onHelp} className={btnCls} title="Tutorial">❓</button>
-        <button onClick={props.onToggleDark} className={btnCls} title="Toggle theme">{dark ? '☀️' : '🌙'}</button>
+        <h1 className="flex-1 truncate text-[15px] font-bold text-[var(--text)]">{t('Metro Timeline Studio')}</h1>
+        <button onClick={props.onHelp} className={btnCls} title={t('Tutorial')}>❓</button>
+        <button onClick={props.onToggleDark} className={btnCls} title={t('Toggle theme')}>{dark ? '☀️' : '🌙'}</button>
+        <button onClick={props.onToggleLang} className={btnCls} title={t('Language')}>{getLang() === 'ru' ? 'EN' : 'RU'}</button>
         <button onClick={props.onToggleMobile} className={btnCls + ' md:hidden'}>✕</button>
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         {/* Search */}
         <div className="border-b border-[var(--border)] px-3.5 py-3">
-          <SectionTitle>Search location</SectionTitle>
+          <SectionTitle>{t('Search location')}</SectionTitle>
           <div className="flex gap-1.5">
-            <input className={inputCls} placeholder="e.g. Moscow, London, Berlin" value={searchQ} onChange={(e) => setSearchQ(e.target.value)}
+            <input className={inputCls} placeholder={t('e.g. Moscow, London, Berlin')} value={searchQ} onChange={(e) => setSearchQ(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter') props.onSearch(searchQ); }} />
-            <button onClick={() => props.onSearch(searchQ)} className={btnCls + ' !bg-[var(--accent)] !text-white'}>Find</button>
+            <button onClick={() => props.onSearch(searchQ)} className={btnCls + ' !bg-[var(--accent)] !text-white'}>{t('Find')}</button>
           </div>
         </div>
 
         {/* Editing options (the date itself is chosen on the Timeline under the map) */}
         <div className="border-b border-[var(--border)] px-3.5 py-3">
-          <SectionTitle>⚙ Editing</SectionTitle>
+          <SectionTitle>{t('⚙ Editing')}</SectionTitle>
           <label className="flex items-center justify-between text-[11px] text-[var(--text-2)]">
-            <span>Auto-advance per new station</span>
+            <span>{t('Auto-advance per new station')}</span>
             <select value={autoStepMonths} onChange={(e) => props.setAutoStepMonths(Number(e.target.value))}
               className="rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]">
-              <option value={0}>Off</option><option value={1}>+1 month</option><option value={6}>+6 months</option><option value={12}>+1 year</option>
+              <option value={0}>{t('Off')}</option><option value={1}>{t('+1 month')}</option><option value={6}>{t('+6 months')}</option><option value={12}>{t('+1 year')}</option>
             </select>
           </label>
           <label className="mt-2 flex items-center gap-2 text-[11px] font-semibold">
-            <input type="checkbox" className="accent-[var(--accent)]" checked={recordMoves} onChange={(e) => props.setRecordMoves(e.target.checked)} />
-            Record moves (waypoints &amp; stations)
-          </label>
+            <input type="checkbox" className="accent-[var(--accent)]" checked={recordMoves} onChange={(e) => props.setRecordMoves(e.target.checked)} />{t('Record moves (waypoints &amp; stations)')}</label>
           <p className="mt-1.5 text-[10px] leading-snug text-[var(--text-2)]">
             {recordMoves
-              ? 'New stations, dragged waypoints and relocated stations get a dated keyframe on the Timeline date.'
-              : 'Drags affect only the editor. The animation keeps every recorded keyframe.'}
+              ? t('New stations, dragged waypoints and relocated stations get a dated keyframe on the Timeline date.')
+              : t('Drags affect only the editor. The animation keeps every recorded keyframe.')}
           </p>
         </div>
 
         {/* Lines */}
         <div className="border-b border-[var(--border)] px-3.5 py-3">
-          <SectionTitle>Lines</SectionTitle>
+          <SectionTitle>{t('Lines')}</SectionTitle>
           <div className="mb-2 flex flex-wrap gap-1.5">
             {Object.values(state.lines).map((l) => {
               const latest = lineIdentityAt(l);
@@ -273,34 +275,30 @@ export default function Panel(props: PanelProps) {
                 </button>
               );
             })}
-            {!lineCount && <span className="text-[11px] italic text-[var(--text-2)]">No lines yet — add one or load the demo below.</span>}
+            {!lineCount && <span className="text-[11px] italic text-[var(--text-2)]">{t('No lines yet — add one or load the demo below.')}</span>}
           </div>
           <div className="flex gap-1.5">
-            <button onClick={() => { setAddOpen((v) => !v); setNfDateTouched(false); }} className={btnCls + ' flex-1 text-left'}>{addOpen ? '− Cancel' : '+ Add Line'}</button>
+            <button onClick={() => { setAddOpen((v) => !v); setNfDateTouched(false); }} className={btnCls + ' flex-1 text-left'}>{addOpen ? t('− Cancel') : t('+ Add Line')}</button>
             {stationCount === 0 && (
-              <button onClick={props.onLoadDemo} title="Load a sample multi-line metro with historical dates"
-                className="rounded-md border border-[var(--accent)] bg-[var(--accent-soft)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--accent)] hover:opacity-90">✨ Demo Metro</button>
+              <button onClick={props.onLoadDemo} title={t('Load a sample multi-line metro with historical dates')}
+                className="rounded-md border border-[var(--accent)] bg-[var(--accent-soft)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--accent)] hover:opacity-90">{t('✨ Demo Metro')}</button>
             )}
           </div>
           {addOpen && (
             <div className="mt-2 space-y-2 rounded-md border border-[var(--border)] bg-[var(--panel-2)] p-2.5">
-              <input className={inputCls} placeholder="Label (1–4 chars, e.g. 1 or M1)" maxLength={4} value={nf.label} onChange={(e) => setNf({ ...nf, label: e.target.value })} />
-              <input className={inputCls} placeholder="Title (e.g. Red Line)" value={nf.title} onChange={(e) => setNf({ ...nf, title: e.target.value })} />
+              <input className={inputCls} placeholder={t('Label (1–4 chars, e.g. 1 or M1)')} maxLength={4} value={nf.label} onChange={(e) => setNf({ ...nf, label: e.target.value })} />
+              <input className={inputCls} placeholder={t('Title (e.g. Red Line)')} value={nf.title} onChange={(e) => setNf({ ...nf, title: e.target.value })} />
               <div className="flex gap-2">
-                <label className="flex-1 text-[10px] text-[var(--text-2)]">Background
-                  <input type="color" className="mt-0.5 h-7 w-full cursor-pointer rounded border border-[var(--border)]" value={nf.bg} onChange={(e) => setNf({ ...nf, bg: e.target.value })} />
+                <label className="flex-1 text-[10px] text-[var(--text-2)]">{t('Background')}<input type="color" className="mt-0.5 h-7 w-full cursor-pointer rounded border border-[var(--border)]" value={nf.bg} onChange={(e) => setNf({ ...nf, bg: e.target.value })} />
                 </label>
-                <label className="flex-1 text-[10px] text-[var(--text-2)]">Text
-                  <input type="color" className="mt-0.5 h-7 w-full cursor-pointer rounded border border-[var(--border)]" value={nf.fg} onChange={(e) => setNf({ ...nf, fg: e.target.value })} />
+                <label className="flex-1 text-[10px] text-[var(--text-2)]">{t('Text')}<input type="color" className="mt-0.5 h-7 w-full cursor-pointer rounded border border-[var(--border)]" value={nf.fg} onChange={(e) => setNf({ ...nf, fg: e.target.value })} />
                 </label>
               </div>
               <LineStylePicker value={nf.lineStyle} color={nf.bg} dark={dark} onChange={(lineStyle) => setNf({ ...nf, lineStyle })} />
-              <label className="block text-[10px] text-[var(--text-2)]">
-                Line opening date (defaults to the event date)
-                <input type="date" aria-label="New line opening date" className={inputCls + ' mt-0.5'} value={effectiveNewLineDate}
+              <label className="block text-[10px] text-[var(--text-2)]">{t('Line opening date (defaults to the event date)')}<input type="date" aria-label={t('New line opening date')} className={inputCls + ' mt-0.5'} value={effectiveNewLineDate}
                   onChange={(e) => { setNfDateTouched(true); setNf({ ...nf, openDate: e.target.value }); }} />
               </label>
-              <button onClick={addLine} className="w-full rounded-md bg-[var(--accent)] py-1.5 text-xs font-bold text-white">Add Line</button>
+              <button onClick={addLine} className="w-full rounded-md bg-[var(--accent)] py-1.5 text-xs font-bold text-white">{t('Add Line')}</button>
             </div>
           )}
 
@@ -327,43 +325,39 @@ export default function Panel(props: PanelProps) {
                   </button>
                 ))}
               </div>
-              <label className="flex items-center justify-between text-[11px] text-[var(--text)]">⟳ Circular
-                <input type="checkbox" checked={activeLine.circular} onChange={(e) => props.onUpdateLine(activeLine.id, { circular: e.target.checked })} />
+              <label className="flex items-center justify-between text-[11px] text-[var(--text)]">{t('⟳ Circular')}<input type="checkbox" checked={activeLine.circular} onChange={(e) => props.onUpdateLine(activeLine.id, { circular: e.target.checked })} />
               </label>
-              <label className="flex items-center justify-between text-[11px] text-[var(--text)]">〜 Smooth
-                <input type="checkbox" checked={activeLine.smooth} onChange={(e) => props.onUpdateLine(activeLine.id, { smooth: e.target.checked })} />
+              <label className="flex items-center justify-between text-[11px] text-[var(--text)]">{t('〜 Smooth')}<input type="checkbox" checked={activeLine.smooth} onChange={(e) => props.onUpdateLine(activeLine.id, { smooth: e.target.checked })} />
               </label>
               {props.continuation && props.continuation.lineId === activeLine.id && props.onStopContinuation && (() => {
                 const orig = state.stations[props.continuation.originStationId ?? props.continuation.afterStationId];
                 return (
                   <div className="flex items-start gap-2 rounded border border-[var(--accent)] bg-[var(--accent-soft)] px-2 py-1.5 text-[10px] text-[var(--text)]">
-                    <span className="min-w-0 flex-1">
-                      ↪ Building from <b>{orig ? stationNameAt(orig, editorT) : 'selected station'}</b>. Click the map to chain stations or waypoints.
-                    </span>
-                    <button type="button" onClick={props.onStopContinuation} className="font-bold text-[var(--text-2)] hover:text-[var(--text)]" title="Stop building from this station">✕</button>
+                    <span className="min-w-0 flex-1">{t('↪ Building from')}<b>{orig ? stationNameAt(orig, editorT) : t('selected station')}</b>{t('. Click the map to chain stations or waypoints.')}</span>
+                    <button type="button" onClick={props.onStopContinuation} className="font-bold text-[var(--text-2)] hover:text-[var(--text)]" title={t('Stop building from this station')}>✕</button>
                   </div>
                 );
               })()}
 
               <details className="text-[11px]">
-                <summary className="cursor-pointer font-semibold text-[var(--text-2)]">✎ Edit line settings</summary>
+                <summary className="cursor-pointer font-semibold text-[var(--text-2)]">{t('✎ Edit line settings')}</summary>
                 <div className="mt-2 space-y-2">
                   <div className="flex gap-2">
-                    <label className="w-20 flex-shrink-0 text-[10px] text-[var(--text-2)]">{(activeLine.renames?.length ?? 0) > 0 ? 'Initial badge' : 'Badge'}
-                      <input className={inputCls + ' mt-0.5'} placeholder="Label" maxLength={4} value={activeLine.label}
+                    <label className="w-20 flex-shrink-0 text-[10px] text-[var(--text-2)]">{(activeLine.renames?.length ?? 0) > 0 ? t('Initial badge') : t('Badge')}
+                      <input className={inputCls + ' mt-0.5'} placeholder={t('Label')} maxLength={4} value={activeLine.label}
                         onChange={(e) => props.onUpdateLine(activeLine.id, { label: e.target.value.slice(0, 4) })} />
                     </label>
-                    <label className="min-w-0 flex-1 text-[10px] text-[var(--text-2)]">{(activeLine.renames?.length ?? 0) > 0 ? 'Initial title (at opening)' : 'Title'}
-                      <input className={inputCls + ' mt-0.5'} placeholder="Title" value={activeLine.title} onChange={(e) => props.onUpdateLine(activeLine.id, { title: e.target.value })} />
+                    <label className="min-w-0 flex-1 text-[10px] text-[var(--text-2)]">{(activeLine.renames?.length ?? 0) > 0 ? t('Initial title (at opening)') : 'Title'}
+                      <input className={inputCls + ' mt-0.5'} placeholder={t('Title')} value={activeLine.title} onChange={(e) => props.onUpdateLine(activeLine.id, { title: e.target.value })} />
                     </label>
                   </div>
                   <div className="border-t border-[var(--border)] pt-2">
                     <div className="mb-1.5 flex items-center justify-between">
-                      <span className="text-[11px] font-semibold text-[var(--text)]">🏷️ Line name history (renames)</span>
-                      <button type="button" onClick={() => props.onAddLineRename(activeLine.id)} className={btnCls + ' !px-2 !py-0.5 !text-[10px]'}>+ Add rename</button>
+                      <span className="text-[11px] font-semibold text-[var(--text)]">{t('🏷️ Line name history (renames)')}</span>
+                      <button type="button" onClick={() => props.onAddLineRename(activeLine.id)} className={btnCls + ' !px-2 !py-0.5 !text-[10px]'}>{t('+ Add rename')}</button>
                     </div>
                     {!(activeLine.renames && activeLine.renames.length > 0) ? (
-                      <p className="text-[10px] text-[var(--text-2)]">No line renamings recorded. Add one to change this line’s name/badge on a specific date in the animation.</p>
+                      <p className="text-[10px] text-[var(--text-2)]">{t('No line renamings recorded. Add one to change this line’s name/badge on a specific date in the animation.')}</p>
                     ) : (
                       <div className="space-y-1.5">
                         {activeLine.renames.map((r, idx) => {
@@ -377,34 +371,30 @@ export default function Panel(props: PanelProps) {
                                   className="ml-auto rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
                                   onChange={(e) => props.onUpdateLineRename(activeLine.id, r.id, { date: e.target.value })} />
                                 <button type="button" aria-label={`Remove line rename ${idx + 1}`} onClick={() => props.onDeleteLineRename(activeLine.id, r.id)}
-                                  className="px-1 text-xs font-bold text-[var(--danger)]" title="Remove line rename">×</button>
+                                  className="px-1 text-xs font-bold text-[var(--danger)]" title={t('Remove line rename')}>×</button>
                               </div>
                               <div className="flex gap-1.5">
                                 <input type="text" aria-label={`Line rename ${idx + 1} badge`} placeholder={activeLine.label} maxLength={4}
                                   className={inputCls + ' !w-16 flex-shrink-0 text-center'} value={r.label ?? ''}
                                   onChange={(e) => props.onUpdateLineRename(activeLine.id, r.id, { label: e.target.value.slice(0, 4) })}
-                                  title="Optional new short badge (leave blank to keep previous)" />
-                                <input type="text" aria-label={`Line rename ${idx + 1} new title`} placeholder="New line title" className={inputCls + ' min-w-0 flex-1'}
+                                  title={t('Optional new short badge (leave blank to keep previous)')} />
+                                <input type="text" aria-label={`Line rename ${idx + 1} new title`} placeholder={t('New line title')} className={inputCls + ' min-w-0 flex-1'}
                                   value={r.title} onChange={(e) => props.onUpdateLineRename(activeLine.id, r.id, { title: e.target.value })} />
                               </div>
                               <div className="flex items-center gap-2 text-[10px] text-[var(--text-2)]">
-                                <label className="flex items-center gap-1" title="Colour from this date on (together with the new name/number)">
-                                  Colour
-                                  <input type="color" aria-label={`Line rename ${idx + 1} colour`} className="h-6 w-9 cursor-pointer rounded border border-[var(--border)]"
+                                <label className="flex items-center gap-1" title={t('Colour from this date on (together with the new name/number)')}>{t('Colour')}<input type="color" aria-label={`Line rename ${idx + 1} colour`} className="h-6 w-9 cursor-pointer rounded border border-[var(--border)]"
                                     value={r.bg ?? activeLine.bg} onChange={(e) => props.onUpdateLineRename(activeLine.id, r.id, { bg: e.target.value })} />
                                 </label>
-                                <label className="flex items-center gap-1">
-                                  Text
-                                  <input type="color" aria-label={`Line rename ${idx + 1} text colour`} className="h-6 w-9 cursor-pointer rounded border border-[var(--border)]"
+                                <label className="flex items-center gap-1">{t('Text')}<input type="color" aria-label={`Line rename ${idx + 1} text colour`} className="h-6 w-9 cursor-pointer rounded border border-[var(--border)]"
                                     value={r.fg ?? activeLine.fg} onChange={(e) => props.onUpdateLineRename(activeLine.id, r.id, { fg: e.target.value })} />
                                 </label>
                                 {(r.bg || r.fg) && (
                                   <button type="button" onClick={() => props.onUpdateLineRename(activeLine.id, r.id, { bg: undefined, fg: undefined })}
-                                    className="ml-auto text-[10px] font-semibold text-[var(--accent)] hover:underline">Keep previous colour</button>
+                                    className="ml-auto text-[10px] font-semibold text-[var(--accent)] hover:underline">{t('Keep previous colour')}</button>
                                 )}
                               </div>
                               {rTs !== null && openTs !== null && rTs <= openTs && (
-                                <p className="text-[10px] text-[var(--warning)]">Date is on/before line opening — set a later date to animate the rename.</p>
+                                <p className="text-[10px] text-[var(--warning)]">{t('Date is on/before line opening — set a later date to animate the rename.')}</p>
                               )}
                             </div>
                           );
@@ -413,25 +403,22 @@ export default function Panel(props: PanelProps) {
                     )}
                   </div>
                   <div className="flex gap-2">
-                    <input type="color" aria-label="Line background colour" className="h-7 flex-1 cursor-pointer rounded border border-[var(--border)]" value={activeLine.bg} onChange={(e) => props.onUpdateLine(activeLine.id, { bg: e.target.value })} />
-                    <input type="color" aria-label="Line text colour" className="h-7 flex-1 cursor-pointer rounded border border-[var(--border)]" value={activeLine.fg} onChange={(e) => props.onUpdateLine(activeLine.id, { fg: e.target.value })} />
+                    <input type="color" aria-label={t('Line background colour')} className="h-7 flex-1 cursor-pointer rounded border border-[var(--border)]" value={activeLine.bg} onChange={(e) => props.onUpdateLine(activeLine.id, { bg: e.target.value })} />
+                    <input type="color" aria-label={t('Line text colour')} className="h-7 flex-1 cursor-pointer rounded border border-[var(--border)]" value={activeLine.fg} onChange={(e) => props.onUpdateLine(activeLine.id, { fg: e.target.value })} />
                   </div>
                   <LineStylePicker value={activeLine.lineStyle ?? 'solid'} color={lineStyleAt(activeLine, editorT).bg} dark={dark}
                     onChange={(lineStyle) => props.onUpdateLine(activeLine.id, { lineStyle })} />
-                  <label className="block text-[10px] text-[var(--text-2)]">Description (shown in the animation legend)
-                    <input className={inputCls + ' mt-0.5'} placeholder="e.g. North–south trunk through the centre" value={activeLine.description ?? ''}
+                  <label className="block text-[10px] text-[var(--text-2)]">{t('Description (shown in the animation legend)')}<input className={inputCls + ' mt-0.5'} placeholder={t('e.g. North–south trunk through the centre')} value={activeLine.description ?? ''}
                       onChange={(e) => props.onUpdateLine(activeLine.id, { description: e.target.value })} />
                   </label>
-                  <label className="block text-[10px] text-[var(--text-2)]">Network (groups lines in the animation's statistics panel)
-                    <input className={inputCls + ' mt-0.5'} placeholder="e.g. Underground, DLR, Metro" value={activeLine.network ?? ''}
+                  <label className="block text-[10px] text-[var(--text-2)]">{t('Network (groups lines in the animation\'s statistics panel)')}<input className={inputCls + ' mt-0.5'} placeholder={t('e.g. Underground, DLR, Metro')} value={activeLine.network ?? ''}
                       onChange={(e) => props.onUpdateLine(activeLine.id, { network: e.target.value })} />
                   </label>
-                  <label className="block text-[10px] text-[var(--text-2)]">Line opening date
-                    <input type="date" className={inputCls + ' mt-0.5'} value={activeLine.openDate ?? ''} onChange={(e) => props.onUpdateLine(activeLine.id, { openDate: e.target.value || null })} />
+                  <label className="block text-[10px] text-[var(--text-2)]">{t('Line opening date')}<input type="date" className={inputCls + ' mt-0.5'} value={activeLine.openDate ?? ''} onChange={(e) => props.onUpdateLine(activeLine.id, { openDate: e.target.value || null })} />
                   </label>
                   <ClosureDateFields prefix="Line " dates={activeLine} onChange={(d) => props.onUpdateLine(activeLine.id, d)} />
-                  <button onClick={() => { if (window.confirm('Delete this line? Stations used only by it will be removed.')) props.onDeleteLine(activeLine.id); }}
-                    className="w-full rounded-md border border-[var(--danger)] py-1.5 text-[11px] font-bold text-[var(--danger)]">Delete line</button>
+                  <button onClick={() => { if (window.confirm(t('Delete this line? Stations used only by it will be removed.'))) props.onDeleteLine(activeLine.id); }}
+                    className="w-full rounded-md border border-[var(--danger)] py-1.5 text-[11px] font-bold text-[var(--danger)]">{t('Delete line')}</button>
                 </div>
               </details>
             </div>
@@ -439,7 +426,7 @@ export default function Panel(props: PanelProps) {
         </div>
 
         <div className="border-b border-[var(--border)]">
-          <Collapsible title="🚧 Closures" badge={Object.keys(state.closures ?? {}).length || undefined}>
+          <Collapsible title={t('🚧 Closures')} badge={Object.keys(state.closures ?? {}).length || undefined}>
             <ClosurePickerSection state={state} activeLine={activeLine} draft={props.closureDraft}
               onStartPick={props.onStartClosurePick} onEditClosure={props.onEditClosure} onUpdateDraft={props.onUpdateClosureDraft}
               onSelectEntireLine={props.onSelectEntireLineClosure} onToggleStation={props.onToggleClosureStation}
@@ -451,11 +438,9 @@ export default function Panel(props: PanelProps) {
 
         {/* Notes ("Примечание"): on their date the camera surveys the whole system */}
         <div className="border-b border-[var(--border)]">
-        <Collapsible title="📝 Notes" badge={Object.keys(state.notes ?? {}).length || undefined}>
+        <Collapsible title={t('📝 Notes')} badge={Object.keys(state.notes ?? {}).length || undefined}>
         <div className="px-3.5 pb-3">
-          <p className="mb-2 text-[10px] leading-snug text-[var(--text-2)]">
-            On a note&apos;s date the animation camera shows the whole network. New notes use the current Timeline date.
-          </p>
+          <p className="mb-2 text-[10px] leading-snug text-[var(--text-2)]">{t('On a note&apos;s date the animation camera shows the whole network. New notes use the current Timeline date.')}</p>
           {(() => {
             const notes = Object.values(state.notes ?? {}).sort((a, b) => (parseDate(a.date) ?? 0) - (parseDate(b.date) ?? 0));
             return (
@@ -470,16 +455,16 @@ export default function Panel(props: PanelProps) {
                             className="ml-auto rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
                             onChange={(e) => props.onUpdateNote(n.id, { date: e.target.value })} />
                           <button type="button" aria-label={`Remove note ${idx + 1}`} onClick={() => props.onDeleteNote(n.id)}
-                            className="px-1 text-xs font-bold text-[var(--danger)]" title="Remove note">×</button>
+                            className="px-1 text-xs font-bold text-[var(--danger)]" title={t('Remove note')}>×</button>
                         </div>
-                        <input type="text" aria-label={`Note ${idx + 1} text`} placeholder="Note text shown in the animation" className={inputCls} value={n.text}
+                        <input type="text" aria-label={`Note ${idx + 1} text`} placeholder={t('Note text shown in the animation')} className={inputCls} value={n.text}
                           onChange={(e) => props.onUpdateNote(n.id, { text: e.target.value })} />
                         {n.date && <div className="text-[10px] text-[var(--text-2)]">{fmtDate(parseDate(n.date) ?? 0)}</div>}
                       </div>
                     ))}
                   </div>
                 )}
-                <button type="button" onClick={props.onAddNote} className={btnCls + ' w-full text-left'}>+ Add note</button>
+                <button type="button" onClick={props.onAddNote} className={btnCls + ' w-full text-left'}>{t('+ Add note')}</button>
               </>
             );
           })()}
@@ -490,13 +475,11 @@ export default function Panel(props: PanelProps) {
         {/* Event captions: optional text displayed at the bottom of the screen during an event */}
         <div className="border-b border-[var(--border)]">
           <Collapsible
-            title="💬 Event captions"
+            title={t('💬 Event captions')}
             badge={Object.values(state.captions ?? {}).filter((v) => v.trim().length > 0).length || undefined}
           >
             <div className="px-3.5 pb-3">
-              <p className="mb-2 text-[10px] leading-snug text-[var(--text-2)]">
-                Optional caption shown at the bottom of the animation for any event date (leave blank for none).
-              </p>
+              <p className="mb-2 text-[10px] leading-snug text-[var(--text-2)]">{t('Optional caption shown at the bottom of the animation for any event date (leave blank for none).')}</p>
               {(() => {
                 const byDate = new Map<string, { date: string; ts: number; color: string; titles: string[] }>();
                 events.forEach((ev) => {
@@ -506,7 +489,7 @@ export default function Panel(props: PanelProps) {
                 });
                 const rows = [...byDate.values()].sort((a, b) => a.ts - b.ts);
                 if (!rows.length) {
-                  return <div className="text-[11px] italic text-[var(--text-2)]">No dated events yet.</div>;
+                  return <div className="text-[11px] italic text-[var(--text-2)]">{t('No dated events yet.')}</div>;
                 }
                 return (
                   <div className="max-h-60 space-y-1.5 overflow-y-auto pr-0.5">
@@ -518,7 +501,7 @@ export default function Panel(props: PanelProps) {
                             type="button"
                             onClick={() => props.setEditorDate(row.date)}
                             className="flex w-full items-center gap-1.5 text-left"
-                            title="Jump Timeline to this event date"
+                            title={t('Jump Timeline to this event date')}
                           >
                             <span className="h-2 w-2 flex-shrink-0 rounded-full" style={{ background: row.color }} />
                             <span className="text-[10px] font-bold text-[var(--text)]">{fmtDate(row.ts)}</span>
@@ -527,7 +510,7 @@ export default function Panel(props: PanelProps) {
                           <input
                             type="text"
                             aria-label={`Caption for ${row.date}`}
-                            placeholder="Caption shown at the bottom…"
+                            placeholder={t('Caption shown at the bottom…')}
                             className={inputCls}
                             value={val}
                             onChange={(e) => props.onUpdateEventCaption(row.date, e.target.value)}
@@ -546,15 +529,14 @@ export default function Panel(props: PanelProps) {
         {selStation && !props.closureDraft && (
           <div className="border-b border-[var(--border)] bg-[var(--panel-2)]/50 px-3.5 py-3">
             <div className="mb-2 flex items-center">
-              <SectionTitle>🚉 Station inspector</SectionTitle>
+              <SectionTitle>{t('🚉 Station inspector')}</SectionTitle>
               <button onClick={() => props.setSelectedStationId(null)} className="-mt-2 ml-auto text-xs text-[var(--text-2)]">✕</button>
             </div>
             <div className="space-y-2">
-              <label className="block text-[10px] text-[var(--text-2)]">{(selStation.renames?.length ?? 0) > 0 ? 'Initial name (at opening)' : 'Station name'}
-                <input className={inputCls + ' mt-0.5'} value={selStation.name} placeholder="Station name" onChange={(e) => props.onUpdateStation(selStation.id, { name: e.target.value })} />
+              <label className="block text-[10px] text-[var(--text-2)]">{(selStation.renames?.length ?? 0) > 0 ? t('Initial name (at opening)') : t('Station name')}
+                <input className={inputCls + ' mt-0.5'} value={selStation.name} placeholder={t('Station name')} onChange={(e) => props.onUpdateStation(selStation.id, { name: e.target.value })} />
               </label>
-              <label className="block text-[10px] text-[var(--text-2)]">Opening date
-                <input type="date" className={inputCls + ' mt-0.5'} value={selStation.openDate ?? ''} onChange={(e) => props.onUpdateStation(selStation.id, { openDate: e.target.value || null })} />
+              <label className="block text-[10px] text-[var(--text-2)]">{t('Opening date')}<input type="date" className={inputCls + ' mt-0.5'} value={selStation.openDate ?? ''} onChange={(e) => props.onUpdateStation(selStation.id, { openDate: e.target.value || null })} />
               </label>
 
               {/* Direct build / continue past closure from the selected station */}
@@ -592,13 +574,9 @@ export default function Panel(props: PanelProps) {
                       ) : (
                         <div className="grid grid-cols-2 gap-1">
                           <button type="button" onClick={() => props.onBuildFromStation?.(targetLine.id, selStation.id, 'before')}
-                            className="rounded-md border border-[var(--border)] bg-[var(--panel)] py-1 text-[10px] font-semibold text-[var(--accent)] hover:border-[var(--accent)]">
-                            ← Build before
-                          </button>
+                            className="rounded-md border border-[var(--border)] bg-[var(--panel)] py-1 text-[10px] font-semibold text-[var(--accent)] hover:border-[var(--accent)]">{t('← Build before')}</button>
                           <button type="button" onClick={() => props.onBuildFromStation?.(targetLine.id, selStation.id, 'after')}
-                            className="rounded-md border border-[var(--border)] bg-[var(--panel)] py-1 text-[10px] font-semibold text-[var(--accent)] hover:border-[var(--accent)]">
-                            Build after →
-                          </button>
+                            className="rounded-md border border-[var(--border)] bg-[var(--panel)] py-1 text-[10px] font-semibold text-[var(--accent)] hover:border-[var(--accent)]">{t('Build after →')}</button>
                         </div>
                       )
                     )}
@@ -613,20 +591,20 @@ export default function Panel(props: PanelProps) {
                 return (
                   <div className="rounded border border-[var(--border)] bg-[var(--panel)] p-2">
                     <label className="flex cursor-pointer items-center justify-between text-[11px] font-semibold text-[var(--text)]">
-                      <span>➤ One-way station</span>
-                      <input type="checkbox" aria-label="One-way station" checked={isOneWay}
+                      <span>{t('➤ One-way station')}</span>
+                      <input type="checkbox" aria-label={t('One-way station')} checked={isOneWay}
                         onChange={(e) => props.onUpdateStation(selStation.id, { oneWay: e.target.checked ? 'forward' : null })} />
                     </label>
                     {isOneWay && (
                       <div className="mt-2 space-y-1.5">
-                        <div className="grid grid-cols-2 gap-1" role="radiogroup" aria-label="One-way direction">
+                        <div className="grid grid-cols-2 gap-1" role="radiogroup" aria-label={t('One-way direction')}>
                           <button type="button" role="radio" aria-checked={selStation.oneWay === 'forward'}
                             onClick={() => props.onUpdateStation(selStation.id, { oneWay: 'forward' })}
                             className={'rounded border px-2 py-1 text-left text-[10px] font-semibold ' +
                               (selStation.oneWay === 'forward'
                                 ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                                 : 'border-[var(--border)] text-[var(--text-2)] hover:text-[var(--text)]')}>
-                            <span className="block">→ Forward</span>
+                            <span className="block">{t('→ Forward')}</span>
                             {nextName && <span className="block truncate font-normal opacity-80">to {nextName}</span>}
                           </button>
                           <button type="button" role="radio" aria-checked={selStation.oneWay === 'backward'}
@@ -635,15 +613,13 @@ export default function Panel(props: PanelProps) {
                               (selStation.oneWay === 'backward'
                                 ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                                 : 'border-[var(--border)] text-[var(--text-2)] hover:text-[var(--text)]')}>
-                            <span className="block">← Backward</span>
+                            <span className="block">{t('← Backward')}</span>
                             {prevName && <span className="block truncate font-normal opacity-80">to {prevName}</span>}
                           </button>
                         </div>
                         <button type="button"
                           onClick={() => props.onUpdateStation(selStation.id, { oneWay: selStation.oneWay === 'backward' ? 'forward' : 'backward' })}
-                          className={btnCls + ' w-full !py-1 !text-[10px]'}>
-                          ⇄ Flip direction
-                        </button>
+                          className={btnCls + ' w-full !py-1 !text-[10px]'}>{t('⇄ Flip direction')}</button>
                       </div>
                     )}
                   </div>
@@ -653,11 +629,11 @@ export default function Panel(props: PanelProps) {
               {/* Name history */}
               <div className="border-t border-[var(--border)] pt-2">
                 <div className="mb-1.5 flex items-center justify-between">
-                  <span className="text-[11px] font-semibold text-[var(--text)]">🏷️ Name history (renames)</span>
-                  <button type="button" onClick={() => props.onAddStationRename(selStation.id)} className={btnCls + ' !px-2 !py-0.5 !text-[10px]'}>+ Add rename</button>
+                  <span className="text-[11px] font-semibold text-[var(--text)]">{t('🏷️ Name history (renames)')}</span>
+                  <button type="button" onClick={() => props.onAddStationRename(selStation.id)} className={btnCls + ' !px-2 !py-0.5 !text-[10px]'}>{t('+ Add rename')}</button>
                 </div>
                 {!(selStation.renames && selStation.renames.length > 0) ? (
-                  <p className="text-[10px] text-[var(--text-2)]">No renamings recorded. Add one to change this station’s name on a specific date in the animation.</p>
+                  <p className="text-[10px] text-[var(--text-2)]">{t('No renamings recorded. Add one to change this station’s name on a specific date in the animation.')}</p>
                 ) : (
                   <div className="space-y-1.5">
                     {selStation.renames.map((r, idx) => {
@@ -671,12 +647,12 @@ export default function Panel(props: PanelProps) {
                               className="ml-auto rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
                               onChange={(e) => props.onUpdateStationRename(selStation.id, r.id, { date: e.target.value })} />
                             <button type="button" aria-label={`Remove rename ${idx + 1}`} onClick={() => props.onDeleteStationRename(selStation.id, r.id)}
-                              className="px-1 text-xs font-bold text-[var(--danger)]" title="Remove rename">×</button>
+                              className="px-1 text-xs font-bold text-[var(--danger)]" title={t('Remove rename')}>×</button>
                           </div>
-                          <input type="text" aria-label={`Rename ${idx + 1} new name`} placeholder="New station name" className={inputCls} value={r.name}
+                          <input type="text" aria-label={`Rename ${idx + 1} new name`} placeholder={t('New station name')} className={inputCls} value={r.name}
                             onChange={(e) => props.onUpdateStationRename(selStation.id, r.id, { name: e.target.value })} />
                           {rTs !== null && openTs !== null && rTs <= openTs && (
-                            <p className="text-[10px] text-[var(--warning)]">Date is on/before opening — set a later date to animate the rename.</p>
+                            <p className="text-[10px] text-[var(--warning)]">{t('Date is on/before opening — set a later date to animate the rename.')}</p>
                           )}
                         </div>
                       );
@@ -687,11 +663,9 @@ export default function Panel(props: PanelProps) {
 
               {/* Location history */}
               <div className="border-t border-[var(--border)] pt-2">
-                <span className="text-[11px] font-semibold text-[var(--text)]">📍 Location history</span>
+                <span className="text-[11px] font-semibold text-[var(--text)]">{t('📍 Location history')}</span>
                 {stationMoves.length === 0 ? (
-                  <p className="mt-1 text-[10px] leading-snug text-[var(--text-2)]">
-                    No relocations recorded. Set an <b>Event date</b> and drag the station on the map to record where it moved — the animation glides it there on that date.
-                  </p>
+                  <p className="mt-1 text-[10px] leading-snug text-[var(--text-2)]">{t('No relocations recorded. Set an')}<b>{t('Event date')}</b>{t('and drag the station on the map to record where it moved — the animation glides it there on that date.')}</p>
                 ) : (
                   <div className="mt-1.5 space-y-1.5">
                     {stationMoves.map((m, idx) => {
@@ -701,7 +675,7 @@ export default function Panel(props: PanelProps) {
                         <div key={m.id} className="flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--panel)] px-2 py-1">
                           <span className="w-11 flex-shrink-0 text-[10px] font-semibold text-[var(--text-2)]">{isInitial ? 'Origin' : `Move ${no}`}</span>
                           {isInitial ? (
-                            <span className="min-w-0 flex-1 text-[10px] text-[var(--text-2)]">position at opening</span>
+                            <span className="min-w-0 flex-1 text-[10px] text-[var(--text-2)]">{t('position at opening')}</span>
                           ) : (
                             <input type="date" aria-label={`Relocation ${no} date`} value={m.date ?? ''}
                               className="min-w-0 flex-1 rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
@@ -710,7 +684,7 @@ export default function Panel(props: PanelProps) {
                           <span className="flex-shrink-0 font-mono text-[10px] tabular-nums text-[var(--text)]">{m.latlng[0].toFixed(4)}, {m.latlng[1].toFixed(4)}</span>
                           {!isInitial && (
                             <button type="button" aria-label={`Remove relocation ${no}`} onClick={() => props.onDeleteStationMove(selStation.id, m.id)}
-                              className="px-1 text-xs font-bold text-[var(--danger)]" title="Remove this relocation">×</button>
+                              className="px-1 text-xs font-bold text-[var(--danger)]" title={t('Remove this relocation')}>×</button>
                           )}
                         </div>
                       );
@@ -718,7 +692,7 @@ export default function Panel(props: PanelProps) {
                   </div>
                 )}
                 {stationMoves.length > 0 && !recordMoves && (
-                  <p className="mt-1 text-[10px] text-[var(--warning)]">Move recording is off: drags change only the editor position.</p>
+                  <p className="mt-1 text-[10px] text-[var(--warning)]">{t('Move recording is off: drags change only the editor position.')}</p>
                 )}
               </div>
 
@@ -730,7 +704,7 @@ export default function Panel(props: PanelProps) {
 
               {stationLines.length > 0 && (
                 <details className="border-t border-[var(--border)] pt-2 text-[11px]" open={stationLines.length > 1}>
-                  <summary className="cursor-pointer font-semibold">{stationLines.length > 1 ? '⇄ Service and transfer' : 'Service by line'}</summary>
+                  <summary className="cursor-pointer font-semibold">{stationLines.length > 1 ? t('⇄ Service and transfer') : t('Service by line')}</summary>
                   <div className="mt-2 space-y-2">
                     {stationLines.map((line, idx) => {
                       const stop = allLineNodes(line).find((n): n is StationStop => n.type === 'station' && n.id === selStation.id);
@@ -746,7 +720,7 @@ export default function Panel(props: PanelProps) {
                               onChange={(e) => props.onUpdateStopDate(line.id, selStation.id, e.target.value || null)} />
                           </label>
                           <p className="mt-0.5 text-[10px] text-[var(--text-2)]">
-                            {effective === null ? 'In service from the start' : `In service from ${fmtDate(effective)}`}
+                            {effective === null ? t('In service from the start') : `In service from ${fmtDate(effective)}`}
                             {natural !== effective ? ' · held until the transfer opens' : ''}
                           </p>
                         </div>
@@ -754,19 +728,16 @@ export default function Panel(props: PanelProps) {
                     })}
                     {stationLines.length > 1 && transferInfo && (
                       <div className="rounded border border-[var(--accent)] bg-[var(--accent-soft)] p-2">
-                        <label className="block text-[10px] text-[var(--text-2)]">⇄ Transfer opening date
-                          <input type="date" aria-label="Transfer opening date" className={inputCls + ' mt-0.5'} value={selStation.transferDate ?? ''} aria-describedby="transfer-date-help"
+                        <label className="block text-[10px] text-[var(--text-2)]">{t('⇄ Transfer opening date')}<input type="date" aria-label={t('Transfer opening date')} className={inputCls + ' mt-0.5'} value={selStation.transferDate ?? ''} aria-describedby="transfer-date-help"
                             onChange={(e) => props.onUpdateStation(selStation.id, { transferDate: e.target.value || null })} />
                         </label>
-                        <p id="transfer-date-help" className="mt-1 text-[10px] leading-snug text-[var(--text-2)]">
-                          Blank: opens when a second line starts serving this station. A later date holds back the other lines until the transfer opens.
-                        </p>
+                        <p id="transfer-date-help" className="mt-1 text-[10px] leading-snug text-[var(--text-2)]">{t('Blank: opens when a second line starts serving this station. A later date holds back the other lines until the transfer opens.')}</p>
                         <p className="mt-1 text-[10px] font-semibold text-[var(--text)]">
-                          Transfer opens: {transferInfo.effective === null ? 'from the start' : fmtDate(transferInfo.effective)}
+                          Transfer opens: {transferInfo.effective === null ? t('from the start') : fmtDate(transferInfo.effective)}
                           {transferInfo.explicit === null ? ' (automatic)' : ''}
                         </p>
                         {transferInfo.tooEarly && transferInfo.natural !== null && (
-                          <p className="mt-0.5 text-[10px] text-[var(--warning)]">The second line only reaches this station on {fmtDate(transferInfo.natural)} — the transfer cannot open earlier.</p>
+                          <p className="mt-0.5 text-[10px] text-[var(--warning)]">{t('The second line only reaches this station on {date} — the transfer cannot open earlier.', { date: fmtDate(transferInfo.natural) })}</p>
                         )}
                       </div>
                     )}
@@ -777,22 +748,21 @@ export default function Panel(props: PanelProps) {
                 <summary className="cursor-pointer font-semibold">⇄ Transfers and passages{stationTransfers.length ? ` (${stationTransfers.length})` : ''}</summary>
                 <div className="mt-2 space-y-2">
                   <div className="rounded border border-dashed border-[var(--accent)] bg-[var(--accent-soft)] p-2">
-                    <p className="text-[10px] font-semibold text-[var(--accent)]">⇄ New passage to another station</p>
-                    <select aria-label="Station to connect by transfer" value={transferTarget} onChange={(e) => setTransferTarget(e.target.value)}
+                    <p className="text-[10px] font-semibold text-[var(--accent)]">{t('⇄ New passage to another station')}</p>
+                    <select aria-label={t('Station to connect by transfer')} value={transferTarget} onChange={(e) => setTransferTarget(e.target.value)}
                       className={inputCls + ' mt-1'}>
-                      <option value="">Select a station…</option>
+                      <option value="">{t('Select a station…')}</option>
                       {Object.values(state.stations)
                         .filter((s) => s.id !== selStation.id && !stationTransfers.some((t) => t.a === s.id || t.b === s.id))
                         .sort((a, b) => stationNameAt(a).localeCompare(stationNameAt(b)))
                         .map((s) => <option key={s.id} value={s.id}>{stationNameAt(s)}</option>)}
                     </select>
-                    <label className="mt-1 block text-[10px] text-[var(--text-2)]">Opening date <span className="text-[var(--accent)]">(from Event date)</span>
-                      <input type="date" aria-label="New transfer opening date" className={inputCls + ' mt-0.5'}
+                    <label className="mt-1 block text-[10px] text-[var(--text-2)]">{t('Opening date')}<span className="text-[var(--accent)]">{t('(from Event date)')}</span>
+                      <input type="date" aria-label={t('New transfer opening date')} className={inputCls + ' mt-0.5'}
                         value={transferOpenDate || editorDate}
                         onChange={(e) => setTransferOpenDate(e.target.value)} />
                     </label>
-                    <p className="mt-1 text-[10px] leading-snug text-[var(--text-2)]">
-                      Pre-filled with the current <b className="text-[var(--text)]">Event date</b>
+                    <p className="mt-1 text-[10px] leading-snug text-[var(--text-2)]">{t('Pre-filled with the current')}<b className="text-[var(--text)]">{t('Event date')}</b>
                       {editorDate ? ` (${fmtDate(editorT)})` : ''}; change it here if the passage opens later.
                     </p>
                     <button type="button" disabled={!transferTarget}
@@ -801,12 +771,10 @@ export default function Panel(props: PanelProps) {
                         setTransferTarget('');
                         setTransferOpenDate('');
                       }}
-                      className="mt-1.5 w-full rounded-md border border-[var(--accent)] bg-[var(--accent)] py-1.5 text-[11px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40">
-                      ＋ Add transfer
-                    </button>
+                      className="mt-1.5 w-full rounded-md border border-[var(--accent)] bg-[var(--accent)] py-1.5 text-[11px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40">{t('＋ Add transfer')}</button>
                   </div>
                   {stationTransfers.length === 0 && (
-                    <p className="text-[10px] leading-snug text-[var(--text-2)]">No passages yet. A transfer can link this station to any other station, even on another line or in another part of the network.</p>
+                    <p className="text-[10px] leading-snug text-[var(--text-2)]">{t('No passages yet. A transfer can link this station to any other station, even on another line or in another part of the network.')}</p>
                   )}
                   {stationTransfers.map((transfer) => {
                     const other = state.stations[transfer.a === selStation.id ? transfer.b : transfer.a];
@@ -814,25 +782,22 @@ export default function Panel(props: PanelProps) {
                     return (
                       <div key={transfer.id} className="space-y-1 rounded border border-[var(--border)] bg-[var(--panel)] p-2">
                         <div className="flex items-center justify-between gap-2">
-                          <p className="min-w-0 truncate text-[10px] font-semibold text-[var(--text)]">⇄ Passage to {other ? stationNameAt(other) : 'station'}</p>
+                          <p className="min-w-0 truncate text-[10px] font-semibold text-[var(--text)]">{t('⇄ Passage to {name}', { name: other ? stationNameAt(other) : t('station') })}</p>
                           <button type="button" onClick={() => props.onDeleteTransfer(transfer.id)}
-                            className="flex-shrink-0 text-[10px] font-semibold text-[var(--danger)] hover:underline">Remove</button>
+                            className="flex-shrink-0 text-[10px] font-semibold text-[var(--danger)] hover:underline">{t('Remove')}</button>
                         </div>
-                        <label className="block text-[10px] text-[var(--text-2)]">Opening date
-                          <input type="date" aria-label={`Passage to ${other?.name ?? 'station'} opening date`} className={inputCls + ' mt-0.5'} value={transfer.openDate ?? ''} onChange={(e) => props.onUpdateTransferDate(transfer.id, e.target.value || null)} />
+                        <label className="block text-[10px] text-[var(--text-2)]">{t('Opening date')}<input type="date" aria-label={`Passage to ${other?.name ?? 'station'} opening date`} className={inputCls + ' mt-0.5'} value={transfer.openDate ?? ''} onChange={(e) => props.onUpdateTransferDate(transfer.id, e.target.value || null)} />
                         </label>
                         <div className="grid grid-cols-2 gap-2">
-                          <label className="min-w-0 text-[10px] text-[var(--text-2)]">Closing date
-                            <input type="date" aria-label={`Passage to ${other?.name ?? 'station'} closing date`} className={inputCls + ' mt-0.5'} value={transfer.closeDate ?? ''}
+                          <label className="min-w-0 text-[10px] text-[var(--text-2)]">{t('Closing date')}<input type="date" aria-label={`Passage to ${other?.name ?? 'station'} closing date`} className={inputCls + ' mt-0.5'} value={transfer.closeDate ?? ''}
                               onChange={(e) => props.onUpdateTransferClosure(transfer.id, { closeDate: e.target.value || null, reopenDate: e.target.value ? transfer.reopenDate : null })} />
                           </label>
-                          <label className="min-w-0 text-[10px] text-[var(--text-2)]">Reopening date
-                            <input type="date" aria-label={`Passage to ${other?.name ?? 'station'} reopening date`} className={inputCls + ' mt-0.5'} disabled={!transfer.closeDate} value={transfer.reopenDate ?? ''}
+                          <label className="min-w-0 text-[10px] text-[var(--text-2)]">{t('Reopening date')}<input type="date" aria-label={`Passage to ${other?.name ?? 'station'} reopening date`} className={inputCls + ' mt-0.5'} disabled={!transfer.closeDate} value={transfer.reopenDate ?? ''}
                               onChange={(e) => props.onUpdateTransferClosure(transfer.id, { reopenDate: e.target.value || null })} />
                           </label>
                         </div>
                         <p className={'text-[10px] ' + (invalid ? 'text-[var(--danger)]' : 'text-[var(--text-2)]')}>
-                          {invalid ? 'Reopening must be after closing.' : 'Blank closing = passage always open after opening. Blank reopening = permanent closure.'}
+                          {invalid ? t('Reopening must be after closing.') : t('Blank closing = passage always open after opening. Blank reopening = permanent closure.')}
                         </p>
                       </div>
                     );
@@ -845,7 +810,7 @@ export default function Panel(props: PanelProps) {
                   🔗 Add station to Line {lineIdentityAt(activeLine).label} (interchange)
                 </button>
               )}
-              <button onClick={() => props.onDeleteStation(selStation.id)} className="w-full rounded-md border border-[var(--danger)] py-1.5 text-[11px] font-bold text-[var(--danger)]">Delete station</button>
+              <button onClick={() => props.onDeleteStation(selStation.id)} className="w-full rounded-md border border-[var(--danger)] py-1.5 text-[11px] font-bold text-[var(--danger)]">{t('Delete station')}</button>
             </div>
           </div>
         )}
@@ -854,40 +819,39 @@ export default function Panel(props: PanelProps) {
         {selWaypoint && !props.closureDraft && (
           <div className="border-b border-[var(--border)] bg-[var(--panel-2)]/50 px-3.5 py-3">
             <div className="mb-2 flex items-center">
-              <SectionTitle>🛠️ Waypoint route history</SectionTitle>
+              <SectionTitle>{t('🛠️ Waypoint route history')}</SectionTitle>
               <button onClick={() => props.setSelectedWaypointId(null)} className="-mt-2 ml-auto text-xs text-[var(--text-2)]">✕</button>
             </div>
             <p className="mb-2 text-[10px] leading-snug text-[var(--text-2)]">
-              {recordMoves ? 'Drag to save the position for the event date. A blank date updates the latest keyframe.' : 'Recording is off. Drag to change the editor position without changing any keyframe.'}
+              {recordMoves ? t('Drag to save the position for the event date. A blank date updates the latest keyframe.') : t('Recording is off. Drag to change the editor position without changing any keyframe.')}
             </p>
             <div className="space-y-1.5">
               {selWaypoint.wp.events.map((ev, idx) => (
                 <div key={idx} className="flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--panel)] px-2 py-1">
-                  <span className="w-14 flex-shrink-0 text-[10px] font-semibold text-[var(--text-2)]" title={idx === 0 ? 'Date this waypoint appears (blank = from the start)' : undefined}>{idx === 0 ? 'Appears' : `Move #${idx}`}</span>
+                  <span className="w-14 flex-shrink-0 text-[10px] font-semibold text-[var(--text-2)]" title={idx === 0 ? t('Date this waypoint appears (blank = from the start)') : undefined}>{idx === 0 ? t('Appears') : `Move #${idx}`}</span>
                   <input type="date" aria-label={`Waypoint keyframe ${idx + 1} date`} value={ev.date ?? ''}
                     className="min-w-0 flex-1 rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
                     onChange={(e) => props.onUpdateWaypointEventDate(selWaypoint!.line.id, selWaypoint!.wp.id, idx, e.target.value || null)} />
                   {selWaypoint.wp.events.length > 1 && (
-                    <button onClick={() => props.onDeleteWaypointEvent(selWaypoint!.line.id, selWaypoint!.wp.id, idx)} title="Remove this position keyframe"
+                    <button onClick={() => props.onDeleteWaypointEvent(selWaypoint!.line.id, selWaypoint!.wp.id, idx)} title={t('Remove this position keyframe')}
                       className="px-1 text-xs font-bold text-[var(--danger)]">×</button>
                   )}
                 </div>
               ))}
             </div>
-            <button onClick={() => props.onDeleteWaypoint(selWaypoint.line.id, selWaypoint.wp.id)} className="mt-2 w-full rounded-md border border-[var(--danger)] py-1.5 text-[11px] font-bold text-[var(--danger)]">Delete waypoint</button>
+            <button onClick={() => props.onDeleteWaypoint(selWaypoint.line.id, selWaypoint.wp.id)} className="mt-2 w-full rounded-md border border-[var(--danger)] py-1.5 text-[11px] font-bold text-[var(--danger)]">{t('Delete waypoint')}</button>
           </div>
         )}
 
         {/* Route diagram */}
         <div className="border-b border-[var(--border)]">
           <button onClick={() => setRouteOpen((v) => !v)} className="flex w-full items-center gap-1.5 px-3.5 py-2.5 text-xs font-bold text-[var(--text)] hover:bg-[var(--panel-2)]">
-            <span className={'inline-block text-[9px] transition-transform ' + (routeOpen ? 'rotate-90' : '')}>▶</span>Route diagram
-          </button>
+            <span className={'inline-block text-[9px] transition-transform ' + (routeOpen ? 'rotate-90' : '')}>▶</span>{t('Route diagram')}</button>
           {routeOpen && (
             <div className="max-h-64 overflow-y-auto px-3.5 pb-3">
-              {!activeLine && <div className="text-[11px] italic text-[var(--text-2)]">Select a line.</div>}
+              {!activeLine && <div className="text-[11px] italic text-[var(--text-2)]">{t('Select a line.')}</div>}
               {activeLine && activeLine.nodes.filter((n) => n.type === 'station').length === 0 && (
-                <div className="text-[11px] italic text-[var(--text-2)]">No stations on this line yet.</div>
+                <div className="text-[11px] italic text-[var(--text-2)]">{t('No stations on this line yet.')}</div>
               )}
               {activeLine && (
                 <div>
@@ -926,13 +890,13 @@ export default function Panel(props: PanelProps) {
                             )}
                           </span>
                           <span className={'text-[10px] tabular-nums ' + (d !== null ? 'text-[var(--text-2)]' : 'italic text-[var(--warning)]')}>
-                            {d !== null ? fmtDate(d) : 'no date'}
+                            {d !== null ? fmtDate(d) : t('no date')}
                           </span>
                         </button>
                       </div>
                     );
                   })}
-                  {activeLine.circular && <div className="mt-1 text-center text-[10px] text-[var(--text-2)]">⟳ circular line</div>}
+                  {activeLine.circular && <div className="mt-1 text-center text-[10px] text-[var(--text-2)]">{t('⟳ circular line')}</div>}
                   {(activeLine.retiredBranches?.length ?? 0) > 0 && (
                     <div className="mt-2 border-t border-[var(--border)] pt-1.5 text-[10px] text-[var(--text-2)]">
                       {(activeLine.retiredBranches ?? []).map((rb) => {
@@ -959,9 +923,9 @@ export default function Panel(props: PanelProps) {
 
         {/* Overview */}
         <div className="px-3.5 py-3">
-          <SectionTitle>Overview</SectionTitle>
+          <SectionTitle>{t('Overview')}</SectionTitle>
           <div className="grid grid-cols-2 gap-2 text-center">
-            {[['🚉', stationCount, 'Stations'], ['🚇', lineCount, 'Lines'], ['🛠️', moves, 'Route edits'], ['🎬', events.length, 'Timeline events']].map(([icon, val, label]) => (
+            {[['🚉', stationCount, 'Stations'], ['🚇', lineCount, t('Lines')], ['🛠️', moves, 'Route edits'], ['🎬', events.length, 'Timeline events']].map(([icon, val, label]) => (
               <div key={label as string} className="rounded-md border border-[var(--border)] bg-[var(--panel-2)] py-2">
                 <div className="text-sm">{icon}</div>
                 <div className="text-base font-bold text-[var(--text)]">{val}</div>
@@ -975,12 +939,12 @@ export default function Panel(props: PanelProps) {
       <div className="flex gap-1.5 border-t border-[var(--border)] bg-[var(--panel-2)] p-2.5">
         <button onClick={props.onAnimate} disabled={!stationCount && !events.length}
           className="flex-1 rounded-md bg-[var(--accent)] py-2 text-xs font-bold text-white disabled:opacity-40"
-          title={events.length ? 'Play or record the development animation' : 'Add stations first'}>
+          title={events.length ? t('Play or record the development animation') : t('Add stations first')}>
           🎬 Animate {events.length > 0 ? `(${events.length})` : ''}
         </button>
-        <button onClick={props.onSave} className={btnCls} title="Save to JSON">💾</button>
-        <button onClick={props.onLoad} className={btnCls} title="Load JSON">📂</button>
-        <button onClick={props.onClearAll} className={btnCls} title="Clear everything">🗑️</button>
+        <button onClick={props.onSave} className={btnCls} title={t('Save to JSON')}>💾</button>
+        <button onClick={props.onLoad} className={btnCls} title={t('Load JSON')}>📂</button>
+        <button onClick={props.onClearAll} className={btnCls} title={t('Clear everything')}>🗑️</button>
       </div>
     </div>
   );

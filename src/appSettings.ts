@@ -10,6 +10,8 @@ export type AppTheme = 'light' | 'dark' | 'system';
 
 export interface AppSettings {
   theme: AppTheme;
+  /** Interface language (the animation itself is never translated). */
+  lang: 'ru' | 'en';
   /** Open the tutorial on first start. */
   showTutorial: boolean;
   /** Keep the current scene in this browser while working. */
@@ -22,6 +24,7 @@ const KEY = 'metro.appSettings.v1';
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   theme: 'light',
+  lang: 'ru',
   showTutorial: true,
   autosave: false,
   restoreLast: false,
@@ -38,8 +41,10 @@ export function loadAppSettings(defaults: Partial<AppSettings> = {}): AppSetting
     if (!raw) return base;
     const r = JSON.parse(raw) as Record<string, unknown>;
     const theme = r.theme === 'dark' || r.theme === 'light' || r.theme === 'system' ? r.theme : base.theme;
+    const lang = r.lang === 'en' || r.lang === 'ru' ? r.lang : base.lang;
     return {
       theme,
+      lang,
       showTutorial: typeof r.showTutorial === 'boolean' ? r.showTutorial : base.showTutorial,
       autosave: typeof r.autosave === 'boolean' ? r.autosave : base.autosave,
       restoreLast: typeof r.restoreLast === 'boolean' ? r.restoreLast : base.restoreLast,
