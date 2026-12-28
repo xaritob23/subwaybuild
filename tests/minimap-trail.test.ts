@@ -5,7 +5,7 @@ import { DEFAULT_PLAYER_SETTINGS } from '../src/types';
 import { projectLL } from '../src/geo';
 import { PATH_REF_ZOOM } from '../src/playback/path';
 import { buildTimeline, evaluateTimeline, type BuiltTimeline } from '../src/playback/timeline';
-import { minimapLines, type MiniLine } from '../src/playback/render';
+import { minimapLines, type MiniLine, type MiniReveal } from '../src/playback/render';
 
 const W = 960;
 const H = 600;
@@ -32,6 +32,16 @@ const beatOn = (tl: BuiltTimeline, date: string) => {
   assert.ok(beat, `missing beat for ${date}`);
   return beat;
 };
+
+
+/** What the inset is told about the running beat: its distance clock and the per-chain slices. */
+const revealOf = (beat: { ts: number; growth: { length: number; windows: ReadonlyMap<string, { offset: number; run: number }> } | null }, sample: { growthDistance: number | null; actionProgress: number }): MiniReveal => ({
+  actionTs: beat.ts,
+  travelled: sample.growthDistance,
+  progress: sample.actionProgress,
+  total: beat.growth?.length ?? 0,
+  windows: beat.growth?.windows ?? new Map(),
+});
 
 /** Length of the mini-map trail in projected pixels at PATH_REF_ZOOM — the unit the stripe grows in. */
 const trailLength = (lines: MiniLine[]): number => {
@@ -69,9 +79,7 @@ test('the mini trail grows exactly as far as the stripe on the big map', () => {
     const sample = evaluateTimeline(tl, uMs, W, H);
     assert.equal(sample.actionTs, beat.ts, 'the beat is running');
     assert.ok(sample.growthDistance !== null, 'the tips have a distance clock');
-    const trail = minimapLines(state, sample.simT, {
-      actionTs: beat.ts, travelled: sample.growthDistance, progress: sample.actionProgress,
-    });
+    const trail = minimapLines(state, sample.simT, revealOf(beat, sample));
     const length = trailLength(trail);
     // Track that was already there plus what the stripe has covered, cut off at the line's end.
     const expected = Math.min(full, before + sample.growthDistance!);
@@ -93,9 +101,7 @@ test('the mini trail never runs ahead of the stripe toward the far end', () => {
   const full = Math.hypot(end.x - start.x, end.y - start.y);
 
   const sample = evaluateTimeline(tl, beat.holdStartMs + (beat.holdEndMs - beat.holdStartMs) * 0.2, W, H);
-  const trail = minimapLines(state, sample.simT, {
-    actionTs: beat.ts, travelled: sample.growthDistance, progress: sample.actionProgress,
-  });
+  const trail = minimapLines(state, sample.simT, revealOf(beat, sample));
   const reach = trailReach(trail, A.latlng);
   assert.ok(reach < full * 0.55, `the trail stops at ${(reach / full).toFixed(2)} of the line, not at the end`);
 });
@@ -105,9 +111,7 @@ test('a brand-new first section grows from its start, like the big map', () => {
   const tl = timeline(state);
   const beat = tl.beats[0];
   const sample = evaluateTimeline(tl, beat.holdStartMs + (beat.holdEndMs - beat.holdStartMs) * 0.4, W, H);
-  const trail = minimapLines(state, sample.simT, {
-    actionTs: beat.ts, travelled: sample.growthDistance, progress: sample.actionProgress,
-  });
+  const trail = minimapLines(state, sample.simT, revealOf(beat, sample));
   assert.ok(sample.growthDistance !== null);
   assert.ok(Math.abs(trailLength(trail) - sample.growthDistance!) < 0.5, 'only the travelled part is drawn');
 });
@@ -120,8 +124,6 @@ test('a station opening in the middle of a finished line shows no half-drawn tra
   const beat = beatOn(tl, '1960-01-01');
   const done = trailLength(minimapLines(state, beat.ts));
   const sample = evaluateTimeline(tl, beat.holdStartMs + (beat.holdEndMs - beat.holdStartMs) * 0.3, W, H);
-  const trail = trailLength(minimapLines(state, sample.simT, {
-    actionTs: beat.ts, travelled: sample.growthDistance, progress: sample.actionProgress,
-  }));
+  const trail = trailLength(minimapLines(state, sample.simT, revealOf(beat, sample)));
   assert.ok(Math.abs(trail - done) < 0.5, 'the whole line is on the mini map before the new station pops');
 });
