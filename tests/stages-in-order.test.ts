@@ -132,7 +132,7 @@ test('the queued lines are not drawn in the inset before their turn', () => {
   assert.ok(trailLength(running, SECOND) > trailLength(queue, SECOND) + 5, 'the second line grows on its own turn');
 });
 
-test('each event of a stage plays like a stage of its own, and the camera cuts to the next one', () => {
+test('each event of a stage plays like a stage of its own, and the camera glides to the next one', () => {
   // L1 gets a short extension, L2 a long one: as separate stages they would be framed differently.
   const Short = station('S', 55.7005, 37.5750, '1960-01-01');
   const Long1 = station('M', 55.740, 37.990, '1960-01-01');
@@ -162,16 +162,28 @@ test('each event of a stage plays like a stage of its own, and the camera cuts t
   assert.ok(Math.abs(at(shortTurn.growthMs * 0.5).lat - 55.700) < 0.02, 'the short extension is watched on its own area');
   assert.ok(Math.abs(at(longTurn.timeStart + longTurn.growthMs * 0.5).lat - 55.740) < 0.02, 'the long extension is watched on its own area');
 
-  // A cut, not a flight: right after the boundary the camera is already on the next event's tip.
-  const cut = toPx(at(longTurn.timeStart + 1));
-  const head = longTurn.follow.path.points[0];
-  assert.ok(Math.hypot(cut.x - head.x, cut.y - head.y) < 3, 'the camera is already at the next event');
-  assert.equal(at(longTurn.timeStart + 1).zoom, longTurn.follow.zoom);
+  // The camera rests on the event that just finished, then glides to where the next one starts.
+  const restStart = shortTurn.timeStart + shortTurn.growthMs;
+  const tipEnd = toPx(at(restStart + 50));
+  const nextHead = toPx(at(longTurn.timeStart));
+  const half = toPx(at((restStart + longTurn.timeStart) / 2));
+  const between = Math.hypot(tipEnd.x - nextHead.x, tipEnd.y - nextHead.y);
+  assert.ok(between > 20, 'the two events are far enough apart for the glide to matter');
+  assert.ok(Math.hypot(half.x - tipEnd.x, half.y - tipEnd.y) > 2, 'the camera is on its way');
+  assert.ok(Math.hypot(half.x - nextHead.x, half.y - nextHead.y) > 2, 'and has not arrived yet');
 
-  // The pause between two events belongs to the one that just finished: the camera rests on it.
-  const beforePause = toPx(at(shortTurn.timeStart + shortTurn.growthMs - 5));
-  const inPause = toPx(at(shortTurn.timeStart + shortTurn.growthMs + 600));
-  assert.ok(Math.hypot(inPause.x - beforePause.x, inPause.y - beforePause.y) < 5, 'the camera rests during the pause');
+  // No sharp transitions anywhere in the stage: frame by frame the camera moves like a camera.
+  let worst = 0;
+  let prev = at(0);
+  for (let ms = 16; ms <= beat.actionMs; ms += 16) {
+    const now = at(ms);
+    const a = projectLL([prev.lat, prev.lng], PATH_REF_ZOOM);
+    const b = projectLL([now.lat, now.lng], PATH_REF_ZOOM);
+    const scale = Math.pow(2, (prev.zoom + now.zoom) / 2 - PATH_REF_ZOOM);
+    worst = Math.max(worst, Math.hypot(b.x - a.x, b.y - a.y) * scale);
+    prev = now;
+  }
+  assert.ok(worst < 70, `the camera never jumps (worst step ${worst.toFixed(1)} px)`);
 });
 
 test('a line closed as a whole leaves the legend and comes back when it reopens', () => {
