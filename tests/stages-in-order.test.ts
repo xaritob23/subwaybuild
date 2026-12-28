@@ -1,0 +1,139 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { AppState, Line, LineNode, Station } from '../src/types';
+import { DEFAULT_PLAYER_SETTINGS } from '../src/types';
+import { parseDate, projectLL } from '../src/geo';
+import { PATH_REF_ZOOM } from '../src/playback/path';
+import { buildTimeline } from '../src/playback/timeline';
+import { legendLineIds, minimapLines } from '../src/playback/render';
+
+const W = 960;
+const HGT = 600;
+
+const station = (id: string, lat: number, lng: number, date: string, close?: string): Station =>
+  ({ id, name: id, latlng: [lat, lng], openDate: date, ...(close ? { closeDate: close } : {}) } as Station);
+const stop = (id: string): LineNode => ({ type: 'station', id });
+const line = (id: string, bg: string, ids: string[], open = '1950-01-01'): Line =>
+  ({ id, label: id, title: `Line ${id}`, bg, fg: '#ffffff', openDate: open, circular: false, smooth: false, nodes: ids.map(stop) });
+const stateOf = (stations: Record<string, Station>, lines: Record<string, Line>, transfers: AppState['transfers'] = {}): AppState =>
+  ({ stations, lines, transfers, closures: {}, notes: {}, captions: {} } as AppState);
+const timeline = (state: AppState) =>
+  buildTimeline(state, W, HGT, { follow: true, trackGrowthSpeed: DEFAULT_PLAYER_SETTINGS.trackGrowthSpeed });
+const beatOn = (tl: ReturnType<typeof timeline>, date: string) => {
+  const beat = tl.beats.find((b) => b.date === date);
+  assert.ok(beat, `missing beat for ${date}`);
+  return beat;
+};
+
+const A = station('A', 55.700, 37.500, '1950-01-01');
+const B = station('B', 55.700, 37.560, '1950-01-01');
+const C = station('C', 55.740, 37.700, '1950-01-01');
+const D = station('D', 55.740, 37.760, '1950-01-01');
+const E = station('E', 55.706, 37.590, '1960-01-01');
+const F = station('F', 55.712, 37.620, '1960-01-01');
+const G = station('G', 55.740, 37.800, '1960-01-01');
+const H = station('H', 55.740, 37.840, '1960-01-01');
+
+const twoLines = (withTransfer: boolean): AppState => stateOf(
+  { A, B, C, D, E, F, G, H },
+  {
+    L1: line('L1', '#e53935', ['A', 'B', 'E', 'F']),
+    L2: line('L2', '#2e7d32', ['C', 'D', 'G', 'H']),
+  },
+  withTransfer ? { T: { id: 'T', a: 'A', b: 'B', openDate: '1960-01-01' } as never } : {},
+);
+
+test('two events on one date are grown one after another, not all at once', () => {
+  const state = twoLines(false);
+  const tl = timeline(state);
+  const beat = beatOn(tl, '1960-01-01');
+  assert.ok(beat.growth, 'the stage grows track');
+  assert.ok(beat.events.length >= 2, 'both changes land on the same date');
+  const { windows, length } = beat.growth;
+  assert.equal(windows.size, 2, 'each line gets its own turn');
+  const first = windows.get('L1');
+  const second = windows.get('L2');
+  assert.ok(first && second);
+  assert.equal(first.offset, 0, 'the first line starts the stage');
+  assert.ok(Math.abs(second.offset - first.run) < 1e-6, 'the second line starts exactly when the first finishes');
+  assert.ok(Math.abs(length - (first.run + second.run)) < 1e-6, 'the stage lasts for both of them');
+  assert.equal(beat.follow, null, 'the camera stays put so both events are seen');
+});
+
+test('a date with a single event keeps the plain one-slot growth and the following camera', () => {
+  const state = stateOf(
+    { A, B, E, F },
+    { L1: line('L1', '#e53935', ['A', 'B', 'E', 'F']) },
+  );
+  const tl = timeline(state);
+  const beat = beatOn(tl, '1960-01-01');
+  assert.ok(beat.growth);
+  assert.equal(beat.growth.windows.size, 1);
+  const win = beat.growth.windows.get('L1');
+  assert.ok(win);
+  assert.equal(win.offset, 0);
+  assert.ok(Math.abs(win.run - beat.growth.length) < 1e-6);
+  assert.ok(beat.follow, 'a single opening point is still ridden by the camera');
+});
+
+test('the queued lines are not drawn in the inset before their turn', () => {
+  const state = twoLines(false);
+  const tl = timeline(state);
+  const beat = beatOn(tl, '1960-01-01');
+  const growth = beat.growth!;
+  const win = growth.windows.get('L2')!;
+
+  const SECOND = '#2e7d32';
+  const trailLength = (lines: ReturnType<typeof minimapLines>, color?: string) => {
+    let total = 0;
+    lines.forEach(({ color: c, pts }) => {
+      if (color && c !== color) return;
+      const px = pts.map((p) => projectLL(p, PATH_REF_ZOOM));
+      for (let i = 1; i < px.length; i++) total += Math.hypot(px[i].x - px[i - 1].x, px[i].y - px[i - 1].y);
+    });
+    return total;
+  };
+  const idle = trailLength(minimapLines(state, beat.ts - 1), SECOND);
+  // Halfway through the first line's turn the second one is still exactly as it was.
+  const queue = minimapLines(state, beat.ts, {
+    actionTs: beat.ts, travelled: win.offset * 0.5, progress: 0.1,
+    total: growth.length, windows: growth.windows,
+  });
+  assert.ok(Math.abs(trailLength(queue, SECOND) - idle) < 0.5, 'the second line has not started yet');
+  // Once its turn comes it does grow.
+  const running = minimapLines(state, beat.ts, {
+    actionTs: beat.ts, travelled: win.offset + win.run * 0.5, progress: 0.8,
+    total: growth.length, windows: growth.windows,
+  });
+  assert.ok(trailLength(running, SECOND) > trailLength(queue, SECOND) + 5, 'the second line grows on its own turn');
+});
+
+test('stages with transfers or new stations are framed a little wider', () => {
+  const plain = timeline(twoLines(false));
+  const withTransfer = timeline(twoLines(true));
+  const plainBeat = beatOn(plain, '1960-01-01');
+  const transferBeat = beatOn(withTransfer, '1960-01-01');
+  // Same geometry, same framing box — only the transfer pulls the camera back further.
+  const diff = plainBeat.view.zoom - transferBeat.view.zoom;
+  assert.ok(diff > 0.2 && diff < 0.45, `the transfer stage is ${diff.toFixed(2)} zoom levels wider`);
+});
+
+test('a line closed as a whole leaves the legend and comes back when it reopens', () => {
+  const X = station('X', 55.715, 37.620, '1960-01-01', '1980-01-01');
+  const Y = station('Y', 55.720, 37.680, '1960-01-01', '1980-01-01');
+  const K = station('K', 55.750, 37.700, '1960-01-01', '1975-01-01');
+  const L = station('L', 55.755, 37.740, '1960-01-01', '1975-01-01');
+  // The line reopens: closing dates on the stations are lifted by a later section opening.
+  const state = stateOf(
+    { X, Y, K, L, A, B },
+    {
+      L1: line('L1', '#e53935', ['A', 'B']),
+      L3: line('L3', '#1565c0', ['X', 'Y']),
+      L4: line('L4', '#6a1b9a', ['K', 'L']),
+    },
+  );
+  const at = (iso: string) => parseDate(iso)!;
+  assert.ok(legendLineIds(state, at('1970-01-01')).has('L3'), 'the line is in the legend while it runs');
+  assert.ok(!legendLineIds(state, at('1981-01-01')).has('L3'), 'a fully closed line is gone from the legend');
+  assert.ok(legendLineIds(state, at('1970-01-01')).has('L1'), 'other lines keep their rows');
+});

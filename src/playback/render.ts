@@ -2,7 +2,7 @@ import type { AppState, Corner, DesignFont, DesignSettings, LatLng, Line, LineDr
 import { DEFAULT_DESIGN_SETTINGS } from '../types';
 import {
   allPoints, boundsCenter, boundsOfPoints, catmullRom, closureActiveAt, fitZoom, interchangeStartedAt,
-  lineClosureState, lineIdentityAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
+  lineClosureState, lineIdentityAt, lineLinksAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
   stationClosureOpacity, stationEffectiveDate, stationNameAt, stationPositionAt,
   stationRelocatedAt, stationRenamedAt, stationTrackAngle, stationVanishedAt, stationVisibleAt,
   stopStartedAt, lineStyleAt, retiredTracesAt, transferClosedAt, transferEffectiveDate,
@@ -490,6 +490,8 @@ interface MiniPiece {
   hi: number;
   /** Range that was already on the map before the beat (null = the run is fully grown). */
   old: { from: number; to: number; span: number } | null;
+  /** This chain's slice of the stage's travel, when a date plays several events in turn. */
+  win: { offset: number; run: number } | null;
 }
 /** What the inset should reveal: the network as of the running beat, plus the living trail. */
 export interface MiniReveal {
@@ -498,6 +500,9 @@ export interface MiniReveal {
   /** Distance travelled by the tips, in projected px at PATH_REF_ZOOM (null = fall back to progress). */
   travelled: number | null;
   progress: number;
+  /** The stage's whole run and the per-chain slices of it (see `TimelineBeat.growth`). */
+  total: number;
+  windows: ReadonlyMap<string, { offset: number; run: number }>;
 }
 const miniCache = new WeakMap<AppState, Map<string, MiniPiece[]>>();
 
@@ -547,7 +552,7 @@ function buildMiniPieces(state: AppState, t: number, reveal: MiniReveal | null):
         const lo = dist[Math.min(v0, v1)];
         const hi = dist[Math.max(v0, v1)];
         if (hi - lo < 1e-6) return;
-        out.push({ color: line.bg, pts: track.fullPath, dist, lo, hi, old });
+        out.push({ color: line.bg, pts: track.fullPath, dist, lo, hi, old, win: reveal?.windows.get(track.key) ?? null });
       });
     });
   });
@@ -558,12 +563,16 @@ function buildMiniPieces(state: AppState, t: number, reveal: MiniReveal | null):
 function miniLinesAt(pieces: MiniPiece[], reveal: MiniReveal | null): MiniLine[] {
   const out: MiniLine[] = [];
   const progress = reveal ? Math.max(0, Math.min(1, reveal.progress)) : 1;
+  const stageTravelled = reveal ? reveal.travelled ?? reveal.total * progress : 0;
   pieces.forEach((piece) => {
     let from = piece.lo;
     let to = piece.hi;
     if (reveal && piece.old) {
-      // Both tips of the opening run travel the same distance, exactly like the stripe.
-      const travelled = reveal.travelled ?? piece.old.span * progress;
+      // Both tips of the opening run travel the same distance, exactly like the stripe — and a
+      // chain that is queued behind another event of the same date only starts when its turn comes.
+      const travelled = piece.win
+        ? Math.max(0, Math.min(piece.win.run, stageTravelled - piece.win.offset))
+        : stageTravelled;
       from = Math.max(from, piece.old.from - travelled);
       to = Math.min(to, piece.old.to + travelled);
     }
@@ -572,6 +581,41 @@ function miniLinesAt(pieces: MiniPiece[], reveal: MiniReveal | null): MiniLine[]
     if (pts.length >= 2) out.push({ color: piece.color, pts });
   });
   return out;
+}
+
+/** Lines that belong in the legend at `t`: they still have track in service. */
+const legendPresenceCache = new WeakMap<AppState, Map<string, Set<string>>>();
+export function legendLineIds(state: AppState, t: number): Set<string> {
+  let perState = legendPresenceCache.get(state);
+  if (!perState) {
+    perState = new Map();
+    legendPresenceCache.set(state, perState);
+  }
+  const key = String(t);
+  const hit = perState.get(key);
+  if (hit) return hit;
+  const out = new Set<string>();
+  Object.values(state.lines).forEach((base) => {
+    const line = styledLineAt(base, t);
+    if (lineClosureState(line, state, t).wholeLineVanished) return;
+    // "Closed as a whole" is what the legend calls a row without open track: its grey trace
+    // may still be on the map, but the line itself is gone from the list.
+    if (lineLinksAt(line, state, t).some((link) => !link.closed)) out.add(base.id);
+  });
+  perState.set(key, out);
+  if (perState.size > 16) {
+    const oldest = perState.keys().next().value;
+    if (oldest !== undefined) perState.delete(oldest);
+  }
+  return out;
+}
+
+/** Vertical travel of one legend row while lines appear or disappear on the current beat. */
+export interface LegendRowMotion {
+  /** Offset from the settled position, in rows (negative = drawn higher). */
+  offsetRows: number;
+  /** Rows above this one hide it — the row slides out from underneath its upper neighbour. */
+  covered: boolean;
 }
 
 /**
@@ -873,9 +917,16 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
           growth?.distancesByLine.get(track.key) ?? measurePath(projected).distances : null;
         const startDistance = distances?.[oldStart] ?? 0;
         const endDistance = distances?.[oldEnd] ?? 0;
-        const longest = growth?.length ?? Math.max(startDistance, (distances?.[maxVert] ?? 0) - endDistance);
+        // The stage's whole run, end to end — and this chain's own slice of it. A date with
+        // several events queues their chains up, so they grow one after another.
+        const win = growth?.windows.get(track.key);
+        const ownRun = win?.run ?? Math.max(startDistance, (distances?.[maxVert] ?? 0) - endDistance);
+        const longest = growth?.length ?? ownRun;
         if (distances) {
-          const travelled = o.growthDistance ?? actionProgress * longest;
+          const stageTravelled = o.growthDistance ?? actionProgress * longest;
+          const travelled = win
+            ? Math.max(0, Math.min(ownRun, stageTravelled - win.offset))
+            : stageTravelled;
           // Both ends advance by the same distance; a shorter run simply finishes sooner.
           drawFrom = travelled > 0 ? vertexAtDistance(distances, startDistance - travelled) : oldStart;
           drawTo = travelled > 0 ? vertexAtDistance(distances, endDistance + travelled) : oldEnd;
@@ -891,8 +942,11 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
           let rel = idx - origin;
           if (closedLoop) { const n = subNodes.length; rel = ((rel % n) + n) % n; }
           const v = rel * stepMul;
-          const at = distances && longest > 0 ? Math.min(1,
-            Math.max(0, startDistance - (distances[v] ?? 0), (distances[v] ?? 0) - endDistance) / longest) : 0;
+          // Arrival is measured on the stage's clock: distance still to cover before this chain's
+          // stripe reaches the platform, plus everything the earlier events of the date took.
+          const at = distances && longest > 0 ? Math.min(1, Math.max(0,
+            (win?.offset ?? 0) + Math.max(0, startDistance - (distances[v] ?? 0), (distances[v] ?? 0) - endDistance),
+          ) / longest) : 0;
           if (!wasServed) {
             const prevNew = newServiceReach.get(sid);
             if (prevNew === undefined || at > prevNew) newServiceReach.set(sid, at);
@@ -1589,7 +1643,10 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
   }
 
   // ---- 8c. Line legend (plain / card / discs) ----
-  if (o.showLegend && legendRows.length) {
+  // A line that is closed as a whole leaves the legend on its closing beat (its grey trace stays
+  // on the map) and comes back when it reopens; both moves are animated below.
+  const liveRows = legendRows.filter((row) => !row.lineClosed);
+  if (o.showLegend && liveRows.length) {
     const scale = clampNum(design.legendScale, 0.4, 2.5);
     const titlePx = Math.max(8, Math.round(HU * 0.0175 * scale));
     const namePx = Math.max(8, Math.round(HU * 0.0185 * scale));
@@ -1598,7 +1655,7 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     const discR = style === 'discs'
       ? Math.max(3, Math.min(rowH * 0.46, HU * 0.0118 * scale))
       : Math.max(3, Math.min(rowH * 0.44, HU * 0.0082 * scale));
-    const entries = legendRows.map((row) => {
+    const entries = liveRows.map((row) => {
       const id = lineIdentityAt(row.line, simT);
       return {
         label: row.lineClosed ? CLOSED_GREY : row.line.bg,
@@ -1609,6 +1666,58 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
         counts: row.lineClosed ? 'closed' : `${row.openCount} st.`,
       };
     });
+    // ---- Rows that appear or close travel exactly one row, out of / into the row above ----
+    // A line that opens on this beat drives its row out from under its upper neighbour, and a
+    // line that closes backs it up under that neighbour again; rows further down move with it.
+    const nowIds = liveRows.map((row) => row.line.id);
+    const nowSet = new Set(nowIds);
+    const beforeIds = actionTs !== null
+      ? Object.values(state.lines).map((line) => line.id).filter((id) => legendLineIds(state, actionTs - 1).has(id))
+      : nowIds.slice();
+    const beforeSet = new Set(beforeIds);
+    const appearIds = actionTs !== null ? nowIds.filter((id) => !beforeSet.has(id)) : [];
+    const vanishIds = actionTs !== null ? beforeIds.filter((id) => !nowSet.has(id)) : [];
+    const stageTravelled = growth ? (o.growthDistance ?? actionProgress * growth.length) : 0;
+    /** Travel of one line's own stripe on this beat, 0..1 (1 = not being built right now). */
+    const travelOf = (lineId: string): number => {
+      if (actionTs === null) return 1;
+      const win = growth?.windows.get(lineId);
+      const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+      if (win) return clamp01((stageTravelled - win.offset) / Math.max(1e-6, win.run));
+      if (growth && growth.length > 0) return clamp01(stageTravelled / growth.length);
+      return clamp01(o.eventProgress ?? o.actionProgress);
+    };
+    type LegendEntry = (typeof entries)[number];
+    const drawRows: { entry: LegendEntry; slot: number; motion: LegendRowMotion }[] = [];
+    const motionOf = (lineId: string, slot: number, vanishing: boolean): LegendRowMotion => {
+      const travel = easeOutCubic(travelOf(lineId));
+      if (vanishing) return { offsetRows: -travel, covered: true };
+      if (appearIds.includes(lineId)) return { offsetRows: -(1 - travel), covered: true };
+      let rows = 0;
+      appearIds.forEach((id) => { if (nowIds.indexOf(id) < slot) rows -= 1 - easeOutCubic(travelOf(id)); });
+      // A row that leaves gives its slot to the next line, so everything from that slot down
+      // starts one row lower and rises into place.
+      vanishIds.forEach((id) => { if (beforeIds.indexOf(id) <= slot) rows += 1 - easeOutCubic(travelOf(id)); });
+      return { offsetRows: rows, covered: false };
+    };
+    entries.forEach((entry, i) => {
+      drawRows.push({ entry, slot: i, motion: motionOf(nowIds[i], i, false) });
+    });
+    vanishIds.forEach((id) => {
+      const base = state.lines[id];
+      if (!base) return;
+      const ident = lineIdentityAt(base, simT);
+      drawRows.push({
+        slot: beforeIds.indexOf(id),
+        motion: motionOf(id, beforeIds.indexOf(id), true),
+        entry: {
+          label: CLOSED_GREY, fg: base.fg, name: ident.displayName, badge: ident.label,
+          closed: true, counts: 'closed',
+        },
+      });
+    });
+    // Bottom-up, so an upper row always paints over the one sliding out from under it.
+    drawRows.sort((a, b) => b.slot - a.slot);
     const titleText = design.legendTitle.trim();
     const pad = Math.round(namePx * 0.75);
     const itemGap = Math.round(namePx * 0.55);
@@ -1642,7 +1751,12 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
       itemW = discCol + nameColW + countW;
       width = cols * itemW + (cols - 1) * itemGap + cardPad * 2;
     }
-    const height = titleH + perCol * rowH + cardPad * 2;
+    // The card changes height in step with the row sliding in or out, so the box never jumps a
+    // whole row at the moment the list changes.
+    const rowsBefore = beforeIds.length ? Math.ceil(beforeIds.length / cols) : perCol;
+    const transitionTravel = !appearIds.length && !vanishIds.length ? 1
+      : Math.max(1e-6, ...[...appearIds, ...vanishIds].map((id) => easeOutCubic(travelOf(id))));
+    const height = titleH + (rowsBefore + (perCol - rowsBefore) * transitionTravel) * rowH + cardPad * 2;
     const rect = reserve(design.legendAnchor, width, height);
     const drawCard = style === 'card';
     const haloW = design.nameHalo > 0 ? Math.max(1.5, namePx * 0.26) : 0;
@@ -1662,12 +1776,19 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
         haloWidth: drawCard ? 0 : haloW,
       });
     }
-    entries.forEach((entry, i) => {
-      const col = Math.floor(i / perCol);
-      const row = i - col * perCol;
+    drawRows.forEach(({ entry, slot, motion }) => {
+      const col = Math.floor(slot / perCol);
+      const row = slot - col * perCol;
       const cx = rect.x + cardPad + col * (itemW + itemGap);
-      const cy = rect.y + cardPad + titleH + row * rowH + rowH / 2;
+      const rowTop = rect.y + cardPad + titleH + row * rowH;
+      const cy = rowTop + rowH / 2 + motion.offsetRows * rowH;
       ctx.save();
+      if (motion.covered) {
+        // Hidden behind the row above until it clears that row's bottom edge.
+        ctx.beginPath();
+        ctx.rect(rect.x - 6, rowTop, rect.w + 12, rect.y + rect.h + 6 - rowTop);
+        ctx.clip();
+      }
       ctx.globalAlpha = entry.closed ? 0.6 : 1;
       ctx.beginPath();
       ctx.arc(cx + discR, cy, discR, 0, Math.PI * 2);
@@ -1788,7 +1909,10 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     ctx.clip();
     const b = boundsOfPoints(allPoints(state));
     const reveal: MiniReveal | null = actionTs !== null && actionProgress < 1
-      ? { actionTs, travelled: o.growthDistance, progress: actionProgress }
+      ? {
+        actionTs, travelled: o.growthDistance, progress: actionProgress,
+        total: growth?.length ?? 0, windows: growth?.windows ?? new Map(),
+      }
       : null;
     const mini = minimapLines(state, simT, reveal);
     if (b) {

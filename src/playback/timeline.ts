@@ -22,12 +22,17 @@ export interface FollowTrack {
 }
 
 interface TrackGrowth {
-  /** Distances in projected pixels at PATH_REF_ZOOM. */
+  /** Distances in projected pixels at PATH_REF_ZOOM — the whole run of the stage, end to end. */
   length: number;
   distancePerMs: number;
   distancesByLine: ReadonlyMap<string, readonly number[]>;
+  /**
+   * When a date carries several events, their track grows one after another instead of all at
+   * once: each chain gets its own slice of the travelled distance. One slot = the plain, single
+   * opening (offset 0, run = the whole length).
+   */
+  windows: ReadonlyMap<string, { offset: number; run: number }>;
 }
-
 export interface TimelineBeat {
   id: string;
   index: number;
@@ -203,32 +208,74 @@ function flyDurationMs(from: View, to: View): number {
 
 function planGrowth(
   state: AppState, ts: number, view: View, overview: View, w: number, h: number, speed: number, follow: boolean,
-  durationMs?: number | null,
+  durationMs: number | null | undefined, events: MapEvent[], zoomOut: number,
 ) {
+  const tracks = growthTracksAt(state, ts);
+  /**
+   * Events of one date play one after another: the chain that belongs to the earliest event
+   * listed grows first, then the next one, and so on. A date with a single change keeps the
+   * old behaviour exactly (one slot, offset 0).
+   */
+  const slotOf = (key: string) => {
+    const lineId = key.includes('#') ? key.slice(0, key.indexOf('#')) : key;
+    const index = events.findIndex((e) => e.lineId === lineId);
+    return index === -1 ? events.length : index;
+  };
+  const ordered = tracks
+    .map((track, index) => ({ track, index, slot: slotOf(track.lineId) }))
+    .sort((a, b) => a.slot - b.slot || a.index - b.index)
+    .map((item) => item.track);
+
   const distancesByLine = new Map<string, readonly number[]>();
+  const windows = new Map<string, { offset: number; run: number }>();
   let longestPoints: PathPoint[] = [];
-  let length = 0;
-  for (const { lineId, path, oldStart, oldEnd } of growthTracksAt(state, ts)) {
-    distancesByLine.set(lineId, path.distances);
-    const tailLength = path.length - path.distances[oldEnd];
-    const headLength = path.distances[oldStart];
-    if (tailLength > length) {
-      length = tailLength;
-      longestPoints = path.points.slice(oldEnd);
-    }
-    if (headLength > length) {
-      length = headLength;
-      longestPoints = path.points.slice(0, oldStart + 1).reverse();
-    }
-  }
+  let longestRun = 0;
   // Closing track runs back toward the open section, reopening track grows away from it —
-  // the same constant pace as an opening, so the two read as mirror images.
+  // the same constant pace as an opening, so the two read as mirror images. Closures travel
+  // first, before the openings of the same date queue up behind them.
+  let closureRun = 0;
   for (const run of closureRunsAt(state, ts)) {
-    if (run.length > length) {
-      length = run.length;
+    if (run.length > closureRun) {
+      closureRun = run.length;
       longestPoints = run.points;
     }
   }
+  longestRun = closureRun;
+  let cursor = closureRun;
+  let slotCount = 0;
+  // Chains that belong to the same event (a line cut in two, say) grow together in one turn.
+  let turn: typeof ordered = [];
+  let turnSlot = Number.NaN;
+  const runTurn = () => {
+    if (!turn.length) return;
+    const offset = cursor;
+    let turnRun = 0;
+    turn.forEach(({ lineId, path, oldStart, oldEnd }) => {
+      const run = Math.max(path.length - path.distances[oldEnd], path.distances[oldStart], 1e-3);
+      windows.set(lineId, { offset, run });
+      turnRun = Math.max(turnRun, run);
+    });
+    cursor += turnRun;
+    slotCount++;
+    turn = [];
+  };
+  for (const track of ordered) {
+    const { lineId, path, oldStart, oldEnd } = track;
+    distancesByLine.set(lineId, path.distances);
+    const tailLength = path.length - path.distances[oldEnd];
+    const headLength = path.distances[oldStart];
+    const run = Math.max(tailLength, headLength, 1e-3);
+    if (run > longestRun) {
+      longestRun = run;
+      longestPoints = tailLength >= headLength ? path.points.slice(oldEnd) : path.points.slice(0, oldStart + 1).reverse();
+    }
+    const slot = slotOf(lineId);
+    if (turn.length && slot !== turnSlot) runTurn();
+    turnSlot = slot;
+    turn.push(track);
+  }
+  runTurn();
+  const length = cursor;
   if (length <= 1e-9) return null;
   const lo = Math.max(view.zoom + 0.5, overview.zoom + 1.2);
   const hi = Math.min(overview.zoom + 3.2, 16.5);
@@ -244,15 +291,20 @@ function planGrowth(
     // A stage with a time of its own may legitimately be shown wider than the framing of the
     // section (a very quick opening), so the lower bound is relaxed for it.
     const timeLo = Math.max(1.5, Math.min(lo, overview.zoom - 0.8));
-    zoom = Math.max(1.5, Math.min(Math.max(Z_REF + Math.log2((speedPx * actionMs) / length), timeLo), hi));
+    zoom = Math.max(1.5, Math.min(Math.max(Z_REF + Math.log2((speedPx * actionMs) / length), timeLo), hi) - zoomOut);
   } else {
     const wanted = Z_REF + Math.log2((Math.min(w, h) * 1.6) / length);
-    zoom = Math.max(1.5, Math.min(Math.max(wanted, lo), hi));
+    // Stages full of transfers and new stations are framed a little wider than usual, so the
+    // whole change is on screen at once; the on-screen pace is kept by the shorter action below.
+    zoom = Math.max(1.5, Math.min(Math.max(wanted, lo), hi) - zoomOut);
     actionMs = length / (speedPx / Math.pow(2, zoom - Z_REF));
   }
   const distancePerMs = length / actionMs;
-  const growth: TrackGrowth = { length, distancePerMs, distancesByLine };
-  const track: FollowTrack | null = follow ? {
+  const growth: TrackGrowth = { length, distancePerMs, distancesByLine, windows };
+  // The camera only rides a single opening point: on a stage that plays several events in turn
+  // it stays put so every one of them is actually seen.
+  const canFollow = follow && slotCount <= 1 && closureRun <= 0;
+  const track: FollowTrack | null = canFollow ? {
     path: integratePath(measurePath(longestPoints)), zoom,
     // A trailing average lags by at most half its travel window.
     smoothingMs: Math.min(FOLLOW_SMOOTH_MS, actionMs * 0.55, Math.min(w, h) * 0.32 / speedPx),
@@ -329,12 +381,18 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
     // "Note" beats (and any beat dated today) survey the whole system.
     const surveys = evs.some((e) => e.kind === 'note') || ts === todayTs;
     if (surveys) view = { ...overview };
+    // Stages about transfers or brand-new stations are framed a touch wider than the rest:
+    // the passage and the new platforms both have to fit, not just the tip of the stripe.
+    const hasTransfer = evs.some((e) => e.kind === 'transfer');
+    const hasNewStation = evs.some((e) => e.kind === 'station' || e.kind === 'line');
+    const zoomOut = surveys ? 0 : Math.min(0.55, (hasTransfer ? 0.3 : 0) + (hasNewStation ? 0.2 : 0));
+    if (!surveys && zoomOut > 0) view = { ...view, zoom: Math.max(1.5, view.zoom - zoomOut) };
     // Calculate growth independently of camera mode, including on overview/note days.
     const opensTrack = evs.some((e) => e.kind === 'station' || e.kind === 'line' || e.kind === 'transfer' || e.kind === 'close' || e.kind === 'reopen');
     const customSec = opts.eventDurations?.[String(ts)];
     const customMs = customSec && customSec > 0 ? customSec * 1000 : null;
     const plan = opensTrack
-      ? planGrowth(state, ts, view, overview, safeW, safeH, growthSpeed, Boolean(opts.follow) && !surveys, customMs)
+      ? planGrowth(state, ts, view, overview, safeW, safeH, growthSpeed, Boolean(opts.follow) && !surveys, customMs, evs, zoomOut)
       : null;
     const actionMs = plan?.actionMs ?? customMs ?? ACTION_MS;
     const summary = summarizeBeat(evs, state);
