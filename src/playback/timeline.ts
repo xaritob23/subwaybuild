@@ -595,22 +595,21 @@ function planGrowth(
   if (ride) {
     parts.forEach((part, index) => {
       const tip = part.tip;
+      if (!tip) return;
       const prev = index > 0 ? parts[index - 1] : null;
-      if (!tip) {
-        // An event that draws nothing (a passage, a rename) keeps the camera of the run it lands
-        // in, so the strip it belongs to is not interrupted by a flight out and back.
-        const next = parts[index + 1];
-        if (prev?.leg && (!next || next.tip && next.tip.plan === prev.tip?.plan && next.tip.side === prev.tip?.side)) {
-          part.leg = prev.leg;
-        }
-        return;
-      }
       const prevTip = prev?.tip;
       const continues = Boolean(
         prev?.leg && prevTip && prevTip.plan === tip.plan && prevTip.side === tip.side
         && Math.abs(prevTip.from + prevTip.run - tip.from) < 1e-6,
       );
       part.leg = continues && prev?.leg ? prev.leg : legOf([tip]);
+    });
+    // An event that draws nothing (an intermediate station, the first station of a new line, a
+    // passage, a rename) belongs to the run it sits in, so it neither stops the stripe nor makes
+    // the camera fly away and back.
+    parts.forEach((part, index) => {
+      if (part.tip) return;
+      part.leg = (index > 0 ? parts[index - 1].leg : null) ?? parts[index + 1]?.leg ?? null;
     });
     // A leg may be built from a single piece first and then extended by the next events.
     const merged = new Map<Leg, TrackPiece[]>();
@@ -630,13 +629,9 @@ function planGrowth(
     });
   }
 
-  // A drawing event runs straight on into the next one: no pause between two stations of a date.
-  // Only an event with no track of its own (a passage, a rename) needs a beat to be seen at all.
-  parts.forEach((part, index) => {
-    const next = index + 1 < parts.length ? parts[index + 1] : null;
-    const sameRun = Boolean(part.leg && next?.leg === part.leg);
-    part.restMs = part.draws ? 0 : sameRun ? 240 : 300;
-  });
+  // Nothing pauses inside a date: every event hands over to the next one in the same frame — a
+  // station appears exactly when the stripe reaches it, and the drawing carries straight on.
+  parts.forEach((part) => { part.restMs = 0; });
 
   const turnViews: GrowthTurn[] = parts.map((part) => {
     const follow = part.leg?.track ?? null;
