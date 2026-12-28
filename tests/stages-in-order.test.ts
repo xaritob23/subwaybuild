@@ -240,6 +240,36 @@ test('a run of stations on one date is drawn without a single pause, under one c
   assert.ok(Math.abs(beat.actionMs - drawnMs) < 1e-6, 'the stage is one continuous drawing, end to end');
 });
 
+test('a station that opens without new track never pauses the date', () => {
+  // M3 sits exactly between M2 and M4, so opening it adds no track at all; M5 extends the line on
+  // the same date. Neither of them may stop the drawing.
+  const M1 = station('M1', 55.700, 37.500, '1950-01-01');
+  const M2 = station('M2', 55.700, 37.560, '1950-01-01');
+  const M3 = station('M3', 55.700, 37.620, '1970-01-01');
+  const M4 = station('M4', 55.700, 37.680, '1950-01-01');
+  const M5 = station('M5', 55.700, 37.740, '1970-01-01');
+  const state = stateOf(
+    { [M1.id]: M1, [M2.id]: M2, [M3.id]: M3, [M4.id]: M4, [M5.id]: M5 },
+    { L1: line('L1', '#e53935', ['M1', 'M2', 'M3', 'M4', 'M5']) },
+  );
+  const tl = timeline(state);
+  const beat = beatOn(tl, '1970-01-01');
+  const growth = beat.growth;
+  assert.ok(growth, 'the date still extends the line');
+  const silent = growth.turns.filter((turn) => turn.run < 1e-6);
+  assert.equal(silent.length, 1, 'the intermediate station opens no track');
+  for (const turn of silent) {
+    assert.equal(turn.growthMs, 0, 'nothing to draw — so nothing to wait for');
+    assert.equal(turn.restMs, 0, 'and no pause of its own');
+  }
+  for (const turn of growth.turns) assert.equal(turn.restMs, 0, 'no event of a date holds the shot');
+  // The drawing starts the moment the stage starts, whatever else the date does.
+  const drawing = growth.turns.find((turn) => turn.growthMs > 0)!;
+  assert.equal(drawing.timeStart, 0, 'the stripe does not wait for the station to be placed');
+  const drawnMs = growth.turns.reduce((sum, turn) => sum + turn.growthMs, 0);
+  assert.ok(Math.abs(beat.actionMs - drawnMs) < 1e-6, 'the stage is only as long as its drawing');
+});
+
 test('a line closed as a whole leaves the legend and comes back when it reopens', () => {
   const X = station('X', 55.715, 37.620, '1960-01-01', '1980-01-01');
   const Y = station('Y', 55.720, 37.680, '1960-01-01', '1980-01-01');
