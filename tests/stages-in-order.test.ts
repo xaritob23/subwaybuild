@@ -4,7 +4,7 @@ import type { AppState, Line, LineNode, Station } from '../src/types';
 import { DEFAULT_PLAYER_SETTINGS } from '../src/types';
 import { parseDate, projectLL } from '../src/geo';
 import { PATH_REF_ZOOM } from '../src/playback/path';
-import { buildTimeline } from '../src/playback/timeline';
+import { buildTimeline, evaluateTimeline } from '../src/playback/timeline';
 import { legendLineIds, minimapLines } from '../src/playback/render';
 
 const W = 960;
@@ -108,14 +108,38 @@ test('the queued lines are not drawn in the inset before their turn', () => {
   assert.ok(trailLength(running, SECOND) > trailLength(queue, SECOND) + 5, 'the second line grows on its own turn');
 });
 
-test('stages with transfers or new stations are framed a little wider', () => {
-  const plain = timeline(twoLines(false));
-  const withTransfer = timeline(twoLines(true));
-  const plainBeat = beatOn(plain, '1960-01-01');
-  const transferBeat = beatOn(withTransfer, '1960-01-01');
-  // Same geometry, same framing box — only the transfer pulls the camera back further.
-  const diff = plainBeat.view.zoom - transferBeat.view.zoom;
-  assert.ok(diff > 0.2 && diff < 0.45, `the transfer stage is ${diff.toFixed(2)} zoom levels wider`);
+test('each event of a stage gets the frame it would get on its own, and the camera cuts to it', () => {
+  // L1 gets a short extension, L2 a long one: as separate stages they would be framed differently.
+  const Short = station('S', 55.7005, 37.5750, '1960-01-01');
+  const Long1 = station('M', 55.740, 37.830, '1960-01-01');
+  const Long2 = station('N', 55.740, 37.990, '1960-01-01');
+  const state = stateOf(
+    { A, B, C, D, [Short.id]: Short, [Long1.id]: Long1, [Long2.id]: Long2 },
+    {
+      L1: line('L1', '#e53935', ['A', 'B', Short.id]),
+      L2: line('L2', '#2e7d32', ['C', 'D', Long1.id, Long2.id]),
+    },
+  );
+  const tl = timeline(state);
+  const beat = beatOn(tl, '1960-01-01');
+  const growth = beat.growth!;
+  assert.equal(growth.turns.length, 2, 'one turn per event of the date');
+  const shortRun = growth.windows.get('L1')!;
+  const longRun = growth.windows.get('L2')!;
+  const turnFor = (win: { offset: number }) => growth.turns.find((t) => Math.abs(t.offset - win.offset) < 1e-6)!;
+  const shortTurn = turnFor(shortRun);
+  const longTurn = turnFor(longRun);
+  // Each turn looks at its own event, not at the middle of the whole stage.
+  assert.ok(Math.abs(shortTurn.view.lat - 55.700) < 0.01, 'the short extension is framed on its own area');
+  assert.ok(Math.abs(longTurn.view.lat - 55.740) < 0.01, 'the long extension is framed on its own area');
+  assert.ok(shortTurn.view.zoom >= longTurn.view.zoom, 'a shorter run is never framed wider than a longer one');
+
+  const at = (travelled: number) => evaluateTimeline(tl, beat.holdStartMs + travelled / growth.distancePerMs, W, HGT);
+  const inShort = at(shortRun.offset + shortRun.run * 0.5).view;
+  const inLong = at(longRun.offset + longRun.run * 0.5).view;
+  // A cut, not a flight: at any moment the view is exactly one turn's frame.
+  assert.deepEqual({ lat: inShort.lat, lng: inShort.lng, zoom: inShort.zoom }, shortTurn.view);
+  assert.deepEqual({ lat: inLong.lat, lng: inLong.lng, zoom: inLong.zoom }, longTurn.view);
 });
 
 test('a line closed as a whole leaves the legend and comes back when it reopens', () => {
