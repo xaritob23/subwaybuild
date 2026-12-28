@@ -1,7 +1,7 @@
 import { projectLL } from '../geo';
 import { labelTileUrl, noteBasemapTile, tileUrl, type BasemapProvider } from '../mapTiles';
 import type { MapDetail } from '../types';
-import type { View } from './timeline';
+import { evaluateTimeline, type BuiltTimeline, type View } from './timeline';
 
 /**
  * Basemap tile pipeline shared by the preview, the PNG snapshot and the video export.
@@ -184,30 +184,6 @@ export function tilePlan(
   return { provider, ...range, reduced, layers: provider.labelUrl ? ['base', 'labels'] : ['base'] };
 }
 
-/**
- * The single tile zoom used by a whole animation.
- *
- * The camera may still fly and zoom, but the tiles keep one scale for the entire clip: the
- * map is drawn as one image of the city that the camera flies over, so tiles never pop or
- * blur-in between zoom levels. The zoom is the sharpest one the animation asks for, lowered
- * only when the widest frame of the clip would need an unreasonable number of tiles.
- */
-export function animationTileZoom(
-  provider: BasemapProvider, views: readonly View[], w: number, h: number, detail: MapDetail = 'max',
-): number | null {
-  if (!views.length || w < 2 || h < 2) return null;
-  const zooms = views.map((v) => Math.max(1, Math.min(provider.maxZoom, v.zoom)));
-  const maxCam = Math.max(...zooms);
-  const wanted = detail === 'max' ? provider.maxZoom : detail === 'sharp' ? maxCam + 1 : Math.round(maxCam);
-  let z = Math.max(1, Math.min(provider.maxZoom, Math.round(wanted)));
-  const widest = views[zooms.indexOf(Math.min(...zooms))];
-  // The widest frame of the clip has to stay paintable, and it is the one that decides how
-  // far down the zoom may go. Lowering the zoom makes the tiles bigger, so this always ends.
-  const cap = TILE_BUDGET * 3;
-  while (z > 1 && tileFrame(widest, w, h, z).count > cap) z -= 1;
-  return z;
-}
-
 /** Every tile that this frame draws, both layers, wrapped x. Deduplicated. */
 export function planTileRefs(
   provider: BasemapProvider, view: View, w: number, h: number, detail: MapDetail = 'max',
@@ -310,4 +286,79 @@ export async function preloadTiles(
 /** Test/debug helper: how many decoded tiles are held right now. */
 export function tileCacheSize(): number {
   return tileCache.size;
+}
+
+/** A stretch of the clip painted from one tile zoom (`stageTileZooms`). */
+export interface TileZoomSpan {
+  fromMs: number;
+  toMs: number;
+  z: number;
+}
+
+/**
+ * Tile zoom per stage of the animation.
+ *
+ * One zoom for the whole clip forced a compromise that looked wrong at both ends: it had to
+ * fit the widest frame, so close-ups were painted from tiles magnified several times — the
+ * basemap turned into a couple of enormous roads and nothing else. One zoom *per step of the
+ * animation* fixes that without bringing the popping back: the scale is constant while the
+ * camera flies inside a stage, and it only steps at the cut between two events, where the
+ * camera is already moving to the next place.
+ *
+ * The zoom of a stage follows the detail the viewer actually looks at — the camera's own
+ * zoom of that event (`follow` while it travels along the track, `view` otherwise) — with a
+ * margin from `detail`: `max` = one level sharper, `sharp` = exactly that zoom, `camera` =
+ * one level wider. The stage still has to stay paintable, so the tile budget may pull it down;
+ * flights between two close events keep the closer of the two zooms, flights to or from the
+ * overview use the overview's.
+ */
+export function stageTileZooms(
+  provider: BasemapProvider, tl: BuiltTimeline, w: number, h: number, detail: MapDetail = 'max',
+): TileZoomSpan[] {
+  const spans: TileZoomSpan[] = [];
+  const beats = tl.beats;
+  if (!beats.length || w < 2 || h < 2) return spans;
+  const cap = TILE_BUDGET * 3;
+  const total = Math.max(1, tl.totalDurationMs);
+  const viewAt = (u: number): View => evaluateTimeline(tl, Math.max(0, Math.min(total, u)), w, h).view;
+  const sampleIn = (from: number, to: number, steps = 8): View[] => {
+    const out: View[] = [];
+    for (let i = 0; i <= steps; i++) out.push(viewAt(from + ((to - from) * i) / steps));
+    return out;
+  };
+  /** The zoom for one stretch of the clip: `basis` = the zoom of the thing being watched. */
+  const zoomFor = (basis: number, views: readonly View[]): number => {
+    const lo = views.reduce((a, v) => Math.min(a, v.zoom), Infinity);
+    const widest = views.find((v) => v.zoom === lo) ?? views[0];
+    const wanted = detail === 'max' ? basis + 1 : detail === 'sharp' ? basis : basis - 1;
+    let z = Math.max(1, Math.min(provider.maxZoom, Math.round(wanted)));
+    while (z > 1 && tileFrame(widest, w, h, z).count > cap) z -= 1;
+    return z;
+  };
+
+  // The opening shot frames the whole network.
+  const introZ = zoomFor(tl.overview.zoom, [tl.overview, ...sampleIn(0, beats[0].holdStartMs)]);
+  const shotZ = beats.map((b) => zoomFor(b.follow ? b.follow.zoom : b.view.zoom, sampleIn(b.holdStartMs, b.holdEndMs)));
+  // The closing shot is the overview again.
+  const outroZ = zoomFor(tl.overview.zoom, [...sampleIn(beats[beats.length - 1].holdEndMs, total), tl.overview]);
+
+  if (beats[0].holdStartMs > 0) spans.push({ fromMs: 0, toMs: beats[0].holdStartMs, z: introZ });
+  for (let i = 0; i < beats.length; i++) {
+    const from = Math.max(0, beats[i].holdStartMs);
+    const to = Math.min(total, Math.max(from + 1, beats[i].holdEndMs));
+    spans.push({ fromMs: from, toMs: to, z: shotZ[i] });
+    // The flight to the next event: keep the coarser of the two shots it joins.
+    const nextFrom = i + 1 < beats.length ? beats[i + 1].holdStartMs : total;
+    if (nextFrom > to) {
+      spans.push({ fromMs: to, toMs: nextFrom, z: Math.min(shotZ[i], i + 1 < beats.length ? shotZ[i + 1] : outroZ) });
+    }
+  }
+  return spans;
+}
+
+/** The tile zoom of the clip at `tMs` (null = let every frame choose its own detail). */
+export function tileZoomAt(spans: readonly TileZoomSpan[] | null | undefined, tMs: number): number | null {
+  if (!spans || !spans.length) return null;
+  for (const span of spans) if (tMs < span.toMs) return span.z;
+  return spans[spans.length - 1].z;
 }

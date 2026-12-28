@@ -1522,9 +1522,11 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
   // Keep the scene in this browser while the user works (File ▸ Open scene lists it).
   useEffect(() => {
     if (!appSettings.autosave) return;
+    // A song inside the project makes the payload megabytes wide, so the write is debounced
+    // a little longer — the editor must not stutter every second while a track is loaded.
     const timer = window.setTimeout(() => {
       try { autosaveScene(JSON.stringify(projectPayload())); } catch { /* quota */ }
-    }, 1200);
+    }, 2200);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [appSettings.autosave, state, settings, editorDate, dark]);

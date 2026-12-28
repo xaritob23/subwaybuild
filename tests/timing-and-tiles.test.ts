@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildTimeline, sampleViews } from '../src/playback/timeline';
-import { animationTileZoom, planTileRefs, tilePlan } from '../src/playback/tiles';
+import { buildTimeline, evaluateTimeline, sampleViews } from '../src/playback/timeline';
+import { planTileRefs, stageTileZooms, tilePlan, tileZoomAt } from '../src/playback/tiles';
 import { BASEMAPS } from '../src/mapTiles';
 import { clampEventDuration, normalizeEventDurations } from '../src/playerSettings';
 import type { AppState } from '../src/types';
@@ -69,29 +69,69 @@ test('saved times are normalized and unknown stages are ignored', () => {
   assert.equal(clampEventDuration(0.1), 0.6);
 });
 
-test('the whole animation uses one tile zoom', () => {
+test('every stage keeps one tile zoom and the plan covers the whole clip', () => {
   const tl = buildTimeline(state, W, H, { follow: true, trackGrowthSpeed: 0.5 });
-  const views = sampleViews(tl, W, H);
   const provider = BASEMAPS['esri-light'];
-  const z = animationTileZoom(provider, views, W, H, 'max');
-  assert.ok(z !== null && z >= 1 && z <= provider.maxZoom, 'a usable zoom');
-
-  // Every frame of the clip plans its tiles at that exact zoom: nothing rescales mid-flight.
-  for (const view of [views[0], views[Math.floor(views.length / 2)], views[views.length - 1]]) {
-    assert.equal(tilePlan(provider, view, W, H, 'max', z).z, z);
-    for (const ref of planTileRefs(provider, view, W, H, 'max', z)) assert.equal(ref.z, z);
+  const spans = stageTileZooms(provider, tl, W, H, 'max');
+  assert.ok(spans.length >= tl.beats.length, 'at least one span per stage');
+  assert.equal(spans[0].fromMs, 0);
+  assert.equal(spans[spans.length - 1].toMs, tl.totalDurationMs);
+  for (let i = 1; i < spans.length; i++) assert.equal(spans[i].fromMs, spans[i - 1].toMs, 'spans touch, never overlap');
+  for (const span of spans) assert.ok(span.z >= 1 && span.z <= provider.maxZoom, `usable zoom ${span.z}`);
+  // Every stage is covered by exactly one span at any moment it is on screen.
+  for (const beat of tl.beats) {
+    const z = tileZoomAt(spans, (beat.holdStartMs + beat.holdEndMs) / 2);
+    assert.ok(z !== null && z >= 1 && z <= provider.maxZoom, 'every shot has a zoom');
   }
 
-  // Same inputs, same zoom — the plan must not drift between rebuilds.
-  assert.equal(animationTileZoom(provider, sampleViews(tl, W, H), W, H, 'max'), z);
+  // Inside a stage every frame plans its tiles at that exact zoom: no rescaling mid-flight.
+  const mid = spans[Math.floor(spans.length / 2)];
+  for (const view of sampleViews(tl, W, H)) {
+    assert.equal(tilePlan(provider, view, W, H, 'max', mid.z).z, mid.z);
+    for (const ref of planTileRefs(provider, view, W, H, 'max', mid.z)) assert.equal(ref.z, mid.z);
+  }
+
+  // Same inputs, same plan — the zoom must not drift between rebuilds.
+  assert.deepEqual(stageTileZooms(provider, tl, W, H, 'max'), spans);
+  assert.equal(tileZoomAt(spans, 0), spans[0].z);
+  assert.equal(tileZoomAt(spans, tl.totalDurationMs), spans[spans.length - 1].z);
+  assert.equal(tileZoomAt(null, 0), null);
 });
 
-test('a very wide animation lowers the single zoom instead of flooding the frame', () => {
+test('the zoom follows the stage instead of the widest frame of the whole clip', () => {
+  const tl = buildTimeline(state, W, H, { follow: true, trackGrowthSpeed: 0.5 });
   const provider = BASEMAPS['esri-light'];
-  const wide = { lat: 0, lng: 0, zoom: 2 };
-  const narrow = { lat: 55.75, lng: 37.6, zoom: 15 };
-  const z = animationTileZoom(provider, [wide, narrow], W, H, 'max');
-  assert.ok(z !== null);
-  assert.ok(z < provider.maxZoom, 'the world view pulls the zoom down');
-  assert.ok(tilePlan(provider, wide, W, H, 'max', z).count < 400, 'and the widest frame stays paintable');
+  const spans = stageTileZooms(provider, tl, W, H, 'max');
+  // The base map is never blown up: at the middle of a stage the tiles are drawn at most
+  // ~1:1, so the frame shows a map instead of a couple of enormous roads.
+  for (const span of spans) {
+    const view = evaluateTimeline(tl, (span.fromMs + span.toMs) / 2, W, H).view;
+    const scale = 2 ** (view.zoom - span.z);
+    assert.ok(scale < 2.2, `tiles are not magnified beyond 2.2x (got ${scale.toFixed(2)}x at zoom ${view.zoom}, tiles ${span.z})`);
+  }
+  // A stage the camera sits closer to keeps at least as much detail as a wide one.
+  const detailAt = (uMs: number) => {
+    const span = spans.find((s) => uMs < s.toMs) ?? spans[spans.length - 1];
+    return { z: span.z, cam: evaluateTimeline(tl, uMs, W, H).view.zoom };
+  };
+  const overview = detailAt(tl.introHoldMs * 0.5);
+  const close = detailAt(tl.totalDurationMs * 0.6);
+  if (close.cam > overview.cam + 0.5) assert.ok(close.z >= overview.z, 'close-ups are not coarser than the overview');
+});
+
+test('a stage whose frame is very wide falls back to a coarser zoom instead of flooding the frame', () => {
+  const provider = BASEMAPS['esri-light'];
+  // A huge canvas at the same camera distance: the widest frame of the stage would need far
+  // too many tiles, so the stage is painted at a coarser zoom.
+  const tl = buildTimeline(state, W, H, { follow: true, trackGrowthSpeed: 0.5 });
+  const spansSmall = stageTileZooms(provider, tl, W, H, 'max');
+  const spansHuge = stageTileZooms(provider, tl, 3840, 2160, 'max');
+  assert.ok(spansHuge.length > 0, 'the big frame still gets a plan');
+  const minSmall = Math.min(...spansSmall.map((s) => s.z));
+  const minHuge = Math.min(...spansHuge.map((s) => s.z));
+  assert.ok(minHuge <= minSmall, `a bigger frame never asks for more detail (${minHuge} <= ${minSmall})`);
+  for (const span of spansHuge) {
+    const view = evaluateTimeline(tl, (span.fromMs + span.toMs) / 2, 3840, 2160).view;
+    assert.ok(tilePlan(provider, view, 3840, 2160, 'max', span.z).count <= 576 * 2, 'the frame stays paintable');
+  }
 });

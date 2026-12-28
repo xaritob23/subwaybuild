@@ -37,6 +37,26 @@ export const MUSIC_TRACKS: TrackDef[] = [
 /** Kind of UI event the player reports for sound effects. */
 export type SfxKind = 'open' | 'close' | 'reopen' | 'rename' | 'relocate' | 'transfer' | 'align' | 'shared' | 'note';
 
+/** Turns a `data:` URL into a blob URL once (base64 → Blob), without touching React state. */
+function dataUrlToObjectUrl(dataUrl: string): string | null {
+  try {
+    const comma = dataUrl.indexOf(',');
+    if (comma < 0) return null;
+    const meta = dataUrl.slice(0, comma);
+    const body = dataUrl.slice(comma + 1);
+    if (!/;base64/i.test(meta)) {
+      const text = decodeURIComponent(body);
+      return URL.createObjectURL(new Blob([text], { type: meta.slice(5).split(';')[0] || 'audio/mpeg' }));
+    }
+    const binary = atob(body);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return URL.createObjectURL(new Blob([bytes], { type: meta.slice(5).split(';')[0] || 'audio/mpeg' }));
+  } catch {
+    return null;
+  }
+}
+
 export class AudioEngine {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
@@ -53,12 +73,19 @@ export class AudioEngine {
   private _sfxVolume = 0.6;
   private _enabled = true;
   private _sfxEnabled = true;
-  // user-uploaded music (looped AudioBufferSource through the same music bus)
-  private customSource: AudioBufferSourceNode | null = null;
+  // user-uploaded music: a plain <audio> element routed through the music bus.
+  // Streaming instead of decoding the whole file into PCM keeps a 5-minute song from
+  // allocating ~50 MB of AudioBuffer and blocking the main thread — that decode spike is
+  // what made the animation stutter while a custom track was selected.
+  private customEl: HTMLAudioElement | null = null;
   private customId: string | null = null;
   private customToken = 0;
-  /** Decoded user songs, cached so playback starts instantly (no decode pause). Keyed by full track id (`custom:<id>`). */
-  private customCache = new Map<string, AudioBuffer>();
+  /**
+   * User songs prepared for streaming, keyed by `custom:<id>`. The object URL is created once
+   * from the data URL (base64 decoding a multi-megabyte string on every start would jank) and
+   * revoked when the track is removed.
+   */
+  private customCache = new Map<string, { url: string; el: HTMLAudioElement; node: MediaElementAudioSourceNode }>();
   /** Bumped by stopMusic() so a start racing with a stop aborts instead of leaking sound. */
   private musicToken = 0;
 
@@ -165,21 +192,28 @@ export class AudioEngine {
   }
 
   /**
-   * Decode a user-uploaded song (data URL) once and cache it, so the song
-   * starts instantly when playback/recording begins instead of pausing to decode.
-   * Safe to call ahead of time (e.g. when files are added or the player opens).
+   * Prepare a user-uploaded song for streaming: turn the data URL into an object URL once and
+   * attach an <audio> element to the music bus. Call it ahead of time (when files are added or
+   * the player opens) so playback starts without a hiccup.
    */
-  async prepareCustomTrack(id: string, dataUrl: string): Promise<AudioBuffer | null> {
+  prepareCustomTrack(id: string, dataUrl: string): { el: HTMLAudioElement; node: MediaElementAudioSourceNode } | null {
     const cached = this.customCache.get(id);
     if (cached) return cached;
     const ctx = this.ensureCtx();
-    if (!ctx) return null;
+    if (!ctx || !this.musicBus) return null;
     try {
-      const res = await fetch(dataUrl);
-      const buf = await res.arrayBuffer();
-      const audioBuf = await ctx.decodeAudioData(buf);
-      this.customCache.set(id, audioBuf);
-      return audioBuf;
+      const url = dataUrlToObjectUrl(dataUrl);
+      if (!url) return null;
+      const el = new Audio();
+      el.src = url;
+      el.loop = true;
+      el.preload = 'auto';
+      // Stream, never decode the whole file into memory.
+      const node = ctx.createMediaElementSource(el);
+      node.connect(this.musicBus);
+      const entry = { url, el, node };
+      this.customCache.set(id, entry);
+      return entry;
     } catch {
       return null;
     }
@@ -187,43 +221,47 @@ export class AudioEngine {
 
   /** Forget a cached song (call when the user removes the track). */
   dropCustomTrack(id: string): void {
+    const entry = this.customCache.get(id);
+    if (!entry) return;
+    if (this.customEl === entry.el) this.stopCustomSource();
+    try { entry.el.pause(); } catch { /* ignore */ }
+    try { entry.node.disconnect(); } catch { /* ignore */ }
+    try { URL.revokeObjectURL(entry.url); } catch { /* ignore */ }
     this.customCache.delete(id);
   }
 
   /** Play a user-uploaded audio file (data URL) looped through the music bus. */
   async startCustomMusic(id: string, dataUrl?: string): Promise<void> {
-    if (!this.supported || !dataUrl) return;
-    if (this.customId === id && this.customSource) return; // already playing this track
+    if (!this.supported || !(dataUrl || this.customCache.has(id))) return;
+    if (this.customId === id && this.customEl && !this.customEl.paused) return; // already playing this track
     const token = ++this.customToken;
     this.stopGenerative();
     this.stopCustomSource();
     this.customId = id;
-    // Use the pre-decoded buffer when available — otherwise decode now (one pause max, then cached).
-    const audioBuf = this.customCache.get(id) ?? await this.prepareCustomTrack(id, dataUrl);
+    const entry = this.customCache.get(id) ?? (dataUrl ? this.prepareCustomTrack(id, dataUrl) : null);
     if (token !== this.customToken || this.customId !== id) return; // superseded by a newer request
-    if (!audioBuf) { this.customId = null; return; } // undecodable file: stay silent, don't break recording
+    if (!entry) { this.customId = null; return; } // unusable file: stay silent, don't break recording
     await this.unlock();
     if (token !== this.customToken || this.customId !== id) return;
     if (!this._enabled) return;
-    this.playCustomBuffer(audioBuf);
+    this.playCustomElement(entry.el, entry.node);
   }
 
-  private playCustomBuffer(buf: AudioBuffer): void {
-    if (!this.ctx || !this.musicBus) return;
+  private playCustomElement(el: HTMLAudioElement, node: MediaElementAudioSourceNode): void {
+    if (!this.musicBus) return;
     this.stopCustomSource();
-    const src = this.ctx.createBufferSource();
-    src.buffer = buf;
-    src.loop = true;
-    src.connect(this.musicBus);
-    src.start();
-    this.customSource = src;
+    try { node.connect(this.musicBus); } catch { /* already connected */ }
+    el.currentTime = 0;
+    const p = el.play();
+    // A rejected play() (autoplay policy) must never break the animation.
+    if (p && typeof p.catch === 'function') p.catch(() => undefined);
+    this.customEl = el;
   }
 
   private stopCustomSource(): void {
-    if (this.customSource) {
-      try { this.customSource.stop(); } catch { /* already stopped */ }
-      try { this.customSource.disconnect(); } catch { /* already disconnected */ }
-      this.customSource = null;
+    if (this.customEl) {
+      try { this.customEl.pause(); } catch { /* already paused */ }
+      this.customEl = null;
     }
   }
 
