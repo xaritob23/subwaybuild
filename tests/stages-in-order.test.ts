@@ -132,8 +132,10 @@ test('the queued lines are not drawn in the inset before their turn', () => {
   assert.ok(trailLength(running, SECOND) > trailLength(queue, SECOND) + 5, 'the second line grows on its own turn');
 });
 
-test('each event of a stage plays like a stage of its own, and the camera glides to the next one', () => {
-  // L1 gets a short extension, L2 a long one: as separate stages they would be framed differently.
+test('a date on two lines is framed as a whole and never stops between its events', () => {
+  // L1 gets a short extension, L2 a long one. Two runs that are not one continuous stripe: the
+  // camera holds the whole stage (like it always did) and the drawing carries on without a beat
+  // between them — no flight, no pause, nothing that would stretch the stage.
   const Short = station('S', 55.7005, 37.5750, '1960-01-01');
   const Long1 = station('M', 55.740, 37.990, '1960-01-01');
   const state = stateOf(
@@ -147,43 +149,31 @@ test('each event of a stage plays like a stage of its own, and the camera glides
   const beat = beatOn(tl, '1960-01-01');
   const growth = beat.growth!;
   assert.equal(growth.turns.length, 2, 'one turn per event of the date');
-  const shortRun = growth.windows.get('L1')!.tail[0];
-  const longRun = growth.windows.get('L2')!.tail[0];
-  const turnFor = (win: { offset: number }) => growth.turns.find((t) => Math.abs(t.offset - win.offset) < 1e-6)!;
-  const shortTurn = turnFor(shortRun);
-  const longTurn = turnFor(longRun);
-  // Every event rides its own tip, exactly like a stage of its own.
-  assert.ok(shortTurn.follow && longTurn.follow, 'each event has its own camera along its own drawing');
-  assert.ok(shortTurn.follow.zoom >= longTurn.follow.zoom, 'a shorter run is never framed wider than a longer one');
-
-  const at = (ms: number) => evaluateTimeline(tl, beat.holdStartMs + ms, W, HGT).view;
-  const toPx = (v: { lat: number; lng: number }) => projectLL([v.lat, v.lng], PATH_REF_ZOOM);
-  // The camera follows its own event, not the middle of the whole stage.
-  assert.ok(Math.abs(at(shortTurn.growthMs * 0.5).lat - 55.700) < 0.02, 'the short extension is watched on its own area');
-  assert.ok(Math.abs(at(longTurn.timeStart + longTurn.growthMs * 0.5).lat - 55.740) < 0.02, 'the long extension is watched on its own area');
-
-  // The camera rests on the event that just finished, then glides to where the next one starts.
-  const restStart = shortTurn.timeStart + shortTurn.growthMs;
-  const tipEnd = toPx(at(restStart + 50));
-  const nextHead = toPx(at(longTurn.timeStart));
-  const half = toPx(at((restStart + longTurn.timeStart) / 2));
-  const between = Math.hypot(tipEnd.x - nextHead.x, tipEnd.y - nextHead.y);
-  assert.ok(between > 20, 'the two events are far enough apart for the glide to matter');
-  assert.ok(Math.hypot(half.x - tipEnd.x, half.y - tipEnd.y) > 2, 'the camera is on its way');
-  assert.ok(Math.hypot(half.x - nextHead.x, half.y - nextHead.y) > 2, 'and has not arrived yet');
-
-  // No sharp transitions anywhere in the stage: frame by frame the camera moves like a camera.
-  let worst = 0;
-  let prev = at(0);
-  for (let ms = 16; ms <= beat.actionMs; ms += 16) {
-    const now = at(ms);
-    const a = projectLL([prev.lat, prev.lng], PATH_REF_ZOOM);
-    const b = projectLL([now.lat, now.lng], PATH_REF_ZOOM);
-    const scale = Math.pow(2, (prev.zoom + now.zoom) / 2 - PATH_REF_ZOOM);
-    worst = Math.max(worst, Math.hypot(b.x - a.x, b.y - a.y) * scale);
-    prev = now;
+  for (const turn of growth.turns) {
+    assert.equal(turn.follow, null, 'no camera of its own: the whole stage is framed as one');
+    assert.equal(turn.restMs, 0, 'and nothing pauses');
   }
-  assert.ok(worst < 70, `the camera never jumps (worst step ${worst.toFixed(1)} px)`);
+  assert.equal(beat.follow, null);
+  // Both runs are drawn back to back: the second starts the instant the first is done.
+  assert.ok(
+    Math.abs(growth.turns[1].timeStart - (growth.turns[0].timeStart + growth.turns[0].growthMs)) < 1e-6,
+    'the stripe never stops between two runs',
+  );
+  const drawnMs = growth.turns.reduce((sum, turn) => sum + turn.growthMs, 0);
+  assert.ok(Math.abs(beat.actionMs - drawnMs) < 1e-6, 'the stage is only as long as its drawing');
+
+  // The camera holds one frame for the whole stage — the old behaviour for a date like this.
+  const at = (ms: number) => evaluateTimeline(tl, beat.holdStartMs + ms, W, HGT).view;
+  const first = at(0);
+  for (let ms = 0; ms <= beat.actionMs; ms += 32) {
+    const view = at(ms);
+    assert.ok(Math.abs(view.lat - first.lat) < 1e-9 && Math.abs(view.lng - first.lng) < 1e-9, `camera holds still at ${ms} ms`);
+    assert.equal(view.zoom, first.zoom);
+  }
+  // …and every event of the date is on that frame.
+  for (const turn of growth.turns) {
+    assert.ok(Math.abs(turn.view.lat - first.lat) < 1e-9 && Math.abs(turn.view.zoom - first.zoom) < 1e-9, 'one frame for the date');
+  }
 });
 
 test('a run of stations on one date is drawn without a single pause, under one camera', () => {
