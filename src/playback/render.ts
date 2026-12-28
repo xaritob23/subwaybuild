@@ -2,7 +2,7 @@ import type { AppState, Corner, DesignFont, DesignSettings, LatLng, Line, LineDr
 import { DEFAULT_DESIGN_SETTINGS } from '../types';
 import {
   allPoints, boundsCenter, boundsOfPoints, catmullRom, closureActiveAt, fitZoom, interchangeStartedAt,
-  lineClosureState, lineIdentityAt, lineLinksAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
+  lineClosureState, lineIdentityAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
   stationClosureOpacity, stationEffectiveDate, stationNameAt, stationPositionAt,
   stationRelocatedAt, stationRenamedAt, stationTrackAngle, stationVanishedAt, stationVisibleAt,
   stopStartedAt, lineStyleAt, retiredTracesAt, transferClosedAt, transferEffectiveDate,
@@ -474,79 +474,129 @@ function haloText(
 }
 
 /** Lightweight network geometry for the minimap inset (open track only). */
-interface MiniLine { color: string; pts: LatLng[] }
+export interface MiniLine { color: string; pts: LatLng[] }
 /**
- * What the minimap should reveal instead of just showing the end of the stage:
- * the network as it was `prevT`, plus the track that appears during the current event.
+ * One open run of a line in mini-map terms. The inset grows its trail from the very same
+ * geometry and distances the big map uses (`lineTracksAt` + `focusBeat.growth`), so the mini
+ * can never grow from another end, jump, or show track the main map has not reached yet.
  */
-interface MiniReveal { prevT: number; progress: number }
-const miniCache = new WeakMap<AppState, Map<string, MiniLine[]>>();
-const samePoint = (a: LatLng | undefined, b: LatLng | undefined): boolean =>
-  a !== undefined && b !== undefined && Math.abs(a[0] - b[0]) < 1e-7 && Math.abs(a[1] - b[1]) < 1e-7;
-/** Slice a lat/lng polyline by arc length, `f0`/`f1` in 0..1 of its total length. */
-function sliceLatLng(pts: LatLng[], f0: number, f1: number): LatLng[] {
-  if (pts.length < 2) return pts.slice();
-  const dist: number[] = [0];
-  for (let i = 1; i < pts.length; i++) {
-    dist.push(dist[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
-  }
+interface MiniPiece {
+  color: string;
+  /** Whole chain path, with `dist` being the cumulative distance of every vertex. */
+  pts: LatLng[];
+  dist: readonly number[];
+  /** Distance range of this open run inside the chain. */
+  lo: number;
+  hi: number;
+  /** Range that was already on the map before the beat (null = the run is fully grown). */
+  old: { from: number; to: number; span: number } | null;
+}
+/** What the inset should reveal: the network as of the running beat, plus the living trail. */
+export interface MiniReveal {
+  /** Date of the running beat — its already-there / still-growing spans come from `lineTracksAt`. */
+  actionTs: number;
+  /** Distance travelled by the tips, in projected px at PATH_REF_ZOOM (null = fall back to progress). */
+  travelled: number | null;
+  progress: number;
+}
+const miniCache = new WeakMap<AppState, Map<string, MiniPiece[]>>();
+
+/** Slice a lat/lng polyline by the arc-length range `[from, to]` measured in `dist`. */
+function sliceLatLngByDistance(pts: LatLng[], dist: readonly number[], from: number, to: number): LatLng[] {
+  if (pts.length < 2 || dist.length < 2) return [];
   const total = dist[dist.length - 1];
-  if (total < 1e-12) return pts.slice();
-  const lo = Math.max(0, Math.min(1, f0)) * total;
-  const hi = Math.max(0, Math.min(1, f1)) * total;
-  if (hi - lo < 1e-12) return [];
+  const hi = Math.max(0, Math.min(total, to));
+  const lo = Math.max(0, Math.min(hi, from));
+  if (hi - lo < 1e-9) return [];
   const at = (d: number): LatLng => {
-    let i = 1;
-    while (i < dist.length - 1 && dist[i] < d) i++;
-    const span = dist[i] - dist[i - 1] || 1;
-    const t = (d - dist[i - 1]) / span;
-    return [pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * t, pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * t];
+    const vertex = vertexAtDistance(dist, d);
+    const i = Math.floor(vertex);
+    const a = pts[i];
+    const b = pts[Math.min(pts.length - 1, i + 1)] ?? a;
+    const t = vertex - i;
+    return b && t ? [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t] : a;
   };
+  const v0 = vertexAtDistance(dist, lo);
+  const v1 = vertexAtDistance(dist, hi);
   const out: LatLng[] = [at(lo)];
-  for (let i = 0; i < pts.length; i++) if (dist[i] > lo && dist[i] < hi) out.push(pts[i]);
-  out.push(at(hi));
+  for (let i = Math.floor(v0) + 1; i <= Math.floor(v1); i++) out.push(pts[i]);
+  if (v1 % 1 > 1e-6) out.push(at(hi));
   return out;
 }
-function buildMiniLines(state: AppState, t: number, reveal: MiniReveal | null): MiniLine[] {
-  const out: MiniLine[] = [];
-  const progress = reveal ? Math.max(0, Math.min(1, reveal.progress)) : 1;
+
+function buildMiniPieces(state: AppState, t: number, reveal: MiniReveal | null): MiniPiece[] {
+  const out: MiniPiece[] = [];
+  const actionTs = reveal?.actionTs ?? null;
   Object.values(state.lines).forEach((base) => {
     const line = styledLineAt(base, t);
     const closures = lineClosureState(line, state, t);
     if (closures.wholeLineVanished) return;
-    // Track that already existed before this event: everything else is drawn growing in.
-    const before = reveal ? lineLinksAt(styledLineAt(base, reveal.prevT), state, reveal.prevT) : null;
-    lineLinksAt(line, state, t).forEach((link) => {
-      if (link.closed) return;
-      if (!before || progress >= 1) { out.push({ color: line.bg, pts: link.pts }); return; }
-      const isNew = !before.some((b) => samePoint(b.pts[0], link.pts[0]) && samePoint(b.pts[b.pts.length - 1], link.pts[link.pts.length - 1]));
-      if (!isNew) { out.push({ color: line.bg, pts: link.pts }); return; }
-      // Grow from the end that is already on the map, like the stripe on the main map.
-      const fromStart = before.some((b) => samePoint(b.pts[0], link.pts[0]) || samePoint(b.pts[b.pts.length - 1], link.pts[0]));
-      const pts = fromStart ? sliceLatLng(link.pts, 0, progress) : sliceLatLng(link.pts, 1 - progress, 1);
-      if (pts.length >= 2) out.push({ color: line.bg, pts });
+    lineTracksAt(line, state, t, actionTs, actionTs === null ? 1 : 0, 1).forEach((track) => {
+      if (track.fullPath.length < 2) return;
+      const dist = measurePath(projectPath(track.fullPath)).distances;
+      const total = dist[dist.length - 1] ?? 0;
+      const from = dist[Math.max(0, Math.min(dist.length - 1, Math.round(track.oldStart)))] ?? 0;
+      const to = dist[Math.max(0, Math.min(dist.length - 1, Math.round(track.oldEnd)))] ?? total;
+      const growing = actionTs !== null && (track.oldStart > 0 || track.oldEnd < track.maxVert);
+      const old = growing ? { from, to, span: Math.max(from, total - to) } : null;
+      trackSegments(track).forEach((seg) => {
+        if (seg.matchClosure !== false && closures.trackClosed(seg.a, seg.b)) return;
+        const lastIdx = dist.length - 1;
+        const v0 = Math.max(0, Math.min(lastIdx, Math.round(seg.v0)));
+        const v1 = Math.max(0, Math.min(lastIdx, Math.round(seg.v1)));
+        const lo = dist[Math.min(v0, v1)];
+        const hi = dist[Math.max(v0, v1)];
+        if (hi - lo < 1e-6) return;
+        out.push({ color: line.bg, pts: track.fullPath, dist, lo, hi, old });
+      });
     });
   });
   return out;
 }
-function minimapLines(state: AppState, t: number, reveal: MiniReveal | null = null): MiniLine[] {
+
+/** Cut the cached pieces down to what the big map has drawn at this moment. */
+function miniLinesAt(pieces: MiniPiece[], reveal: MiniReveal | null): MiniLine[] {
+  const out: MiniLine[] = [];
+  const progress = reveal ? Math.max(0, Math.min(1, reveal.progress)) : 1;
+  pieces.forEach((piece) => {
+    let from = piece.lo;
+    let to = piece.hi;
+    if (reveal && piece.old) {
+      // Both tips of the opening run travel the same distance, exactly like the stripe.
+      const travelled = reveal.travelled ?? piece.old.span * progress;
+      from = Math.max(from, piece.old.from - travelled);
+      to = Math.min(to, piece.old.to + travelled);
+    }
+    if (to - from < 1e-6) return;
+    const pts = sliceLatLngByDistance(piece.pts, piece.dist, from, to);
+    if (pts.length >= 2) out.push({ color: piece.color, pts });
+  });
+  return out;
+}
+
+/**
+ * The geometry the minimap inset draws. Exported so the trail can be checked against the big
+ * map's growth distance (see `tests/minimap-trail.test.ts`) instead of by eye.
+ */
+export function minimapLines(state: AppState, t: number, reveal: MiniReveal | null = null): MiniLine[] {
   let perState = miniCache.get(state);
   if (!perState) {
     perState = new Map();
     miniCache.set(state, perState);
   }
-  const bucket = reveal ? Math.round(reveal.progress * 24) : -1;
-  const prevKey = reveal ? String(Math.round(reveal.prevT / 60_000)) : '-';
-  const key = `${Math.round(t / 60_000)}|${prevKey}|${bucket}`;
-  const hit = perState.get(key);
-  if (hit) return hit;
-  const out = buildMiniLines(state, t, reveal);
-  perState.set(key, out);
-  if (perState.size > 240) {
-    const oldest = perState.keys().next().value;
-    if (oldest !== undefined) perState.delete(oldest);
+  // Geometry depends on the exact date and on which beat is running, never on the progress:
+  // a coarse time bucket would hand the network of the day before an opening to the day itself.
+  const key = `${t}|${reveal ? reveal.actionTs : '-'}`;
+  let pieces = perState.get(key);
+  if (!pieces) {
+    pieces = buildMiniPieces(state, t, reveal);
+    perState.set(key, pieces);
+    if (perState.size > 32) {
+      const oldest = perState.keys().next().value;
+      if (oldest !== undefined) perState.delete(oldest);
+    }
   }
-  return out;
+  return miniLinesAt(pieces, reveal);
 }
 
 export function drawScene(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppState) {
@@ -1389,13 +1439,35 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
   const fb = o.focusBeat;
   if (fb && o.focusAlpha > 0.01 && o.showStationRipple) {
     const phase = (o.nowMs % 1300) / 1300;
+    /**
+     * How much of the station under a highlighted point is already on the map (1 = fully
+     * there, null = that station has not appeared yet). A pulse is the station's own arrival
+     * ripple — it must never ripple a station that the growing stripe has not reached.
+     */
+    const arrivalAt = (fp: Px): number | null => {
+      const reach = Math.max(8, stationRadius * 2.4);
+      let found: number | null = null;
+      revealedStations.forEach(({ pt, popProgress }) => {
+        if (Math.hypot(pt.x - fp.x, pt.y - fp.y) > reach) return;
+        found = found === null ? popProgress : Math.min(found, popProgress);
+      });
+      return found;
+    };
     fb.highlightPts.slice(0, 8).forEach((ll) => {
       const fp = sx(projectLL(ll, view.zoom));
       if (!onScreen(fp)) return;
+      const arrived = arrivalAt(fp);
+      if (arrived === null) {
+        // Nothing there yet: stay silent until the stripe arrives (or the beat is over).
+        if (inGrowth) return;
+      } else if (arrived < 0.3) {
+        return;
+      }
+      const fadeIn = arrived === null ? 1 : Math.min(1, Math.max(0, (arrived - 0.3) / 0.45));
       ctx.beginPath();
       ctx.arc(fp.x, fp.y, stationRadius + (6 + 28 * phase) * zoomScale, 0, Math.PI * 2);
       ctx.strokeStyle = fb.color;
-      ctx.globalAlpha = (1 - phase) * 0.85 * o.focusAlpha;
+      ctx.globalAlpha = (1 - phase) * 0.85 * o.focusAlpha * fadeIn;
       ctx.lineWidth = 3;
       ctx.stroke();
     });
@@ -1716,7 +1788,7 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     ctx.clip();
     const b = boundsOfPoints(allPoints(state));
     const reveal: MiniReveal | null = actionTs !== null && actionProgress < 1
-      ? { prevT: actionTs - 1, progress: actionProgress }
+      ? { actionTs, travelled: o.growthDistance, progress: actionProgress }
       : null;
     const mini = minimapLines(state, simT, reveal);
     if (b) {
