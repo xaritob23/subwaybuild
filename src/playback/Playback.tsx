@@ -160,11 +160,9 @@ function SelectRow({ label, value, options, onChange }: {
   );
 }
 
-function SettingsDialog({ settings, formats, previewAspect, beats, onChange, onClose }: {
+function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }: {
   settings: PlayerSettings;
   formats: VideoFormat[];
-  /** Stages of the current timeline, listed in the timing section. */
-  beats: TimelineBeat[];
   /** Preview dimensions, used to preview the 'Preview' frame shape. */
   previewAspect: { w: number; h: number };
   onChange: (next: PlayerSettings) => void;
@@ -217,7 +215,7 @@ function SettingsDialog({ settings, formats, previewAspect, beats, onChange, onC
       if (added.length) {
         set({ customTracks: [...settings.customTracks, ...added] });
         // Decode in the background now, so preview/recording starts with no pause.
-        added.forEach((t) => { void audioEngine.prepareCustomTrack(`custom:${t.id}`, t.dataUrl); });
+        added.forEach((t) => { audioEngine.prepareCustomTrack(`custom:${t.id}`, t.dataUrl); });
       }
     });
     if (musicFileRef.current) musicFileRef.current.value = '';
@@ -375,6 +373,7 @@ function SettingsDialog({ settings, formats, previewAspect, beats, onChange, onC
                 {design.showCaption && (
                   <>
                     <SelectRow label={t('Position')} value={design.captionAnchor} onChange={(v) => setDesign({ captionAnchor: v as Corner })} />
+                    <p className="text-[10px] leading-snug text-[var(--text-2)]">{t('Notes of an event are shown here as well. The year block keeps its own corner: the caption stacks above it and never pushes the dates.')}</p>
                     <Slider id="d-cap" label={t('Caption size')} value={design.captionScale} min={0.4} max={2} step={0.05}
                       format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setDesign({ captionScale: v })} />
                     <Slider id="d-capw" label={t('Text width')} value={design.captionWidth} min={0.25} max={1} step={0.02}
@@ -488,44 +487,13 @@ function SettingsDialog({ settings, formats, previewAspect, beats, onChange, onC
               </div>
               <div className="border-t border-[var(--border)] pt-2">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">{t('⏱ Time of each stage')}</div>
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">{t('⏱ Time of each event')}</div>
                   {Object.keys(settings.eventDurations ?? {}).length > 0 && (
                     <button type="button" onClick={() => set({ eventDurations: {} })}
                       className="text-[10px] font-semibold text-[var(--accent)] hover:underline">{t('reset all')}</button>
                   )}
                 </div>
-                <p className="mb-1 text-[10px] leading-snug text-[var(--text-2)]">{t('How long a stage takes to play. The camera distance follows this time: a stage that lasts longer is shown from closer, a quick one from further away. Empty = automatic (the camera frames the section).')}</p>
-                <div className="max-h-56 space-y-0.5 overflow-y-auto pr-1">
-                  {beats.length === 0 && <p className="py-1 text-[11px] text-[var(--text-2)]">{t('No stages yet.')}</p>}
-                  {beats.map((b) => {
-                    const key = String(b.ts);
-                    const custom = settings.eventDurations?.[key];
-                    return (
-                      <label key={b.id} className="flex items-center gap-2 rounded-md px-1 py-0.5 text-[11px] hover:bg-[var(--panel-2)]">
-                        <span className="w-[54px] flex-shrink-0 font-mono text-[10px] text-[var(--text-2)]">{b.date}</span>
-                        <span className="min-w-0 flex-1 truncate text-[var(--text)]" title={`${b.title} — ${b.detail}`}>{b.title}</span>
-                        <input
-                          type="number" min={EVENT_DURATION_MIN} max={EVENT_DURATION_MAX} step={0.5}
-                          aria-label={`Time of ${b.title}`}
-                          value={custom ?? ''}
-                          placeholder={(Math.max(0.5, b.actionMs / 1000)).toFixed(1)}
-                          onChange={(e) => {
-                            const raw = e.target.value.trim();
-                            const next = { ...(settings.eventDurations ?? {}) };
-                            if (!raw) delete next[key];
-                            else {
-                              const v = Number(raw);
-                              if (!Number.isFinite(v) || v <= 0) return;
-                              next[key] = clampEventDuration(v);
-                            }
-                            set({ eventDurations: normalizeEventDurations(next) });
-                          }}
-                          className="w-16 rounded-md border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-right text-[11px] text-[var(--text)]" />
-                        <span className="w-3 flex-shrink-0 text-[10px] text-[var(--text-2)]">s</span>
-                      </label>
-                    );
-                  })}
-                </div>
+                <p className="text-[10px] leading-snug text-[var(--text-2)]">{t('The time of every event is set right in the stage list on the right — in the field next to the event. The camera distance follows that time: a longer stage is shown from closer, a quick one from further away. Empty = automatic.')}</p>
               </div>
               <div className="border-t border-[var(--border)] pt-2">
                 <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-[var(--text-2)]">{t('⏩ Animation speed')}</div>
@@ -1020,13 +988,19 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timeline, settingsOpen]);
 
-  // Sync audio engine with playback/settings (music in preview + sfx).
+  // Volumes and switches: cheap, and never restarts the song that is already playing.
   useEffect(() => {
-    if (recording) return; // recording manages audio itself
-    audioEngine.setEnabled(settings.audioEnabled);
     audioEngine.setSfxEnabled(settings.sfxEnabled);
     audioEngine.setSfxVolume(settings.sfxVolume);
     audioEngine.setMusicVolume(settings.musicVolume);
+    // setEnabled(false) stops the music, so it only runs when the switch really changes.
+    audioEngine.setEnabled(settings.audioEnabled);
+  }, [settings.audioEnabled, settings.sfxEnabled, settings.sfxVolume, settings.musicVolume]);
+
+  // Which track plays. Separate from the volumes above: dragging the volume slider used to
+  // re-enter startMusic() on every tick, which restarted (or re-glitched) the song.
+  useEffect(() => {
+    if (recording) return; // recording manages audio itself
     if (settingsOpen) return; // let the settings dialog preview control music
     if (playing && settings.audioEnabled && settings.musicTrack !== 'none') {
       const cid = customTrackId(settings.musicTrack);
@@ -1034,7 +1008,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
     } else {
       audioEngine.stopMusic();
     }
-  }, [playing, recording, settingsOpen, settings.audioEnabled, settings.musicTrack, settings.musicVolume, settings.sfxEnabled, settings.sfxVolume, settings.customTracks]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playing, recording, settingsOpen, settings.audioEnabled, settings.musicTrack]);
 
   const pauseForInspect = () => {
     if (recRef.current) return;
@@ -1310,20 +1285,48 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
           {timeline.beats.map((beat, i) => {
             const active = i === uiSample.activeBeatIdx;
             const beatCaption = state.captions?.[beat.date] ?? '';
+            const durationKey = String(beat.ts);
+            const customDuration = settings.eventDurations?.[durationKey];
             return (
               <div key={beat.id} className={'border-b border-[var(--border-soft)] ' + (active ? 'bg-[var(--accent-soft)]' : '')}>
-                <button type="button" onClick={() => jumpToBeat(beat)} disabled={recording}
-                  className="flex w-full items-start gap-2 px-3 py-2 text-left transition-colors hover:bg-[var(--panel-2)]/60 disabled:cursor-not-allowed">
-                  <span className="mt-1 h-2.5 w-2.5 flex-shrink-0 rounded-full" style={{ background: beat.color }} />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-xs font-semibold text-[var(--text)]">{KIND_ICON[beat.kind]} {beat.title}</span>
-                    <span className="block truncate text-[10px] text-[var(--text-2)]">{beat.detail}</span>
-                    {!active && beatCaption.trim() && (
-                      <span className="mt-0.5 block truncate text-[10px] font-medium text-[var(--accent)]">💬 {beatCaption}</span>
-                    )}
-                    <span className="block text-[10px] font-medium text-[var(--text-2)] opacity-80">{fmtDate(beat.ts)}</span>
-                  </span>
-                </button>
+                <div className="flex items-stretch">
+                  <button type="button" onClick={() => jumpToBeat(beat)} disabled={recording}
+                    className="flex min-w-0 flex-1 items-start gap-2 px-3 py-2 text-left transition-colors hover:bg-[var(--panel-2)]/60 disabled:cursor-not-allowed">
+                    <span className="mt-1 h-2.5 w-2.5 flex-shrink-0 rounded-full" style={{ background: beat.color }} />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-xs font-semibold text-[var(--text)]">{KIND_ICON[beat.kind]} {beat.title}</span>
+                      <span className="block truncate text-[10px] text-[var(--text-2)]">{beat.detail}</span>
+                      {!active && beatCaption.trim() && (
+                        <span className="mt-0.5 block truncate text-[10px] font-medium text-[var(--accent)]">💬 {beatCaption}</span>
+                      )}
+                      <span className="block text-[10px] font-medium text-[var(--text-2)] opacity-80">{fmtDate(beat.ts)}</span>
+                    </span>
+                  </button>
+                  {/* Time of this event: the camera distance follows it (longer = closer). */}
+                  <div className="flex w-[62px] flex-shrink-0 flex-col items-center justify-center gap-0.5 pr-2"
+                    title={t('Time of this event in seconds. Empty = automatic. The camera distance follows this time.')}>
+                    <input
+                      type="number" min={EVENT_DURATION_MIN} max={EVENT_DURATION_MAX} step={0.5}
+                      aria-label={`${t('Time of this event')} — ${beat.title}`}
+                      value={customDuration ?? ''}
+                      placeholder={(Math.max(0.5, beat.actionMs / 1000)).toFixed(1)}
+                      disabled={recording}
+                      onFocus={() => pauseForInspect()}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        const next = { ...(settings.eventDurations ?? {}) };
+                        if (!raw) delete next[durationKey];
+                        else {
+                          const v = Number(raw);
+                          if (!Number.isFinite(v) || v <= 0) return;
+                          next[durationKey] = clampEventDuration(v);
+                        }
+                        onSettingsChange({ ...settings, eventDurations: normalizeEventDurations(next) });
+                      }}
+                      className="w-[50px] rounded border border-[var(--border)] bg-[var(--input)] px-1 py-0.5 text-right text-[11px] text-[var(--text)] outline-none focus:border-[var(--accent)] disabled:opacity-50" />
+                    <span className="text-[9px] font-semibold uppercase tracking-wider text-[var(--text-2)]">{t('sec')}</span>
+                  </div>
+                </div>
                 {active && onUpdateEventCaption && !recording && (
                   <div className="px-3 pb-2">
                     <input
@@ -1388,7 +1391,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       </div>
 
       {settingsOpen && (
-        <SettingsDialog settings={settings} formats={formats} previewAspect={canvasSize} beats={timeline.beats}
+        <SettingsDialog settings={settings} formats={formats} previewAspect={canvasSize}
           onChange={onSettingsChange} onClose={() => setSettingsOpen(false)} />
       )}
     </div>

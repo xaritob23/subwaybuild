@@ -361,7 +361,7 @@ function drawBasemap(
       cache = {
         canvas, ctx: cctx, w, h, pad, view: { ...view }, sig: '', dark, veiled: false, pending: false, retryAt: 0,
       };
-      if (baseCaches.size >= 4) baseCaches.delete(baseCaches.keys().next().value as string);
+      if (baseCaches.size >= 6) baseCaches.delete(baseCaches.keys().next().value as string);
       baseCaches.set(key, cache);
     }
     paintBasemap(cache, provider, view, plan.z, design, dark);
@@ -390,7 +390,6 @@ function drawBasemap(
   ctx.drawImage(src, ox, oy);
   ctx.restore();
   basemapStats.blits++;
-  ctx.restore();
 
   const veil = Math.max(0, Math.min(0.75, design.mapVeil));
   if (veil > 0.002 && !cache!.veiled) {
@@ -476,28 +475,74 @@ function haloText(
 
 /** Lightweight network geometry for the minimap inset (open track only). */
 interface MiniLine { color: string; pts: LatLng[] }
+/**
+ * What the minimap should reveal instead of just showing the end of the stage:
+ * the network as it was `prevT`, plus the track that appears during the current event.
+ */
+interface MiniReveal { prevT: number; progress: number }
 const miniCache = new WeakMap<AppState, Map<string, MiniLine[]>>();
-function minimapLines(state: AppState, t: number): MiniLine[] {
+const samePoint = (a: LatLng | undefined, b: LatLng | undefined): boolean =>
+  a !== undefined && b !== undefined && Math.abs(a[0] - b[0]) < 1e-7 && Math.abs(a[1] - b[1]) < 1e-7;
+/** Slice a lat/lng polyline by arc length, `f0`/`f1` in 0..1 of its total length. */
+function sliceLatLng(pts: LatLng[], f0: number, f1: number): LatLng[] {
+  if (pts.length < 2) return pts.slice();
+  const dist: number[] = [0];
+  for (let i = 1; i < pts.length; i++) {
+    dist.push(dist[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+  }
+  const total = dist[dist.length - 1];
+  if (total < 1e-12) return pts.slice();
+  const lo = Math.max(0, Math.min(1, f0)) * total;
+  const hi = Math.max(0, Math.min(1, f1)) * total;
+  if (hi - lo < 1e-12) return [];
+  const at = (d: number): LatLng => {
+    let i = 1;
+    while (i < dist.length - 1 && dist[i] < d) i++;
+    const span = dist[i] - dist[i - 1] || 1;
+    const t = (d - dist[i - 1]) / span;
+    return [pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * t, pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * t];
+  };
+  const out: LatLng[] = [at(lo)];
+  for (let i = 0; i < pts.length; i++) if (dist[i] > lo && dist[i] < hi) out.push(pts[i]);
+  out.push(at(hi));
+  return out;
+}
+function buildMiniLines(state: AppState, t: number, reveal: MiniReveal | null): MiniLine[] {
+  const out: MiniLine[] = [];
+  const progress = reveal ? Math.max(0, Math.min(1, reveal.progress)) : 1;
+  Object.values(state.lines).forEach((base) => {
+    const line = styledLineAt(base, t);
+    const closures = lineClosureState(line, state, t);
+    if (closures.wholeLineVanished) return;
+    // Track that already existed before this event: everything else is drawn growing in.
+    const before = reveal ? lineLinksAt(styledLineAt(base, reveal.prevT), state, reveal.prevT) : null;
+    lineLinksAt(line, state, t).forEach((link) => {
+      if (link.closed) return;
+      if (!before || progress >= 1) { out.push({ color: line.bg, pts: link.pts }); return; }
+      const isNew = !before.some((b) => samePoint(b.pts[0], link.pts[0]) && samePoint(b.pts[b.pts.length - 1], link.pts[link.pts.length - 1]));
+      if (!isNew) { out.push({ color: line.bg, pts: link.pts }); return; }
+      // Grow from the end that is already on the map, like the stripe on the main map.
+      const fromStart = before.some((b) => samePoint(b.pts[0], link.pts[0]) || samePoint(b.pts[b.pts.length - 1], link.pts[0]));
+      const pts = fromStart ? sliceLatLng(link.pts, 0, progress) : sliceLatLng(link.pts, 1 - progress, 1);
+      if (pts.length >= 2) out.push({ color: line.bg, pts });
+    });
+  });
+  return out;
+}
+function minimapLines(state: AppState, t: number, reveal: MiniReveal | null = null): MiniLine[] {
   let perState = miniCache.get(state);
   if (!perState) {
     perState = new Map();
     miniCache.set(state, perState);
   }
-  const key = String(Math.round(t / 60_000));
+  const bucket = reveal ? Math.round(reveal.progress * 24) : -1;
+  const prevKey = reveal ? String(Math.round(reveal.prevT / 60_000)) : '-';
+  const key = `${Math.round(t / 60_000)}|${prevKey}|${bucket}`;
   const hit = perState.get(key);
   if (hit) return hit;
-  const out: MiniLine[] = [];
-  Object.values(state.lines).forEach((base) => {
-    const line = styledLineAt(base, t);
-    const closures = lineClosureState(line, state, t);
-    if (closures.wholeLineVanished) return;
-    lineLinksAt(line, state, t).forEach((link) => {
-      if (link.closed) return;
-      out.push({ color: line.bg, pts: link.pts });
-    });
-  });
+  const out = buildMiniLines(state, t, reveal);
   perState.set(key, out);
-  if (perState.size > 120) {
+  if (perState.size > 240) {
     const oldest = perState.keys().next().value;
     if (oldest !== undefined) perState.delete(oldest);
   }
@@ -1151,11 +1196,17 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     const r = stationRadius * scale;
     const lineColor = lids.length && state.lines[lids[0]] ? lineStyleAt(state.lines[lids[0]], simT).bg : '#888';
 
-    if (o.showStationRipple && isEvent && eventProgress < 1) {
+    // The ripple belongs to the moment the animation *reaches* this station, not to the start
+    // of the event: on a long opening the first stations bloom right away while the last ones
+    // wait for the travelling stripe, so the ring follows the same arrival fraction.
+    const rippleT = !o.showStationRipple || !isEvent ? 1
+      : newReach === undefined ? eventProgress
+        : Math.max(0, Math.min(1, (eventProgress - newReach) / Math.max(0.15, 1 - newReach)));
+    if (o.showStationRipple && isEvent && rippleT > 0 && rippleT < 1) {
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, r + 28 * eventProgress * zoomScale, 0, Math.PI * 2);
+      ctx.arc(pt.x, pt.y, r + 28 * rippleT * zoomScale, 0, Math.PI * 2);
       ctx.strokeStyle = lids.length && state.lines[lids[0]] ? lineColor : '#0b5fd1';
-      ctx.globalAlpha = (1 - eventProgress) * 0.75;
+      ctx.globalAlpha = (1 - rippleT) * 0.75;
       ctx.lineWidth = 2.8;
       ctx.stroke();
       ctx.globalAlpha = 1;
@@ -1383,37 +1434,7 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     ? `${String(dayNum).padStart(2, '0')}.${String(simDate.getMonth() + 1).padStart(2, '0')}.${simDate.getFullYear()}`
     : design.dateStyle === 'long' ? `${dayNum} ${monthLong}` : `${dayNum} ${monthShort}.`;
 
-  // ---- 8a. Caption (bottom-left by default, big bold text with a soft halo) ----
-  const customCaption = fb ? (state.captions?.[fb.date]?.trim() ?? '') : '';
-  const noteFallback = fb
-    ? fb.events.filter((e) => e.kind === 'note' && e.id !== 'ev_today_overview').map((e) => e.title.trim()).filter(Boolean).join(' · ')
-    : '';
-  const captionText = customCaption || noteFallback;
-  const focusAlpha = Math.max(0, Math.min(1, o.focusAlpha));
-  if (design.showCaption && captionText && focusAlpha > 0.01) {
-    const capPx = Math.max(9, Math.round(HU * 0.043 * clampNum(design.captionScale, 0.3, 2.5)));
-    const lineH = Math.round(capPx * 1.24);
-    const capFont = fontOf(design, 800, capPx);
-    ctx.font = capFont;
-    const rawCaption = design.captionUppercase ? captionText.toUpperCase() : captionText;
-    const maxTextW = Math.max(140, w * clampNum(design.captionWidth, 0.2, 1));
-    const lines = wrapTextLines(ctx, rawCaption, maxTextW, 3);
-    const blockW = Math.max(...lines.map((ln) => ctx.measureText(ln).width), 10);
-    const rect = reserve(design.captionAnchor, blockW, lines.length * lineH);
-    const left = design.captionAnchor.endsWith('left');
-    lines.forEach((ln, i) => {
-      haloText(ctx, ln, left ? rect.x : rect.x + rect.w, rect.y + i * lineH + lineH * 0.78, {
-        font: capFont,
-        fill: text,
-        halo: haloCol,
-        haloWidth: design.nameHalo > 0 ? Math.max(2, capPx * 0.15) : 0,
-        align: left ? 'left' : 'right',
-        alpha: focusAlpha,
-      });
-    });
-  }
-
-  // ---- 8b. Year + date + counters ----
+  // ---- 8a. Year + date + counters (reserved first: the caption must never push them) ----
   if (design.showYear) {
     const yearScale = clampNum(design.yearScale, 0.3, 2);
     const yearPx = Math.max(20, Math.round(HU * 0.115 * yearScale));
@@ -1463,6 +1484,36 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
         haloWidth: design.nameHalo > 0 ? 2 : 0, align,
       });
     }
+  }
+
+  // ---- 8b. Caption (bottom-left by default, big bold text with a soft halo) ----
+  const customCaption = fb ? (state.captions?.[fb.date]?.trim() ?? '') : '';
+  const noteFallback = fb
+    ? fb.events.filter((e) => e.kind === 'note' && e.id !== 'ev_today_overview').map((e) => e.title.trim()).filter(Boolean).join(' · ')
+    : '';
+  const captionText = customCaption || noteFallback;
+  const focusAlpha = Math.max(0, Math.min(1, o.focusAlpha));
+  if (design.showCaption && captionText && focusAlpha > 0.01) {
+    const capPx = Math.max(9, Math.round(HU * 0.043 * clampNum(design.captionScale, 0.3, 2.5)));
+    const lineH = Math.round(capPx * 1.24);
+    const capFont = fontOf(design, 800, capPx);
+    ctx.font = capFont;
+    const rawCaption = design.captionUppercase ? captionText.toUpperCase() : captionText;
+    const maxTextW = Math.max(140, w * clampNum(design.captionWidth, 0.2, 1));
+    const lines = wrapTextLines(ctx, rawCaption, maxTextW, 3);
+    const blockW = Math.max(...lines.map((ln) => ctx.measureText(ln).width), 10);
+    const rect = reserve(design.captionAnchor, blockW, lines.length * lineH);
+    const left = design.captionAnchor.endsWith('left');
+    lines.forEach((ln, i) => {
+      haloText(ctx, ln, left ? rect.x : rect.x + rect.w, rect.y + i * lineH + lineH * 0.78, {
+        font: capFont,
+        fill: text,
+        halo: haloCol,
+        haloWidth: design.nameHalo > 0 ? Math.max(2, capPx * 0.15) : 0,
+        align: left ? 'left' : 'right',
+        alpha: focusAlpha,
+      });
+    });
   }
 
   // ---- 8c. Line legend (plain / card / discs) ----
@@ -1663,11 +1714,26 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     ctx.strokeStyle = dark ? 'rgba(255,255,255,0.18)' : 'rgba(0,0,0,0.16)';
     ctx.stroke();
     ctx.clip();
-    const mini = minimapLines(state, simT);
     const b = boundsOfPoints(allPoints(state));
+    const reveal: MiniReveal | null = actionTs !== null && actionProgress < 1
+      ? { prevT: actionTs - 1, progress: actionProgress }
+      : null;
+    const mini = minimapLines(state, simT, reveal);
     if (b) {
       const z = fitZoom(b, iw - 10, ih - 10, 6);
       const mid = boundsCenter(b);
+      // The inset shows a real map too, at the single scale of the whole mini view.
+      if (o.showMapBg && basemapOf(design.basemap).url) {
+        ctx.save();
+        ctx.translate(rect.x, rect.y);
+        ctx.beginPath();
+        ctx.rect(0, 0, rect.w, rect.h);
+        ctx.clip();
+        ctx.globalAlpha = Math.max(0.25, Math.min(1, design.mapOpacity));
+        drawBasemap(ctx, rect.w, rect.h, { lat: mid[0], lng: mid[1], zoom: z }, design, dark, Math.round(z));
+        ctx.restore();
+        ctx.globalAlpha = 1;
+      }
       const pc = projectLL([mid[0], mid[1]], z);
       const toMini = (ll: LatLng) => {
         const p = projectLL(ll, z);
