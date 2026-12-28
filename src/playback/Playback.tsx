@@ -278,6 +278,7 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
                   />
                   <p className="text-[10px] leading-snug text-[var(--text-2)]">{t(BASEMAPS[design.basemap as keyof typeof BASEMAPS]?.hint ?? '')}</p>
                   <p className="text-[10px] leading-snug text-[var(--text-2)]">{t('Every option works without an API key. If a tile service stops answering, the app switches to OpenStreetMap automatically so the animation never loses its map.')}</p>
+                  <p className="mt-1 text-[10px] leading-snug text-[var(--text-2)]">{t('This is the background of the film. The editor has its own base map — switch it in the top-right corner of the map.')}</p>
                   <Toggle label={t('Show map background')} hint={t('Off = clean schematic grid')} checked={settings.showMapBg} onChange={(v) => set({ showMapBg: v })} />
                   <Toggle label={t('Map credit')} hint={t('Small © Esri / © OpenStreetMap line at the bottom')} checked={design.showAttribution} onChange={(v) => setDesign({ showAttribution: v })} />
                   <SelectRow
