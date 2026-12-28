@@ -4,7 +4,7 @@ import {
   lineNodesAt, maxClosureVanishDate, nodePos, projectLL, stopStartedAt, unprojectLL,
 } from '../geo';
 import { normalizeTrackGrowthSpeed } from '../playerSettings';
-import { integratePath, measurePath, PATH_REF_ZOOM, trailingPoint, type IntegratedPath, type PathPoint } from './path';
+import { integratePath, measurePath, PATH_REF_ZOOM, trailingPoint, type IntegratedPath, type MeasuredPath, type PathPoint } from './path';
 import { closureRunsAt, growthTracksAt } from './track';
 import { t } from '../i18n';
 
@@ -21,6 +21,59 @@ export interface FollowTrack {
   smoothingMs: number;
 }
 
+/** One piece of a chain's growth: what an event of the date draws, and when. */
+export interface GrowthWindow {
+  /** Stage distance at which this piece starts being drawn. */
+  offset: number;
+  /** How much track the piece covers, in projected px at PATH_REF_ZOOM. */
+  run: number;
+  /** Distance from the start of its own side's growth at which the piece begins. */
+  from: number;
+}
+
+/** Both tips of one chain: it can grow away from the old end and back from the old start. */
+export interface LineWindows {
+  tail: GrowthWindow[];
+  head: GrowthWindow[];
+}
+
+function sumDrawn(list: readonly GrowthWindow[], stageTravelled: number): number {
+  let out = 0;
+  for (const w of list) out += Math.max(0, Math.min(w.run, stageTravelled - w.offset));
+  return out;
+}
+
+/** How far each tip of a chain has drawn at stage distance `stageTravelled`. */
+export function windowsTravelled(windows: LineWindows | null | undefined, stageTravelled: number): { head: number; tail: number } {
+  if (!windows) return { head: stageTravelled, tail: stageTravelled };
+  return { head: sumDrawn(windows.head, stageTravelled), tail: sumDrawn(windows.tail, stageTravelled) };
+}
+
+/**
+ * Stage distance at which the tip of one side reaches a point `local` px into its own growth.
+ * A station pops exactly when the travelling stripe gets there, even if the date plays several
+ * events and some of them wait for their turn.
+ */
+export function windowsArrival(windows: LineWindows | null | undefined, side: 'head' | 'tail', local: number): number {
+  const list = windows ? windows[side] : [];
+  if (!list.length) return local;
+  let last = list[list.length - 1];
+  for (const w of list) {
+    if (local < w.from + w.run - 1e-9) { last = w; break; }
+  }
+  return last.offset + Math.max(0, local - last.from);
+}
+
+/** 0..1 travel of one chain's own stripe on the stage clock (used by the legend rows). */
+export function windowsTravel(windows: LineWindows | null | undefined, stageTravelled: number): number {
+  if (!windows) return 0;
+  const all = [...windows.head, ...windows.tail];
+  if (!all.length) return 1;
+  const start = Math.min(...all.map((w) => w.offset));
+  const end = Math.max(...all.map((w) => w.offset + w.run));
+  return Math.max(0, Math.min(1, (stageTravelled - start) / Math.max(1e-6, end - start)));
+}
+
 interface TrackGrowth {
   /** Distances in projected pixels at PATH_REF_ZOOM — the whole run of the stage, end to end. */
   length: number;
@@ -28,10 +81,9 @@ interface TrackGrowth {
   distancesByLine: ReadonlyMap<string, readonly number[]>;
   /**
    * When a date carries several events, their track grows one after another instead of all at
-   * once: each chain gets its own slice of the travelled distance. One slot = the plain, single
-   * opening (offset 0, run = the whole length).
+   * once: every event owns the piece of track it opens, and the pieces queue up behind each other.
    */
-  windows: ReadonlyMap<string, { offset: number; run: number }>;
+  windows: ReadonlyMap<string, LineWindows>;
   /**
    * One entry per event of the date, in playing order. Each carries the camera framing that
    * event would get on a stage of its own; the camera cuts to it when the turn starts, without
@@ -219,85 +271,158 @@ function flyDurationMs(from: View, to: View): number {
   return Math.round(Math.max(1050, Math.min(1750, 950 + distPx * 0.45)));
 }
 
+/**
+ * The camera framing one stage gets: the whole event area with the usual padding, blended a
+ * little toward the highlighted stations. Sharing it between the stage and its turns keeps a
+ * turn framed exactly like a stage of its own would be.
+ */
+function frameForEvents(evs: MapEvent[], ts: number, state: AppState, overview: View, w: number, h: number): View {
+  const { focusPts, highlightPts } = collectBeatFramingPoints(evs, ts, state);
+  const b = boundsOfPoints(focusPts);
+  if (!b) return { ...overview };
+  const evBounds = boundsOfPoints(highlightPts);
+  const boxCenter = boundsCenter(b);
+  const evCenter = evBounds ? boundsCenter(evBounds) : boxCenter;
+  const center: LatLng = [boxCenter[0] * 0.65 + evCenter[0] * 0.35, boxCenter[1] * 0.65 + evCenter[1] * 0.35];
+  let zoom: number;
+  if (b.maxLat - b.minLat < 1e-5 && b.maxLng - b.minLng < 1e-5) {
+    zoom = Math.min(16.2, overview.zoom + 1.9);
+  } else {
+    zoom = Math.max(overview.zoom, Math.min(fitZoom(b, w, h, Math.min(w, h) * 0.27), overview.zoom + 2.8, 16.5));
+  }
+  return { lat: center[0], lng: center[1], zoom };
+}
+
+interface TrackPlan {
+  lineId: string;
+  path: MeasuredPath;
+  oldStart: number;
+  oldEnd: number;
+  /** Distance from the old end to the far end of the path. */
+  tailTotal: number;
+  /** Distance from the old start back to the beginning of the path. */
+  headTotal: number;
+  tail: GrowthWindow[];
+  head: GrowthWindow[];
+  tailCursor: number;
+  headCursor: number;
+  /** Where each station of the chain sits on the measured path. */
+  stationVertices: ReadonlyMap<string, number>;
+}
+
+interface TurnPlan {
+  offset: number;
+  run: number;
+  events: MapEvent[];
+  pieces: { plan: TrackPlan; side: 'head' | 'tail'; from: number; run: number }[];
+}
+
 function planGrowth(
   state: AppState, ts: number, view: View, overview: View, w: number, h: number, speed: number, follow: boolean,
   durationMs: number | null | undefined, events: MapEvent[],
 ) {
-  const tracks = growthTracksAt(state, ts);
-  /**
-   * Events of one date play one after another: the chain that belongs to the earliest event
-   * listed grows first, then the next one, and so on. A date with a single change keeps the
-   * old behaviour exactly (one slot, offset 0).
-   */
-  const slotOf = (key: string) => {
-    const lineId = key.includes('#') ? key.slice(0, key.indexOf('#')) : key;
-    const index = events.findIndex((e) => e.lineId === lineId);
-    return index === -1 ? events.length : index;
-  };
-  const ordered = tracks
-    .map((track, index) => ({ track, index, slot: slotOf(track.lineId) }))
-    .sort((a, b) => a.slot - b.slot || a.index - b.index)
-    .map((item) => item.track);
+  const plans: TrackPlan[] = growthTracksAt(state, ts).map((track) => {
+    const distances = track.path.distances;
+    const maxVert = track.path.points.length - 1;
+    const end = distances[track.oldEnd] ?? 0;
+    const head = distances[track.oldStart] ?? 0;
+    return {
+      lineId: track.lineId,
+      path: track.path,
+      oldStart: track.oldStart,
+      oldEnd: track.oldEnd,
+      tailTotal: Math.max(0, (distances[maxVert] ?? 0) - end),
+      headTotal: Math.max(0, head),
+      tail: [],
+      head: [],
+      tailCursor: 0,
+      headCursor: 0,
+      stationVertices: track.stationVertices,
+    };
+  });
+
+  // Closing track runs back toward the open section, reopening track grows away from it — the
+  // same constant pace as an opening, so the two read as mirror images. Closures travel first.
+  let closureRun = 0;
+  for (const run of closureRunsAt(state, ts)) if (run.length > closureRun) closureRun = run.length;
+  const closureEvents = events.filter((e) => e.kind === 'close' || e.kind === 'reopen');
+  const turns: TurnPlan[] = [];
+  if (closureRun > 0) turns.push({ offset: 0, run: closureRun, events: closureEvents, pieces: [] });
+
+  // One turn per event, in the order the date lists them. An event owns exactly the piece of
+  // track it opens, so two stations of one line are drawn one after the other, not at once.
+  for (const ev of events) {
+    if (closureRun > 0 && (ev.kind === 'close' || ev.kind === 'reopen')) continue;
+    const pieces: TurnPlan['pieces'] = [];
+    if (ev.lineId && (ev.kind === 'station' || ev.kind === 'line')) {
+      for (const plan of plans) {
+        if (plan.lineId !== ev.lineId && !plan.lineId.startsWith(`${ev.lineId}#`)) continue;
+        const vertices = plan.stationVertices;
+        if (ev.kind === 'line') {
+          if (plan.tailCursor < plan.tailTotal - 1e-9) pieces.push({ plan, side: 'tail', from: plan.tailCursor, run: plan.tailTotal - plan.tailCursor });
+          if (plan.headCursor < plan.headTotal - 1e-9) pieces.push({ plan, side: 'head', from: plan.headCursor, run: plan.headTotal - plan.headCursor });
+          plan.tailCursor = plan.tailTotal;
+          plan.headCursor = plan.headTotal;
+          continue;
+        }
+        if (!ev.stationId) continue;
+        const vertex = vertices.get(ev.stationId);
+        if (vertex === undefined) continue;
+        const dist = plan.path.distances[Math.round(vertex)] ?? 0;
+        const fromEnd = dist - (plan.path.distances[plan.oldEnd] ?? 0);
+        const fromStart = (plan.path.distances[plan.oldStart] ?? 0) - dist;
+        if (fromEnd > plan.tailCursor + 1e-9 && fromEnd <= plan.tailTotal + 1e-6) {
+          pieces.push({ plan, side: 'tail', from: plan.tailCursor, run: fromEnd - plan.tailCursor });
+          plan.tailCursor = fromEnd;
+        } else if (fromStart > plan.headCursor + 1e-9 && fromStart <= plan.headTotal + 1e-6) {
+          pieces.push({ plan, side: 'head', from: plan.headCursor, run: fromStart - plan.headCursor });
+          plan.headCursor = fromStart;
+        }
+      }
+    }
+    turns.push({ offset: 0, run: pieces.reduce((max, piece) => Math.max(max, piece.run), 0), events: [ev], pieces });
+  }
+
+  // Whatever no event claimed (alignment points, a chain without its own event) lands with the
+  // last event of the date, so the stage is always drawn to the end.
+  plans.forEach((plan) => {
+    const tailRest = Math.max(0, plan.tailTotal - plan.tailCursor);
+    const headRest = Math.max(0, plan.headTotal - plan.headCursor);
+    if (tailRest <= 1e-9 && headRest <= 1e-9) return;
+    const target = turns[turns.length - 1];
+    if (!target) return;
+    if (tailRest > 1e-9) target.pieces.push({ plan, side: 'tail', from: plan.tailCursor, run: tailRest });
+    if (headRest > 1e-9) target.pieces.push({ plan, side: 'head', from: plan.headCursor, run: headRest });
+    plan.tailCursor = plan.tailTotal;
+    plan.headCursor = plan.headTotal;
+    target.run = Math.max(target.run, tailRest, headRest);
+  });
+
+  // An event that draws no track (a passage between two old stations, a rename) still takes its
+  // turn — a slice of the stage proportional to the rest, so it is actually seen.
+  const growthTotal = turns.reduce((sum, turn) => sum + turn.run, 0);
+  if (growthTotal <= 1e-9) return null;
+  const silentRun = growthTotal * 0.16;
+  let cursor = 0;
+  for (const turn of turns) {
+    turn.offset = cursor;
+    if (turn.run <= 1e-9) turn.run = silentRun;
+    cursor += turn.run;
+  }
+  const length = cursor;
 
   const distancesByLine = new Map<string, readonly number[]>();
-  const windows = new Map<string, { offset: number; run: number }>();
-  let longestPoints: PathPoint[] = [];
-  let longestRun = 0;
-  // Closing track runs back toward the open section, reopening track grows away from it —
-  // the same constant pace as an opening, so the two read as mirror images. Closures travel
-  // first, before the openings of the same date queue up behind them.
-  let closureRun = 0;
-  for (const run of closureRunsAt(state, ts)) {
-    if (run.length > closureRun) {
-      closureRun = run.length;
-      longestPoints = run.points;
+  const windows = new Map<string, LineWindows>();
+  plans.forEach((plan) => {
+    windows.set(plan.lineId, { tail: plan.tail, head: plan.head });
+    distancesByLine.set(plan.lineId, plan.path.distances);
+  });
+  for (const turn of turns) {
+    for (const piece of turn.pieces) {
+      const side = piece.side === 'tail' ? piece.plan.tail : piece.plan.head;
+      side.push({ offset: turn.offset, run: piece.run, from: piece.from });
     }
   }
-  longestRun = closureRun;
-  let cursor = closureRun;
-  let slotCount = 0;
-  // Chains that belong to the same event (a line cut in two, say) grow together in one turn.
-  let turn: typeof ordered = [];
-  let turnSlot = Number.NaN;
-  const runTurn = () => {
-    if (!turn.length) return;
-    const offset = cursor;
-    let turnRun = 0;
-    const grown: PathPoint[] = [];
-    turn.forEach(({ lineId, path, oldStart, oldEnd }) => {
-      const tail = path.length - path.distances[oldEnd];
-      const head = path.distances[oldStart];
-      const run = Math.max(tail, head, 1e-3);
-      windows.set(lineId, { offset, run });
-      turnRun = Math.max(turnRun, run);
-      // The part that actually appears during this turn frames the camera of the turn.
-      if (tail >= head) grown.push(...path.points.slice(oldEnd));
-      else grown.push(...path.points.slice(0, oldStart + 1));
-    });
-    cursor += turnRun;
-    slotCount++;
-    turnViews.push({ offset, run: turnRun, points: grown });
-    turn = [];
-  };
-  const turnViews: { offset: number; run: number; points: PathPoint[] }[] = [];
-  for (const track of ordered) {
-    const { lineId, path, oldStart, oldEnd } = track;
-    distancesByLine.set(lineId, path.distances);
-    const tailLength = path.length - path.distances[oldEnd];
-    const headLength = path.distances[oldStart];
-    const run = Math.max(tailLength, headLength, 1e-3);
-    if (run > longestRun) {
-      longestRun = run;
-      longestPoints = tailLength >= headLength ? path.points.slice(oldEnd) : path.points.slice(0, oldStart + 1).reverse();
-    }
-    const slot = slotOf(lineId);
-    if (turn.length && slot !== turnSlot) runTurn();
-    turnSlot = slot;
-    turn.push(track);
-  }
-  runTurn();
-  const length = cursor;
-  if (length <= 1e-9) return null;
   const lo = Math.max(view.zoom + 0.5, overview.zoom + 1.2);
   const hi = Math.min(overview.zoom + 3.2, 16.5);
   // One screen-space pace; longer runs take proportionally more time instead of speeding up.
@@ -319,22 +444,30 @@ function planGrowth(
     actionMs = length / (speedPx / Math.pow(2, zoom - Z_REF));
   }
   const distancePerMs = length / actionMs;
-  // Every turn is framed exactly like a stage of its own would be (same rule, same limits),
-  // and the camera simply cuts to it — there is no flight between two events of one date.
-  const turns: GrowthTurn[] = turnViews.map(({ offset, run, points }) => {
-    const b = boundsOfPoints(points.map((p) => unprojectLL(p, Z_REF)));
-    if (!b) return { offset, run, view };
-    // The same framing rule a stage of its own gets: fit that event's area with the usual
-    // padding — the camera does not ride the tip here, so the whole turn has to be in frame.
-    const center = boundsCenter(b);
-    const zoom = Math.max(overview.zoom, Math.min(fitZoom(b, w, h, Math.min(w, h) * 0.27), overview.zoom + 2.8, 16.5));
-    return { offset, run, view: { lat: center[0], lng: center[1], zoom } };
-  });
-  const growth: TrackGrowth = { length, distancePerMs, distancesByLine, windows, turns };
+  // Every turn is framed exactly like a stage of its own would be, and the camera simply cuts to
+  // it — there is no flight between two events of one date.
+  const turnViews: GrowthTurn[] = turns.map((turn) => ({
+    offset: turn.offset,
+    run: turn.run,
+    view: turn.events.length ? frameForEvents(turn.events, ts, state, overview, w, h) : view,
+  }));
+  const growth: TrackGrowth = { length, distancePerMs, distancesByLine, windows, turns: turnViews };
   // The camera only rides a single opening point: on a stage that plays several events in turn
   // each one gets its own fixed frame instead, and no flight is flown between them.
-  const canFollow = follow && slotCount <= 1 && closureRun <= 0;
-  const track: FollowTrack | null = canFollow ? {
+  const canFollow = follow && turns.length <= 1 && closureRun <= 0;
+  let longestPoints: PathPoint[] = [];
+  if (canFollow) {
+    let best = 0;
+    plans.forEach((plan) => {
+      const tail = plan.path.points.slice(plan.oldEnd);
+      const head = plan.path.points.slice(0, plan.oldStart + 1).reverse();
+      const tailLen = plan.tailTotal;
+      const headLen = plan.headTotal;
+      if (tailLen >= headLen && tailLen > best) { best = tailLen; longestPoints = tail; }
+      else if (headLen > best) { best = headLen; longestPoints = head; }
+    });
+  }
+  const track: FollowTrack | null = canFollow && longestPoints.length >= 2 ? {
     path: integratePath(measurePath(longestPoints)), zoom,
     // A trailing average lags by at most half its travel window.
     smoothingMs: Math.min(FOLLOW_SMOOTH_MS, actionMs * 0.55, Math.min(w, h) * 0.32 / speedPx),
@@ -394,24 +527,8 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
   let cursor = INTRO_HOLD_MS + INTRO_FLY_MS;
   groups.forEach((evs, index) => {
     const ts = evs[0].ts;
-    const { focusPts, highlightPts } = collectBeatFramingPoints(evs, ts, state);
-    const b = boundsOfPoints(focusPts);
-    const evBounds = boundsOfPoints(highlightPts);
-    let view: View;
-    if (!b) {
-      view = { ...overview };
-    } else {
-      const boxCenter = boundsCenter(b);
-      const evCenter = evBounds ? boundsCenter(evBounds) : boxCenter;
-      const center: LatLng = [boxCenter[0] * 0.65 + evCenter[0] * 0.35, boxCenter[1] * 0.65 + evCenter[1] * 0.35];
-      let zoom: number;
-      if (b.maxLat - b.minLat < 1e-5 && b.maxLng - b.minLng < 1e-5) {
-        zoom = Math.min(16.2, overview.zoom + 1.9);
-      } else {
-        zoom = Math.max(overview.zoom, Math.min(fitZoom(b, safeW, safeH, Math.min(safeW, safeH) * 0.27), overview.zoom + 2.8, 16.5));
-      }
-      view = { lat: center[0], lng: center[1], zoom };
-    }
+    const { highlightPts } = collectBeatFramingPoints(evs, ts, state);
+    let view = frameForEvents(evs, ts, state, overview, safeW, safeH);
     // "Note" beats (and any beat dated today) survey the whole system.
     const surveys = evs.some((e) => e.kind === 'note') || ts === todayTs;
     if (surveys) view = { ...overview };

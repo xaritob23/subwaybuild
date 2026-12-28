@@ -8,8 +8,9 @@ import type { AppState } from '../src/types';
 
 const state: AppState = {
   stations: {
-    a: { id: 'a', name: 'A', latlng: [55.75, 37.6], openDate: '1900-01-01' },
-    b: { id: 'b', name: 'B', latlng: [55.76, 37.62], openDate: '1900-01-01' },
+    // No dates of their own: the line opens as a single event, so the camera can ride its tip.
+    a: { id: 'a', name: 'A', latlng: [55.75, 37.6], openDate: '' },
+    b: { id: 'b', name: 'B', latlng: [55.76, 37.62], openDate: '' },
     c: { id: 'c', name: 'C', latlng: [55.77, 37.64], openDate: '1960-01-01' },
   },
   lines: {

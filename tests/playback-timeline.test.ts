@@ -16,10 +16,15 @@ const station = (id: string, lat: number, lng: number, date: string): Station =>
   id, name: id, latlng: [lat, lng], openDate: date,
 });
 const stop = (id: string): LineNode => ({ type: 'station', id });
+const waypoint = (id: string, lat: number, lng: number, date: string): LineNode => ({
+  type: 'waypoint', id, latlng: [lat, lng], events: [{ id: `${id}_0`, date, latlng: [lat, lng] }],
+});
+// The first three stations carry no date of their own, so the line opens as one event (and the
+// camera can ride its tip); a date that opens several stations plays them one by one instead.
 const stations: Record<string, Station> = {
-  A: station('A', 55.70, 37.50, '1950-01-01'),
-  B: station('B', 55.70, 37.55, '1950-01-01'),
-  C: station('C', 55.73, 37.55, '1950-01-01'),
+  A: station('A', 55.70, 37.50, ''),
+  B: station('B', 55.70, 37.55, ''),
+  C: station('C', 55.73, 37.55, ''),
   D: station('D', 55.76, 37.62, '1960-01-01'),
 };
 const line: Line = {
@@ -87,9 +92,9 @@ function straightFixture(span = 0.18): AppState {
   const date = '1950-01-01';
   return {
     stations: {
-      A: station('A', 55.70, 37.50, date),
-      B: station('B', 55.70, 37.50 + span * 0.01, date),
-      C: station('C', 55.70, 37.50 + span, date),
+      A: station('A', 55.70, 37.50, ''),
+      B: station('B', 55.70, 37.50 + span * 0.01, ''),
+      C: station('C', 55.70, 37.50 + span, ''),
     },
     lines: { L: { ...line, nodes: [stop('A'), stop('B'), stop('C')] } },
   };
@@ -172,23 +177,32 @@ test('a curved track grows by equal distances for equal time steps', () => {
 });
 
 test('two ends grow at the same pace and the shorter one finishes first', () => {
+  // One event extends both ends at once (alignment points added together): the two tips have to
+  // advance by the same distance per millisecond, and the shorter end is simply done sooner.
   const fixture: AppState = {
     stations: {
-      A: station('A', 55.70, 37.50, '1950-01-01'),
-      B: station('B', 55.70, 37.49, '1960-01-01'),
-      C: station('C', 55.70, 37.65, '1960-01-01'),
+      A: station('A', 55.70, 37.51, ''),
+      B: station('B', 55.70, 37.514, ''),
     },
-    lines: { L: { ...line, nodes: [stop('B'), stop('A'), stop('C')] } },
+    lines: {
+      L: {
+        ...line,
+        nodes: [waypoint('w1', 55.70, 37.50, '1960-01-01'), stop('A'), stop('B'), waypoint('w2', 55.70, 37.64, '1960-01-01')],
+      },
+    },
   };
   const tl = buildTimeline(fixture, W, H, { follow: true });
   const beat = beatOn(tl, '1960-01-01');
   assert.ok(beat.growth && beat.follow);
-  const headLength = gap(px(fixture.stations.A.latlng, PATH_REF_ZOOM), px(fixture.stations.B.latlng, PATH_REF_ZOOM));
+  const head = gap(px([55.70, 37.51], PATH_REF_ZOOM), px([55.70, 37.50], PATH_REF_ZOOM));
+  const tail = gap(px([55.70, 37.514], PATH_REF_ZOOM), px([55.70, 37.64], PATH_REF_ZOOM));
+  const already = gap(px([55.70, 37.51], PATH_REF_ZOOM), px([55.70, 37.514], PATH_REF_ZOOM));
+  assert.ok(head < tail, 'the head end is the shorter one here');
   const scale = zoomFactor(beat.follow.zoom);
-  for (const distance of [headLength / 2, headLength * 2]) {
+  for (const distance of [head / 2, head * 1.8]) {
     const frame = evaluateTimeline(tl, beat.holdStartMs + distance / beat.growth.distancePerMs, W, H);
     const drawn = drawnLengths(frame, fixture).get(line.bg) ?? 0;
-    assert.ok(Math.abs(drawn - (distance + Math.min(distance, headLength)) * scale) < 1e-5);
+    assert.ok(Math.abs(drawn - (already + Math.min(distance, head) + Math.min(distance, tail)) * scale) < 1e-5);
   }
 });
 
