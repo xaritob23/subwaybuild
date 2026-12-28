@@ -186,7 +186,7 @@ test('each event of a stage plays like a stage of its own, and the camera glides
   assert.ok(worst < 70, `the camera never jumps (worst step ${worst.toFixed(1)} px)`);
 });
 
-test('a run of stations on one date is followed as one continuous drawing', () => {
+test('a run of stations on one date is drawn without a single pause, under one camera', () => {
   // Five stations open along one line on one date: five events, but one stripe and one camera.
   const P1 = station('P1', 55.703, 37.580, '1960-01-01');
   const P2 = station('P2', 55.708, 37.605, '1960-01-01');
@@ -229,7 +229,15 @@ test('a run of stations on one date is followed as one continuous drawing', () =
   growth.turns.slice(1).forEach((turn, index) => {
     const before = growth.turns[index];
     assert.ok(Math.abs(turn.from - (before.from + before.run)) < 1e-6, 'the next event starts where the drawing stopped');
+    // No pause between two stations: the next one starts drawing the moment the previous stops.
+    assert.ok(
+      Math.abs(turn.timeStart - (before.timeStart + before.growthMs)) < 1e-6,
+      'the stripe never stops between two stations of one date',
+    );
+    assert.equal(turn.restMs, 0, 'a drawing event runs straight on into the next one');
   });
+  const drawnMs = growth.turns.reduce((sum, turn) => sum + turn.growthMs, 0);
+  assert.ok(Math.abs(beat.actionMs - drawnMs) < 1e-6, 'the stage is one continuous drawing, end to end');
 });
 
 test('a line closed as a whole leaves the legend and comes back when it reopens', () => {

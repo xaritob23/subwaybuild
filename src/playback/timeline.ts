@@ -118,7 +118,7 @@ export interface GrowthTurn {
   timeStart: number;
   /** How long this event's track takes to draw — its camera rides the tip for exactly that long. */
   growthMs: number;
-  /** How long the camera rests on the finished tip before gliding to the next event. */
+  /** A beat with no drawing (an event that opens no track) or a breath before a flight. */
   restMs: number;
   /** Frame for an event that draws no track (a passage, a rename) or when the camera is fixed. */
   view: View;
@@ -525,12 +525,12 @@ function planGrowth(
   }
   const distancePerMs = length / actionMs;
   /**
-   * Every event of the date plays in turn, each with its own pause so its rings and its counter
-   * change are seen before the next one starts. The camera is what has to stay continuous: events
-   * that keep drawing the same line are one unbroken run, so they share a single camera path, a
-   * single zoom and a single trailing window — the tip is followed from the first station to the
-   * last without the camera ever being reset at a station boundary. Only when the date hops to
-   * another line does the camera fly, and it flies from where it actually stands.
+   * The events of a date settle one after another, but nothing stops in between: a stripe is drawn
+   * at one pace from the first station of the date to the last, and its stations appear under the
+   * tip as it reaches them. Events that keep drawing the same line are one unbroken run, so they
+   * share a single camera path, a single zoom and a single trailing window — the camera rides the
+   * whole run without ever being reset, which is what keeps the shot smooth. Only when the date
+   * hops to another line does the camera fly, and it flies from where it actually stands.
    */
   const ride = follow && closureRun <= 0;
   interface Leg { track: FollowTrack; length: number }
@@ -630,11 +630,12 @@ function planGrowth(
     });
   }
 
-  // The pause after an event: its rings and counter change play out while the drawing rests.
+  // A drawing event runs straight on into the next one: no pause between two stations of a date.
+  // Only an event with no track of its own (a passage, a rename) needs a beat to be seen at all.
   parts.forEach((part, index) => {
     const next = index + 1 < parts.length ? parts[index + 1] : null;
     const sameRun = Boolean(part.leg && next?.leg === part.leg);
-    part.restMs = part.draws ? (sameRun ? 300 : 520) : (sameRun ? 260 : 340);
+    part.restMs = part.draws ? 0 : sameRun ? 240 : 300;
   });
 
   const turnViews: GrowthTurn[] = parts.map((part) => {
