@@ -328,13 +328,16 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
   const fileRef = useRef<HTMLInputElement>(null);
   const toastTimer = useRef<number | undefined>(undefined);
 
-  // The editor draws on the same base map as the animation — one project, one map. The dark
-  // app theme is a UI preference and never swaps the tiles under the drawing.
-  const editorBasemap = settings.design.basemap;
-  const editorTilesKey = (BASEMAPS[editorBasemap as keyof typeof BASEMAPS]?.url ? editorBasemap : 'esri-light') as TilesKey;
+  // The editor has a base map of its own (OSM by default): it is a working surface, not a
+  // frame of the film, so it is an app preference. The animation keeps its own basemap in the
+  // project design — pale Esri by default, selectable in Design → Basemap.
+  const editorBasemap = appSettings.editorBasemap;
+  const editorTilesKey = (BASEMAPS[editorBasemap]?.url ? editorBasemap : 'osm') as TilesKey;
   const setEditorBasemap = (id: string) => {
     resetBasemapAvailability();
-    setSettings((prev) => ({ ...prev, design: { ...prev.design, basemap: resolveBasemapId(id) ?? prev.design.basemap } }));
+    const next = resolveBasemapId(id);
+    if (!next) return;
+    setAppSettings((prev) => ({ ...prev, editorBasemap: next }));
   };
 
   const events: MapEvent[] = useMemo(() => deriveEvents(state), [state]);
@@ -1156,7 +1159,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     savedAt: new Date().toISOString(),
     stations: state.stations, lines: state.lines, transfers: state.transfers ?? {}, closures: state.closures ?? {}, notes: state.notes ?? {}, captions: state.captions ?? {},
     playerSettings: settings,
-    settings: { dark, tilesKey: editorBasemap, editorDate, recordMoves },
+    settings: { dark, tilesKey: settings.design.basemap, editorDate, recordMoves },
   });
 
   const saveToFile = () => {
@@ -1630,10 +1633,10 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
         />
 
         <div className="absolute right-3 top-3 z-[750]">
-          <select aria-label="Map tiles" value={editorBasemap} onChange={(e) => setEditorBasemap(e.target.value)}
-            title="The editor shows the same map as the animation"
+          <select aria-label={t('Editor map')} value={editorBasemap} onChange={(e) => setEditorBasemap(e.target.value)}
+            title={t('Base map of the editor only — the animation has its own map in Design')}
             className="rounded-md border border-[var(--border)] bg-[var(--panel)] px-2 py-1 text-[11px] font-semibold text-[var(--text)] shadow">
-            {BASEMAP_ORDER.map((id) => <option key={id} value={id}>{BASEMAPS[id].label}</option>)}
+            {BASEMAP_ORDER.filter((id) => BASEMAPS[id].url).map((id) => <option key={id} value={id}>{t(BASEMAPS[id].label)}</option>)}
           </select>
         </div>
 
