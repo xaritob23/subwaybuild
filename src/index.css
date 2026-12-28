@@ -62,7 +62,8 @@ html, body, #root {
   width: 14px;
   height: 14px;
   border-radius: 50%;
-  background: var(--panel);
+  /* The station dot belongs to the map, not to the app chrome: it stays white on any theme. */
+  background: #ffffff;
   border: 3px solid #888;
   cursor: pointer;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
@@ -73,10 +74,9 @@ html, body, #root {
 .sdot.xfer {
   width: 18px;
   height: 18px;
-  border: 3px solid var(--panel);
+  border: 3px solid #ffffff;
   box-shadow: 0 0 0 2px #333, 0 2px 6px rgba(0, 0, 0, 0.4);
 }
-[data-theme="dark"] .sdot.xfer { box-shadow: 0 0 0 2px #eee, 0 2px 6px rgba(0, 0, 0, 0.5); }
 .sdot.sel {
   transform: scale(1.35);
   box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 45%, transparent);
@@ -121,7 +121,7 @@ path.closure-seg-hit { cursor: pointer; pointer-events: stroke !important; }
 .wpt {
   width: 12px;
   height: 12px;
-  background: var(--panel);
+  background: #ffffff;
   border: 3px solid #777;
   border-radius: 50%;
   cursor: grab;

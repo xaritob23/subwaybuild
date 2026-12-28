@@ -11,7 +11,7 @@ import {
 import { basemapOf, type BasemapProvider } from '../mapTiles';
 import { cachedTile, requestTile, TILE_BUDGET, tileFrame, tilePlan, tileWaiting } from './tiles';
 import { measurePath, PATH_REF_ZOOM, projectPath, slicePath, vertexAtDistance } from './path';
-import type { TimelineBeat, View } from './timeline';
+import { windowsArrival, windowsTravel, windowsTravelled, type LineWindows, type TimelineBeat, type View } from './timeline';
 import { computeNetworkStats, formatKm, type NetworkStats } from './stats';
 import { chainAnchor, closureTracks, lineTracksAt, trackSegments } from './track';
 
@@ -491,7 +491,7 @@ interface MiniPiece {
   /** Range that was already on the map before the beat (null = the run is fully grown). */
   old: { from: number; to: number; span: number } | null;
   /** This chain's slice of the stage's travel, when a date plays several events in turn. */
-  win: { offset: number; run: number } | null;
+  win: LineWindows | null;
 }
 /** What the inset should reveal: the network as of the running beat, plus the living trail. */
 export interface MiniReveal {
@@ -500,9 +500,9 @@ export interface MiniReveal {
   /** Distance travelled by the tips, in projected px at PATH_REF_ZOOM (null = fall back to progress). */
   travelled: number | null;
   progress: number;
-  /** The stage's whole run and the per-chain slices of it (see `TimelineBeat.growth`). */
+  /** The stage's whole run and the per-chain pieces of it (see `TimelineBeat.growth`). */
   total: number;
-  windows: ReadonlyMap<string, { offset: number; run: number }>;
+  windows: ReadonlyMap<string, LineWindows>;
 }
 const miniCache = new WeakMap<AppState, Map<string, MiniPiece[]>>();
 
@@ -570,11 +570,9 @@ function miniLinesAt(pieces: MiniPiece[], reveal: MiniReveal | null): MiniLine[]
     if (reveal && piece.old) {
       // Both tips of the opening run travel the same distance, exactly like the stripe — and a
       // chain that is queued behind another event of the same date only starts when its turn comes.
-      const travelled = piece.win
-        ? Math.max(0, Math.min(piece.win.run, stageTravelled - piece.win.offset))
-        : stageTravelled;
-      from = Math.max(from, piece.old.from - travelled);
-      to = Math.min(to, piece.old.to + travelled);
+      const travelled = windowsTravelled(piece.win, stageTravelled);
+      from = Math.max(from, piece.old.from - travelled.head);
+      to = Math.min(to, piece.old.to + travelled.tail);
     }
     if (to - from < 1e-6) return;
     const pts = sliceLatLngByDistance(piece.pts, piece.dist, from, to);
@@ -920,16 +918,14 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
         // The stage's whole run, end to end — and this chain's own slice of it. A date with
         // several events queues their chains up, so they grow one after another.
         const win = growth?.windows.get(track.key);
-        const ownRun = win?.run ?? Math.max(startDistance, (distances?.[maxVert] ?? 0) - endDistance);
+        const ownRun = Math.max(startDistance, (distances?.[maxVert] ?? 0) - endDistance);
         const longest = growth?.length ?? ownRun;
         if (distances) {
           const stageTravelled = o.growthDistance ?? actionProgress * longest;
-          const travelled = win
-            ? Math.max(0, Math.min(ownRun, stageTravelled - win.offset))
-            : stageTravelled;
+          const travelled = windowsTravelled(win, stageTravelled);
           // Both ends advance by the same distance; a shorter run simply finishes sooner.
-          drawFrom = travelled > 0 ? vertexAtDistance(distances, startDistance - travelled) : oldStart;
-          drawTo = travelled > 0 ? vertexAtDistance(distances, endDistance + travelled) : oldEnd;
+          drawFrom = travelled.head > 0 ? vertexAtDistance(distances, startDistance - travelled.head) : oldStart;
+          drawTo = travelled.tail > 0 ? vertexAtDistance(distances, endDistance + travelled.tail) : oldEnd;
         }
 
         const seen = new Set<string>();
@@ -944,9 +940,10 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
           const v = rel * stepMul;
           // Arrival is measured on the stage's clock: distance still to cover before this chain's
           // stripe reaches the platform, plus everything the earlier events of the date took.
-          const at = distances && longest > 0 ? Math.min(1, Math.max(0,
-            (win?.offset ?? 0) + Math.max(0, startDistance - (distances[v] ?? 0), (distances[v] ?? 0) - endDistance),
-          ) / longest) : 0;
+          const at = distances && longest > 0 ? Math.min(1, Math.max(0, Math.max(
+            windowsArrival(win, 'head', Math.max(0, startDistance - (distances[v] ?? 0))),
+            windowsArrival(win, 'tail', Math.max(0, (distances[v] ?? 0) - endDistance)),
+          )) / longest) : 0;
           if (!wasServed) {
             const prevNew = newServiceReach.get(sid);
             if (prevNew === undefined || at > prevNew) newServiceReach.set(sid, at);
@@ -1683,7 +1680,7 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
       if (actionTs === null) return 1;
       const win = growth?.windows.get(lineId);
       const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
-      if (win) return clamp01((stageTravelled - win.offset) / Math.max(1e-6, win.run));
+      if (win) return clamp01(windowsTravel(win, stageTravelled));
       if (growth && growth.length > 0) return clamp01(stageTravelled / growth.length);
       return clamp01(o.eventProgress ?? o.actionProgress);
     };

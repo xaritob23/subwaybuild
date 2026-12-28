@@ -134,6 +134,8 @@ interface GrowthTrack {
   path: MeasuredPath;
   oldStart: number;
   oldEnd: number;
+  /** Path vertex of each station of this chain — lets one event own its own piece of the growth. */
+  stationVertices: ReadonlyMap<string, number>;
 }
 
 /** Measure the settled geometry once, including on days with a simultaneous realignment. */
@@ -143,7 +145,14 @@ export function growthTracksAt(state: AppState, ts: number): GrowthTrack[] {
     if (lineClosureState(line, state, ts).wholeLineVanished) return;
     lineTracksAt(line, state, ts, ts, 0, 1).forEach((track) => {
       if (track.oldStart === 0 && track.oldEnd === track.maxVert) return;
-      out.push({ lineId: track.key, path: measurePath(projectPath(track.fullPath)), oldStart: track.oldStart, oldEnd: track.oldEnd });
+      const stationVertices = new Map<string, number>();
+      track.validNodes.forEach((n, idx) => {
+        if (n.type === 'station') stationVertices.set(n.id, (idx - track.origin) * track.stepMul);
+      });
+      out.push({
+        lineId: track.key, path: measurePath(projectPath(track.fullPath)),
+        oldStart: track.oldStart, oldEnd: track.oldEnd, stationVertices,
+      });
     });
   });
   return out;

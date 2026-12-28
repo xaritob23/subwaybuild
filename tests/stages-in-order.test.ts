@@ -4,7 +4,7 @@ import type { AppState, Line, LineNode, Station } from '../src/types';
 import { DEFAULT_PLAYER_SETTINGS } from '../src/types';
 import { parseDate, projectLL } from '../src/geo';
 import { PATH_REF_ZOOM } from '../src/playback/path';
-import { buildTimeline, evaluateTimeline } from '../src/playback/timeline';
+import { buildTimeline, evaluateTimeline, windowsTravelled } from '../src/playback/timeline';
 import { legendLineIds, minimapLines } from '../src/playback/render';
 
 const W = 960;
@@ -49,30 +49,54 @@ test('two events on one date are grown one after another, not all at once', () =
   const beat = beatOn(tl, '1960-01-01');
   assert.ok(beat.growth, 'the stage grows track');
   assert.ok(beat.events.length >= 2, 'both changes land on the same date');
-  const { windows, length } = beat.growth;
-  assert.equal(windows.size, 2, 'each line gets its own turn');
-  const first = windows.get('L1');
-  const second = windows.get('L2');
-  assert.ok(first && second);
-  assert.equal(first.offset, 0, 'the first line starts the stage');
-  assert.ok(Math.abs(second.offset - first.run) < 1e-6, 'the second line starts exactly when the first finishes');
-  assert.ok(Math.abs(length - (first.run + second.run)) < 1e-6, 'the stage lasts for both of them');
+  const { windows, length, turns } = beat.growth;
+  assert.equal(windows.size, 2, 'both lines are on the stage');
+  const first = windows.get('L1')!.tail;
+  const second = windows.get('L2')!.tail;
+  assert.equal(first[0].offset, 0, 'the first line starts the stage');
+  const l1End = Math.max(...first.map((w) => w.offset + w.run));
+  const l2Start = Math.min(...second.map((w) => w.offset));
+  assert.ok(Math.abs(l2Start - l1End) < 1e-6, 'the second line starts exactly when the first finishes');
+  const drawn = Math.max(...[...first, ...second].map((w) => w.offset + w.run));
+  assert.ok(Math.abs(length - drawn) < 1e-6, 'the stage lasts for both of them');
   assert.equal(beat.follow, null, 'the camera stays put so both events are seen');
+  assert.ok(turns.length >= 2, 'every event of the date gets its own turn');
 });
 
-test('a date with a single event keeps the plain one-slot growth and the following camera', () => {
+test('two stations of one line on one date are played one after the other', () => {
   const state = stateOf(
     { A, B, E, F },
     { L1: line('L1', '#e53935', ['A', 'B', 'E', 'F']) },
   );
   const tl = timeline(state);
   const beat = beatOn(tl, '1960-01-01');
+  const growth = beat.growth!;
+  assert.equal(beat.events.length, 2, 'two stations open on the same date');
+  assert.equal(growth.turns.length, 2, 'so the date plays in two turns');
+  const [first, second] = growth.windows.get('L1')!.tail;
+  assert.ok(first && second, 'the two stations own two pieces of the same stripe');
+  assert.equal(first.offset, 0);
+  assert.equal(first.from, 0);
+  assert.ok(Math.abs(first.from + first.run - second.from) < 1e-6, 'the pieces are contiguous');
+  assert.ok(Math.abs(second.offset - first.run) < 1e-6, 'the second one starts when the first is done');
+  // The first station is reached exactly when the first turn ends, the second one at the very end.
+  assert.ok(Math.abs(windowsTravelled(growth.windows.get('L1'), first.run).tail - first.run) < 1e-6);
+  assert.ok(Math.abs(windowsTravelled(growth.windows.get('L1'), growth.length).tail - (first.run + second.run)) < 1e-6);
+});
+
+test('a date with a single event keeps the plain one-slot growth and the following camera', () => {
+  const state = stateOf(
+    { A, B, E },
+    { L1: line('L1', '#e53935', ['A', 'B', 'E']) },
+  );
+  const tl = timeline(state);
+  const beat = beatOn(tl, '1960-01-01');
   assert.ok(beat.growth);
   assert.equal(beat.growth.windows.size, 1);
-  const win = beat.growth.windows.get('L1');
-  assert.ok(win);
-  assert.equal(win.offset, 0);
-  assert.ok(Math.abs(win.run - beat.growth.length) < 1e-6);
+  const win = beat.growth.windows.get('L1')!.tail;
+  assert.equal(win.length, 1);
+  assert.equal(win[0].offset, 0);
+  assert.ok(Math.abs(win[0].run - beat.growth.length) < 1e-6);
   assert.ok(beat.follow, 'a single opening point is still ridden by the camera');
 });
 
@@ -81,7 +105,7 @@ test('the queued lines are not drawn in the inset before their turn', () => {
   const tl = timeline(state);
   const beat = beatOn(tl, '1960-01-01');
   const growth = beat.growth!;
-  const win = growth.windows.get('L2')!;
+  const win = growth.windows.get('L2')!.tail[0];
 
   const SECOND = '#2e7d32';
   const trailLength = (lines: ReturnType<typeof minimapLines>, color?: string) => {
@@ -111,21 +135,20 @@ test('the queued lines are not drawn in the inset before their turn', () => {
 test('each event of a stage gets the frame it would get on its own, and the camera cuts to it', () => {
   // L1 gets a short extension, L2 a long one: as separate stages they would be framed differently.
   const Short = station('S', 55.7005, 37.5750, '1960-01-01');
-  const Long1 = station('M', 55.740, 37.830, '1960-01-01');
-  const Long2 = station('N', 55.740, 37.990, '1960-01-01');
+  const Long1 = station('M', 55.740, 37.990, '1960-01-01');
   const state = stateOf(
-    { A, B, C, D, [Short.id]: Short, [Long1.id]: Long1, [Long2.id]: Long2 },
+    { A, B, C, D, [Short.id]: Short, [Long1.id]: Long1 },
     {
       L1: line('L1', '#e53935', ['A', 'B', Short.id]),
-      L2: line('L2', '#2e7d32', ['C', 'D', Long1.id, Long2.id]),
+      L2: line('L2', '#2e7d32', ['C', 'D', Long1.id]),
     },
   );
   const tl = timeline(state);
   const beat = beatOn(tl, '1960-01-01');
   const growth = beat.growth!;
   assert.equal(growth.turns.length, 2, 'one turn per event of the date');
-  const shortRun = growth.windows.get('L1')!;
-  const longRun = growth.windows.get('L2')!;
+  const shortRun = growth.windows.get('L1')!.tail[0];
+  const longRun = growth.windows.get('L2')!.tail[0];
   const turnFor = (win: { offset: number }) => growth.turns.find((t) => Math.abs(t.offset - win.offset) < 1e-6)!;
   const shortTurn = turnFor(shortRun);
   const longTurn = turnFor(longRun);

@@ -107,7 +107,11 @@ test('the mini trail never runs ahead of the stripe toward the far end', () => {
 });
 
 test('a brand-new first section grows from its start, like the big map', () => {
-  const state = stateOf({ A, B }, lineOf(['A', 'B'], '1950-01-01'));
+  // No dates on the stations: the line opens as one event, so the whole stripe grows in one run.
+  const state = stateOf(
+    { A: { ...A, openDate: '' }, B: { ...B, openDate: '' } },
+    lineOf(['A', 'B'], '1950-01-01'),
+  );
   const tl = timeline(state);
   const beat = tl.beats[0];
   const sample = evaluateTimeline(tl, beat.holdStartMs + (beat.holdEndMs - beat.holdStartMs) * 0.4, W, H);
