@@ -116,6 +116,8 @@ export interface GrowthTurn {
   timeStart: number;
   /** How long this event's track takes to draw — its camera rides the tip for exactly that long. */
   growthMs: number;
+  /** How long the camera rests on the finished tip before gliding to the next event. */
+  restMs: number;
   /** Frame for an event that draws no track (a passage, a rename) or when the camera is fixed. */
   view: View;
   /** Camera riding the drawing tip of this event's own piece of track, exactly like a stage of its own. */
@@ -520,22 +522,17 @@ function planGrowth(
    * changes read as several events instead of one long action.
    */
   const ride = follow && closureRun <= 0;
-  // The breathing room after an event, before the next one starts: the same hold a lone stage gets.
-  const betweenMs = HOLD_MS - ACTION_MS;
   let time = 0;
-  const turnViews: GrowthTurn[] = turns.map((turn, index) => {
+  const turnViews: GrowthTurn[] = turns.map((turn) => {
     const turnView = turn.events.length ? frameForEvents(turn.events, ts, state, overview, w, h) : view;
     const draws = turn.pieces.length > 0 || turn.run > 1e-9;
     const growthMs = draws ? turn.run / distancePerMs : 0;
     const timeStart = time;
-    const kind = turn.events[0]?.kind;
-    // A station popping without any track to draw (the first station of a brand-new line) only
-    // needs a short beat; a passage or a rename keeps the full pause so its ring is seen.
-    const gap = index === turns.length - 1 ? 0
-      : draws ? betweenMs
-        : kind === 'station' || kind === 'line' ? Math.round(betweenMs * 0.4) : betweenMs;
-    time += growthMs + gap;
-    const base = { offset: turn.offset, run: turn.run, timeStart, growthMs, view: turnView };
+    // The pause after an event is the time its camera needs: a moment on the finished tip (rings,
+    // counters) and then a flight to wherever the next event starts — never a jump.
+    const restMs = draws ? 520 : 340;
+    time += growthMs + restMs;
+    const base = { offset: turn.offset, run: turn.run, timeStart, growthMs, restMs, view: turnView };
     if (!ride) return { ...base, follow: null };
     // Framing of this event on its own — exactly the rule a stage of its own would get, including
     // a stage that was given a time of its own.
@@ -564,11 +561,22 @@ function planGrowth(
       },
     };
   });
+  // Where the camera has to travel between two events decides how long the glide takes, exactly
+  // like the flight between two stages does.
+  if (turnViews.length > 1) {
+    let at = turnViews[0].timeStart;
+    turnViews.forEach((turn, index) => {
+      turn.timeStart = at;
+      at += turn.growthMs + turn.restMs;
+      const next = turnViews[index + 1];
+      if (next) at += flyDurationMs(turnOut(turn), turnIn(next));
+    });
+    actionMs = at;
+  }
   const growth: TrackGrowth = { length, distancePerMs, distancesByLine, windows, turns: turnViews };
   // A single event keeps the plain stage camera; a date with several of them uses the turns.
   const track: FollowTrack | null = turnViews.length === 1 ? turnViews[0].follow : null;
-  // Each event of the date takes its own turn, with the pause it would get on a stage of its own.
-  return { growth, track, actionMs: turns.length > 1 ? time : actionMs };
+  return { growth, track, actionMs };
 }
 
 function viewAtPoint(point: PathPoint, zoom: number): View {
@@ -780,13 +788,27 @@ export function evaluateTimeline(tl: BuiltTimeline, uMs: number, w: number, h: n
       const turns = b.growth?.turns ?? [];
       if (turns.length > 1 && distance !== null && b.growth) {
         // Several events on one date: each plays exactly like a stage of its own — its own camera
-        // riding its own piece of track, a pause for its rings, then a hard cut to the next one.
-        let turn = turns[0];
-        for (const candidate of turns) if (candidate.timeStart <= elapsed) turn = candidate;
-        const local = Math.max(0, Math.min(turn.run, (elapsed - turn.timeStart) * b.growth.distancePerMs));
+        // riding its own piece of track — and the camera glides from the end of one event to the
+        // start of the next while the drawing rests, instead of jumping there.
+        let index = 0;
+        for (let i = 0; i < turns.length; i++) if (turns[i].timeStart <= elapsed) index = i;
+        const turn = turns[index];
+        // The drawing stops at the end of the event's piece, but its camera keeps settling on the
+        // finished tip — exactly like a lone stage does when its stripe is complete.
+        const own = Math.max(0, (elapsed - turn.timeStart) * b.growth.distancePerMs);
+        const local = Math.min(turn.run, own);
         distance = turn.offset + local;
-        if (turn.follow) {
-          const point = trailingPoint(turn.follow.path, local, turn.follow.smoothingMs * b.growth.distancePerMs);
+        const next = turns[index + 1];
+        // The drawing stops when the event's piece is done; the rest of the gap is spent resting
+        // on the tip (rings, counters) and then flying to where the next event starts.
+        const restStart = turn.timeStart + turn.growthMs;
+        const gapMs = next ? Math.max(1, next.timeStart - restStart) : 0;
+        const restMs = Math.min(turn.restMs, gapMs);
+        if (next && elapsed > restStart + restMs) {
+          const p = Math.min(1, (elapsed - restStart - restMs) / Math.max(1, gapMs - restMs));
+          view = flyBetween(turnOut(turn), turnIn(next), p, overview.zoom, w, h);
+        } else if (turn.follow) {
+          const point = trailingPoint(turn.follow.path, own, turn.follow.smoothingMs * b.growth.distancePerMs);
           view = viewAtPoint(point, turn.follow.zoom);
         } else {
           view = turn.view;
