@@ -132,7 +132,7 @@ test('the queued lines are not drawn in the inset before their turn', () => {
   assert.ok(trailLength(running, SECOND) > trailLength(queue, SECOND) + 5, 'the second line grows on its own turn');
 });
 
-test('each event of a stage gets the frame it would get on its own, and the camera cuts to it', () => {
+test('each event of a stage plays like a stage of its own, and the camera cuts to the next one', () => {
   // L1 gets a short extension, L2 a long one: as separate stages they would be framed differently.
   const Short = station('S', 55.7005, 37.5750, '1960-01-01');
   const Long1 = station('M', 55.740, 37.990, '1960-01-01');
@@ -152,17 +152,26 @@ test('each event of a stage gets the frame it would get on its own, and the came
   const turnFor = (win: { offset: number }) => growth.turns.find((t) => Math.abs(t.offset - win.offset) < 1e-6)!;
   const shortTurn = turnFor(shortRun);
   const longTurn = turnFor(longRun);
-  // Each turn looks at its own event, not at the middle of the whole stage.
-  assert.ok(Math.abs(shortTurn.view.lat - 55.700) < 0.01, 'the short extension is framed on its own area');
-  assert.ok(Math.abs(longTurn.view.lat - 55.740) < 0.01, 'the long extension is framed on its own area');
-  assert.ok(shortTurn.view.zoom >= longTurn.view.zoom, 'a shorter run is never framed wider than a longer one');
+  // Every event rides its own tip, exactly like a stage of its own.
+  assert.ok(shortTurn.follow && longTurn.follow, 'each event has its own camera along its own drawing');
+  assert.ok(shortTurn.follow.zoom >= longTurn.follow.zoom, 'a shorter run is never framed wider than a longer one');
 
-  const at = (travelled: number) => evaluateTimeline(tl, beat.holdStartMs + travelled / growth.distancePerMs, W, HGT);
-  const inShort = at(shortRun.offset + shortRun.run * 0.5).view;
-  const inLong = at(longRun.offset + longRun.run * 0.5).view;
-  // A cut, not a flight: at any moment the view is exactly one turn's frame.
-  assert.deepEqual({ lat: inShort.lat, lng: inShort.lng, zoom: inShort.zoom }, shortTurn.view);
-  assert.deepEqual({ lat: inLong.lat, lng: inLong.lng, zoom: inLong.zoom }, longTurn.view);
+  const at = (ms: number) => evaluateTimeline(tl, beat.holdStartMs + ms, W, HGT).view;
+  const toPx = (v: { lat: number; lng: number }) => projectLL([v.lat, v.lng], PATH_REF_ZOOM);
+  // The camera follows its own event, not the middle of the whole stage.
+  assert.ok(Math.abs(at(shortTurn.growthMs * 0.5).lat - 55.700) < 0.02, 'the short extension is watched on its own area');
+  assert.ok(Math.abs(at(longTurn.timeStart + longTurn.growthMs * 0.5).lat - 55.740) < 0.02, 'the long extension is watched on its own area');
+
+  // A cut, not a flight: right after the boundary the camera is already on the next event's tip.
+  const cut = toPx(at(longTurn.timeStart + 1));
+  const head = longTurn.follow.path.points[0];
+  assert.ok(Math.hypot(cut.x - head.x, cut.y - head.y) < 3, 'the camera is already at the next event');
+  assert.equal(at(longTurn.timeStart + 1).zoom, longTurn.follow.zoom);
+
+  // The pause between two events belongs to the one that just finished: the camera rests on it.
+  const beforePause = toPx(at(shortTurn.timeStart + shortTurn.growthMs - 5));
+  const inPause = toPx(at(shortTurn.timeStart + shortTurn.growthMs + 600));
+  assert.ok(Math.hypot(inPause.x - beforePause.x, inPause.y - beforePause.y) < 5, 'the camera rests during the pause');
 });
 
 test('a line closed as a whole leaves the legend and comes back when it reopens', () => {
