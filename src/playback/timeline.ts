@@ -105,7 +105,11 @@ export interface GrowthPart {
   run: number;
   actionMs: number;
   growth: TrackGrowth | null;
+  /** The camera of the whole date — the same for every stage of it. Null = a still `view`. */
   track: FollowTrack | null;
+  /** Where along that track the stage opens, and where the stage leaves it. */
+  followFrom: number;
+  followEnd: number;
 }
 
 export interface TimelineBeat {
@@ -127,6 +131,10 @@ export interface TimelineBeat {
   growth: TrackGrowth | null;
   /** Set when the camera travels with the opening point on this beat (null = framed `view`). */
   follow: FollowTrack | null;
+  /** Distance along `follow` where this stage starts riding (stages of one date share the run). */
+  followFrom?: number;
+  /** Distance along `follow` the camera stands at when the stage ends. */
+  followEnd?: number;
   holdStartMs: number;
   holdEndMs: number;
 }
@@ -502,49 +510,85 @@ function planGrowth(
   }
   const wholeGrowth: TrackGrowth = { length, distancePerMs: length / Math.max(1e-6, wholeActionMs), distancesByLine, windows };
 
-  /** The camera path of one piece of a stripe, framed the way a stage of that shape is framed. */
-  const pieceTrack = (piece: TrackPiece): FollowTrack | null => {
-    const points = piecePoints(piece);
-    if (points.length < 2 || piece.run <= 1e-9) return null;
-    const runMs = stageMs !== null
-      ? Math.max(250, stageMs * (piece.run / Math.max(length, 1e-9)))
-      : null;
-    const pieceLo = runMs !== null
+  const ride = follow && closureRun <= 0;
+  /**
+   * One tip per event: the longest piece owns the camera (an event that opens both ends at once).
+   * A date is ridden as one unbroken run of one line; anything more — a second line, a run that
+   * jumps — is framed as a whole and the drawing carries on under a still camera.
+   */
+  const tips: (TrackPiece | null)[] = turns.map((turn) => {
+    let tip: TrackPiece | null = null;
+    for (const piece of turn.pieces) if (!tip || piece.run > tip.run) tip = piece;
+    return tip && tip.run > 1e-9 ? tip : null;
+  });
+  const runPieces: TrackPiece[] = [];
+  let unbroken = true;
+  let lastTip: TrackPiece | null = null;
+  for (const tip of tips) {
+    if (!tip) continue;
+    if (lastTip && (
+      lastTip.plan !== tip.plan || lastTip.side !== tip.side
+      || Math.abs(lastTip.from + lastTip.run - tip.from) > 1e-6
+    )) unbroken = false;
+    lastTip = tip;
+    runPieces.push(tip);
+  }
+
+  /** The camera path of the date's unbroken run, framed the way a stage of that shape is framed. */
+  const runTrack = (pieces: TrackPiece[]): FollowTrack | null => {
+    const points: PathPoint[] = [];
+    for (const piece of pieces) {
+      for (const point of piecePoints(piece)) {
+        const last = points[points.length - 1];
+        if (last && Math.hypot(last.x - point.x, last.y - point.y) < 1e-6) continue;
+        points.push(point);
+      }
+    }
+    if (points.length < 2) return null;
+    const run = pieces.reduce((sum, piece) => sum + piece.run, 0);
+    if (run <= 1e-9) return null;
+    const runMs = stageMs !== null ? Math.max(250, stageMs * (run / Math.max(length, 1e-9))) : null;
+    const runLo = runMs !== null
       ? Math.max(1.5, Math.min(view.zoom + 0.5, overview.zoom - 0.8))
       : lo;
     const wanted = runMs !== null
-      ? Z_REF + Math.log2((speedPx * runMs) / piece.run)
-      : Z_REF + Math.log2((Math.min(w, h) * 1.6) / piece.run);
-    const zoom = Math.max(1.5, Math.min(Math.max(wanted, pieceLo), hi));
-    const actionMs = runMs ?? piece.run / (speedPx / Math.pow(2, zoom - Z_REF));
+      ? Z_REF + Math.log2((speedPx * runMs) / run)
+      : Z_REF + Math.log2((Math.min(w, h) * 1.6) / run);
+    const runZoom = Math.max(1.5, Math.min(Math.max(wanted, runLo), hi));
+    const pace = runMs !== null ? run / runMs : speedPx / Math.pow(2, runZoom - Z_REF);
     // A trailing average lags by at most half its travel window, so it never runs ahead.
-    const smoothingMs = Math.min(FOLLOW_SMOOTH_MS, actionMs * 0.55, Math.min(w, h) * 0.32 / speedPx);
+    const smoothingMs = Math.min(FOLLOW_SMOOTH_MS, (run / pace) * 0.55, Math.min(w, h) * 0.32 / speedPx);
     return {
       path: integratePath(measurePath(points)),
-      zoom,
+      zoom: runZoom,
       smoothingMs,
-      window: smoothingMs * (piece.run / actionMs),
+      window: smoothingMs * pace,
     };
   };
 
-  const ride = follow && closureRun <= 0;
+  const track = ride && unbroken ? runTrack(runPieces) : null;
+  const runLength = runPieces.reduce((sum, piece) => sum + piece.run, 0);
+  /** Screen-space pace of the date's run — the same for every one of its stages. */
+  const runPace = track
+    ? (stageMs !== null
+      ? runLength / Math.max(250, stageMs * (runLength / Math.max(length, 1e-9)))
+      : speedPx / Math.pow(2, track.zoom - Z_REF))
+    : 0;
+
   /**
-   * One stage per event, each framed and timed as if it were alone on its date: a station of a
-   * date that opens four of them looks exactly like a station that opens on its own. The camera of
-   * such a stage rides the piece of track that event draws, and only when it draws one.
+   * One stage per event — its own row in the strip, its own time — but the date keeps one camera:
+   * every stage of a date rides the same run from where the previous stage left it, so the shot
+   * never re-frames, never hops and never pauses between two changes of the same date.
    */
+  let ridden = 0;
   const parts: GrowthPart[] = turns.map((turn, turnIndex) => {
-    const partView = turn.events.length ? frameForEvents(turn.events, ts, state, overview, w, h) : view;
-    // One tip per event: the longest piece owns the camera (an event that opens both ends at once).
-    let tip: TrackPiece | null = null;
-    for (const piece of turn.pieces) if (!tip || piece.run > tip.run) tip = piece;
-    const run = tip && tip.run > 1e-9 ? tip.run : 0;
-    const track = run > 1e-9 && ride ? pieceTrack(tip!) : null;
-    // A stage the camera rides is timed on its own piece; a stage watched as a whole (a closure,
-    // the overview) keeps the pace of the whole date so its retreat reads like an opening does.
-    const actionMs = stageMs !== null
-      ? Math.max(250, stageMs * (run / Math.max(length, 1e-9)))
-      : run / (speedPx / Math.pow(2, (track ? track.zoom : wholeZoom) - Z_REF));
+    const tip = tips[turnIndex];
+    const run = tip?.run ?? 0;
+    const actionMs = track
+      ? run / runPace
+      : run / (stageMs !== null
+        ? (length / Math.max(250, stageMs))
+        : speedPx / Math.pow(2, wholeZoom - Z_REF));
     // Everything the date has drawn up to this stage, with the offsets rebased on the start of the
     // stage: the pieces of the earlier stages are complete the moment it opens, so the stripe —
     // and the mini-map trail — never snap back between two stages of one date.
@@ -557,15 +601,24 @@ function planGrowth(
         ownWindows.set(piece.plan.lineId, entry);
       }
     });
+    const followFrom = track ? ridden : 0;
+    const followEnd = track
+      ? turnIndex === turns.length - 1
+        ? track.path.length + track.window
+        : followFrom + run
+      : 0;
+    if (track) ridden += run;
     return {
       events: turn.events,
-      view: partView,
+      view,
       run,
       actionMs: run > 1e-9 ? actionMs : 0,
       growth: run > 1e-9
         ? { length: run, distancePerMs: run / Math.max(1e-6, actionMs), distancesByLine, windows: ownWindows }
         : null,
       track,
+      followFrom,
+      followEnd,
     };
   });
 
@@ -580,14 +633,13 @@ function viewAtPoint(point: PathPoint, zoom: number): View {
 /** Camera at the start of a beat's hold (where the flight toward the beat lands). */
 function camIn(b: TimelineBeat): View {
   if (!b.follow) return b.view;
-  return viewAtPoint(b.follow.path.points[0], b.follow.zoom);
+  return viewAtPoint(trailingPoint(b.follow.path, b.followFrom ?? 0, b.follow.window), b.follow.zoom);
 }
 
 /** Camera at the end of a beat's hold (used to time the flight to the next beat). */
 function camOut(b: TimelineBeat): View {
   if (!b.follow) return b.view;
-  const points = b.follow.path.points;
-  return viewAtPoint(points[points.length - 1], b.follow.zoom);
+  return viewAtPoint(trailingPoint(b.follow.path, b.followEnd ?? b.follow.path.length + b.follow.window, b.follow.window), b.follow.zoom);
 }
 
 /** View the camera leaves a beat from. Zoom stays put for the whole event — no pull-back, no slow zoom-in. */
@@ -619,7 +671,16 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
   const beats: TimelineBeat[] = [];
   let cursor = INTRO_HOLD_MS + INTRO_FLY_MS;
   const push = (beat: TimelineBeat) => {
-    if (beats.length) cursor += flyDurationMs(camOut(beats[beats.length - 1]), camIn(beat));
+    const prev = beats[beats.length - 1];
+    if (prev && prev.ts === beat.ts) {
+      // Two stages of one date hand over in the same frame: the second opens the instant the first
+      // stops drawing, so the camera rides straight through the date — no flight, no breath, no
+      // re-framing. A stage that draws no track keeps just enough time to see its own change.
+      prev.holdEndMs = prev.holdStartMs + Math.max(prev.actionMs, ACTION_MS);
+      cursor = prev.holdEndMs;
+    } else if (prev) {
+      cursor += flyDurationMs(camOut(prev), camIn(beat));
+    }
     beat.index = beats.length;
     beat.holdStartMs = cursor;
     beat.holdEndMs = cursor + Math.max(beat.actionMs, ACTION_MS) + (HOLD_MS - ACTION_MS);
@@ -650,7 +711,8 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
         push({
           id: `beat_${ts}_${index}_${partIndex}`, index: 0, date, ts, events: part.events, ...summary, highlightPts,
           view: part.view, actionMs: part.actionMs > 0 ? part.actionMs : ACTION_MS,
-          growth: part.growth, follow: part.track, holdStartMs: 0, holdEndMs: 0,
+          growth: part.growth, follow: part.track, followFrom: part.followFrom, followEnd: part.followEnd,
+          holdStartMs: 0, holdEndMs: 0,
         });
       });
       return;
@@ -665,22 +727,10 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
       view: own?.view ?? stageView,
       actionMs: own && own.actionMs > 0 ? own.actionMs : plan?.actionMs ?? customMs ?? ACTION_MS,
       growth: own?.growth ?? plan?.growth ?? null, follow: own?.track ?? null,
+      followFrom: own?.followFrom ?? 0, followEnd: own?.followEnd ?? 0,
       holdStartMs: 0, holdEndMs: 0,
     });
   });
-
-  // Two stages of one date follow each other: the date, the colours and the stats do not change
-  // between them, so they get a shorter breath than a change of date does.
-  for (let i = 0; i < beats.length - 1; i++) {
-    if (beats[i].ts !== beats[i + 1].ts) continue;
-    const shift = Math.round((HOLD_MS - ACTION_MS) * 0.6);
-    beats[i].holdEndMs -= shift;
-    for (let j = i + 1; j < beats.length; j++) {
-      beats[j].holdStartMs -= shift;
-      beats[j].holdEndMs -= shift;
-    }
-    cursor -= shift;
-  }
 
   // Insert a dedicated "Today" overview beat when today falls after the first
   // event and no beat already covers today (an existing today beat already
@@ -789,9 +839,11 @@ export function evaluateTimeline(tl: BuiltTimeline, uMs: number, w: number, h: n
       const eventProgress = Math.max(0, Math.min(1, elapsed / ACTION_MS));
       const distance = b.growth ? elapsed * b.growth.distancePerMs : null;
       let view: View;
-      if (b.follow && b.growth && distance !== null) {
-        const point = trailingPoint(b.follow.path, distance, b.follow.window);
-        view = viewAtPoint(point, b.follow.zoom);
+      if (b.follow) {
+        // Every stage of a date rides the same run from where the previous stage left it, so the
+        // camera travels straight through the date instead of hopping from stage to stage.
+        const travelled = (b.followFrom ?? 0) + (distance ?? 0);
+        view = viewAtPoint(trailingPoint(b.follow.path, travelled, b.follow.window), b.follow.zoom);
       } else {
         view = b.view;
       }
