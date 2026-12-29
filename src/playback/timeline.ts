@@ -79,17 +79,11 @@ export function windowsTravel(windows: LineWindows | null | undefined, stageTrav
 
 /**
  * Stage time (ms into the action) at which the travelling stripe reaches a given stage distance.
- * Turns pause between events, so distance and time are not proportional any more.
+ * One stage draws at one pace, so the two are proportional.
  */
-export function stageTimeAt(growth: { turns: readonly GrowthTurn[]; distancePerMs: number }, distance: number): number {
-  const turns = growth.turns;
-  if (!turns.length) return distance / growth.distancePerMs;
-  let turn = turns[0];
-  // A distance that lands exactly on a boundary belongs to the turn that just finished — that is
-  // when the stripe reaches the last station of that turn.
-  for (const candidate of turns) if (candidate.offset <= distance - 1e-9) turn = candidate;
-  const local = Math.max(0, Math.min(turn.run, distance - turn.offset));
-  return turn.timeStart + local / growth.distancePerMs;
+export function stageTimeAt(growth: { distancePerMs: number }, distance: number): number {
+  if (!(growth.distancePerMs > 0)) return 0;
+  return distance / growth.distancePerMs;
 }
 
 interface TrackGrowth {
@@ -97,41 +91,23 @@ interface TrackGrowth {
   length: number;
   distancePerMs: number;
   distancesByLine: ReadonlyMap<string, readonly number[]>;
-  /**
-   * When a date carries several events, their track grows one after another instead of all at
-   * once: every event owns the piece of track it opens, and the pieces queue up behind each other.
-   */
+  /** The slices of each line this stage draws, by line. */
   windows: ReadonlyMap<string, LineWindows>;
-  /**
-   * One entry per event of the date, in playing order. Events that keep drawing the same line
-   * share one camera and ride it tip first; an event on another line gets its own, and the camera
-   * flies across to it instead of cutting.
-   */
-  turns: GrowthTurn[];
 }
 
-/** One event's turn on a stage that plays several of them back to back. */
-export interface GrowthTurn {
-  offset: number;
-  run: number;
-  /** When the turn starts, in ms from the beginning of the stage's action. */
-  timeStart: number;
-  /** How long this event's track takes to draw — its camera rides the tip for exactly that long. */
-  growthMs: number;
-  /** A beat with no drawing (an event that opens no track) or a breath before a flight. */
-  restMs: number;
-  /** Frame for an event that draws no track (a passage, a rename) or when the camera is fixed. */
+/**
+ * One event of a date, played as a stage of its own: its own framing, its own camera over its own
+ * piece of track and its own time — exactly what a lone stage of that shape gets.
+ */
+export interface GrowthPart {
+  events: MapEvent[];
   view: View;
-  /**
-   * Camera for this event. Consecutive events that draw one uninterrupted run of one line share a
-   * single path and zoom, so the tip is followed without a single reset between them.
-   */
-  follow: FollowTrack | null;
-  /** Distance along that shared path where this event's drawing starts. */
-  from: number;
-  /** Distance along it where the shot stands when this event's pause is over. */
-  out: number;
+  run: number;
+  actionMs: number;
+  growth: TrackGrowth | null;
+  track: FollowTrack | null;
 }
+
 export interface TimelineBeat {
   id: string;
   index: number;
@@ -507,147 +483,93 @@ function planGrowth(
   const hi = Math.min(overview.zoom + 3.2, 16.5);
   // One screen-space pace; longer runs take proportionally more time instead of speeding up.
   const speedPx = GROWTH_PX_PER_MS * speed;
-  let zoom: number;
-  let actionMs: number;
-  if (durationMs && durationMs > 0) {
-    // The stage has a time of its own: the camera distance follows it. The same on-screen
-    // pace is kept, so a stage that takes longer is watched from closer and a quick one
-    // from further away — without the track ever racing or crawling.
-    actionMs = Math.max(250, durationMs);
+  const stageMs = durationMs && durationMs > 0 ? Math.max(250, durationMs) : null;
+
+  // The whole date in one run — what a date that surveys the system as a whole (a note, "today")
+  // is drawn with.
+  let wholeZoom: number;
+  let wholeActionMs: number;
+  if (stageMs !== null) {
+    wholeActionMs = stageMs;
     // A stage with a time of its own may legitimately be shown wider than the framing of the
     // section (a very quick opening), so the lower bound is relaxed for it.
     const timeLo = Math.max(1.5, Math.min(lo, overview.zoom - 0.8));
-    zoom = Math.max(1.5, Math.min(Math.max(Z_REF + Math.log2((speedPx * actionMs) / length), timeLo), hi));
+    wholeZoom = Math.max(1.5, Math.min(Math.max(Z_REF + Math.log2((speedPx * wholeActionMs) / length), timeLo), hi));
   } else {
     const wanted = Z_REF + Math.log2((Math.min(w, h) * 1.6) / length);
-    zoom = Math.max(1.5, Math.min(Math.max(wanted, lo), hi));
-    actionMs = length / (speedPx / Math.pow(2, zoom - Z_REF));
+    wholeZoom = Math.max(1.5, Math.min(Math.max(wanted, lo), hi));
+    wholeActionMs = length / (speedPx / Math.pow(2, wholeZoom - Z_REF));
   }
-  const distancePerMs = length / actionMs;
-  /**
-   * The events of a date settle one after another, but nothing stops in between: a stripe is drawn
-   * at one pace from the first station of the date to the last, and its stations appear under the
-   * tip as it reaches them. Events that keep drawing the same line are one unbroken run, so they
-   * share a single camera path, a single zoom and a single trailing window — the camera rides the
-   * whole run without ever being reset, which is what keeps the shot smooth. Only when the date
-   * hops to another line does the camera fly, and it flies from where it actually stands.
-   */
-  const ride = follow && closureRun <= 0;
-  interface Leg { track: FollowTrack; length: number }
-  interface Part {
-    turn: TurnPlan;
-    turnView: View;
-    draws: boolean;
-    tip: TrackPiece | null;
-    growthMs: number;
-    leg: Leg | null;
-    restMs: number;
-  }
-  const parts: Part[] = turns.map((turn) => {
-    const turnView = turn.events.length ? frameForEvents(turn.events, ts, state, overview, w, h) : view;
-    const draws = turn.pieces.length > 0 || turn.run > 1e-9;
-    // One tip per event: the longest piece owns the camera (an event that opens both ends at once).
-    let tip: TrackPiece | null = null;
-    for (const piece of turn.pieces) if (!tip || piece.run > tip.run) tip = piece;
-    if (tip && tip.run <= 1e-9) tip = null;
-    return {
-      turn, turnView, draws, tip,
-      growthMs: draws ? turn.run / distancePerMs : 0,
-      leg: null,
-      restMs: 0,
-    };
-  });
+  const wholeGrowth: TrackGrowth = { length, distancePerMs: length / Math.max(1e-6, wholeActionMs), distancesByLine, windows };
 
-  const stageLength = length;
-  /** The camera path of one unbroken run of one line, framed like a stage of its own. */
-  const runTrack = (pieces: TrackPiece[]): FollowTrack | null => {
-    const points: PathPoint[] = [];
-    for (const piece of pieces) {
-      for (const point of piecePoints(piece)) {
-        const last = points[points.length - 1];
-        if (last && Math.hypot(last.x - point.x, last.y - point.y) < 1e-6) continue;
-        points.push(point);
-      }
-    }
-    if (points.length < 2) return null;
-    const run = pieces.reduce((sum, piece) => sum + piece.run, 0);
-    if (run <= 1e-9) return null;
-    const hi = Math.min(overview.zoom + 3.2, 16.5);
-    const runMs = durationMs && durationMs > 0
-      ? Math.max(250, durationMs * (run / Math.max(stageLength, 1e-9)))
+  /** The camera path of one piece of a stripe, framed the way a stage of that shape is framed. */
+  const pieceTrack = (piece: TrackPiece): FollowTrack | null => {
+    const points = piecePoints(piece);
+    if (points.length < 2 || piece.run <= 1e-9) return null;
+    const runMs = stageMs !== null
+      ? Math.max(250, stageMs * (piece.run / Math.max(length, 1e-9)))
       : null;
-    const lo = runMs !== null
+    const pieceLo = runMs !== null
       ? Math.max(1.5, Math.min(view.zoom + 0.5, overview.zoom - 0.8))
-      : Math.max(view.zoom + 0.5, overview.zoom + 1.2);
+      : lo;
     const wanted = runMs !== null
-      ? Z_REF + Math.log2((speedPx * runMs) / run)
-      : Z_REF + Math.log2((Math.min(w, h) * 1.6) / run);
-    const runZoom = Math.max(1.5, Math.min(Math.max(wanted, lo), hi));
+      ? Z_REF + Math.log2((speedPx * runMs) / piece.run)
+      : Z_REF + Math.log2((Math.min(w, h) * 1.6) / piece.run);
+    const zoom = Math.max(1.5, Math.min(Math.max(wanted, pieceLo), hi));
+    const actionMs = runMs ?? piece.run / (speedPx / Math.pow(2, zoom - Z_REF));
     // A trailing average lags by at most half its travel window, so it never runs ahead.
-    const smoothingMs = Math.min(FOLLOW_SMOOTH_MS, (run / distancePerMs) * 0.55, Math.min(w, h) * 0.32 / speedPx);
+    const smoothingMs = Math.min(FOLLOW_SMOOTH_MS, actionMs * 0.55, Math.min(w, h) * 0.32 / speedPx);
     return {
       path: integratePath(measurePath(points)),
-      zoom: runZoom,
+      zoom,
       smoothingMs,
-      window: smoothingMs * distancePerMs,
+      window: smoothingMs * (piece.run / actionMs),
     };
   };
 
-  // The camera rides the date only when the whole date is one unbroken run of one line. Anything
-  // more — a second line, a run that jumps — is framed as a whole and the drawing carries straight
-  // on under a still camera, exactly as it did before the events were split up: the stripe never
-  // stops, and the camera never flies anywhere in the middle of a stage.
-  const runPieces: TrackPiece[] = [];
-  let unbroken = true;
-  let lastTip: TrackPiece | null = null;
-  for (const part of parts) {
-    if (!part.tip) continue;
-    if (lastTip && (
-      lastTip.plan !== part.tip.plan || lastTip.side !== part.tip.side
-      || Math.abs(lastTip.from + lastTip.run - part.tip.from) > 1e-6
-    )) unbroken = false;
-    lastTip = part.tip;
-    runPieces.push(part.tip);
-  }
-  const track = ride && unbroken ? runTrack(runPieces) : null;
-
-  // Nothing pauses inside a date: every event hands over to the next one in the same frame.
-  const turnViews: GrowthTurn[] = parts.map((part) => ({
-    offset: part.turn.offset,
-    run: part.turn.run,
-    timeStart: 0,
-    growthMs: part.growthMs,
-    restMs: 0,
-    view,
-    follow: track,
-    from: 0,
-    out: 0,
-  }));
-
-  // Where the camera stands at the start of each event, measured along the shared path: the run
-  // it has already ridden, so the handover between two events is a no-op for the camera.
-  parts.forEach((part, index) => {
-    const turn = turnViews[index];
-    if (!turn.follow) return;
-    turn.from = index > 0 && turnViews[index - 1].follow === turn.follow
-      ? turnViews[index - 1].from + parts[index - 1].turn.run
-      : 0;
-    // The last event of the stage settles onto the finished tip, the way a lone stage does before
-    // the flight to the next date — it is what the next flight has to start from.
-    turn.out = index === turnViews.length - 1
-      ? turn.follow.path.length + turn.follow.window
-      : turn.from + part.turn.run;
+  const ride = follow && closureRun <= 0;
+  /**
+   * One stage per event, each framed and timed as if it were alone on its date: a station of a
+   * date that opens four of them looks exactly like a station that opens on its own. The camera of
+   * such a stage rides the piece of track that event draws, and only when it draws one.
+   */
+  const parts: GrowthPart[] = turns.map((turn, turnIndex) => {
+    const partView = turn.events.length ? frameForEvents(turn.events, ts, state, overview, w, h) : view;
+    // One tip per event: the longest piece owns the camera (an event that opens both ends at once).
+    let tip: TrackPiece | null = null;
+    for (const piece of turn.pieces) if (!tip || piece.run > tip.run) tip = piece;
+    const run = tip && tip.run > 1e-9 ? tip.run : 0;
+    const track = run > 1e-9 && ride ? pieceTrack(tip!) : null;
+    // A stage the camera rides is timed on its own piece; a stage watched as a whole (a closure,
+    // the overview) keeps the pace of the whole date so its retreat reads like an opening does.
+    const actionMs = stageMs !== null
+      ? Math.max(250, stageMs * (run / Math.max(length, 1e-9)))
+      : run / (speedPx / Math.pow(2, (track ? track.zoom : wholeZoom) - Z_REF));
+    // Everything the date has drawn up to this stage, with the offsets rebased on the start of the
+    // stage: the pieces of the earlier stages are complete the moment it opens, so the stripe —
+    // and the mini-map trail — never snap back between two stages of one date.
+    const ownWindows = new Map<string, LineWindows>();
+    turns.slice(0, turnIndex + 1).forEach((other) => {
+      const base = other.offset - turn.offset;
+      for (const piece of other.pieces) {
+        const entry = ownWindows.get(piece.plan.lineId) ?? { tail: [], head: [] };
+        (piece.side === 'tail' ? entry.tail : entry.head).push({ offset: base, run: piece.run, from: piece.from });
+        ownWindows.set(piece.plan.lineId, entry);
+      }
+    });
+    return {
+      events: turn.events,
+      view: partView,
+      run,
+      actionMs: run > 1e-9 ? actionMs : 0,
+      growth: run > 1e-9
+        ? { length: run, distancePerMs: run / Math.max(1e-6, actionMs), distancesByLine, windows: ownWindows }
+        : null,
+      track,
+    };
   });
 
-  let at = 0;
-  for (const turn of turnViews) {
-    turn.timeStart = at;
-    at += turn.growthMs;
-  }
-  if (turns.length > 1) actionMs = at;
-
-  const growth: TrackGrowth = { length, distancePerMs, distancesByLine, windows, turns: turnViews };
-  return { growth, track, actionMs };
+  return { parts, growth: wholeGrowth, actionMs: wholeActionMs };
 }
 
 function viewAtPoint(point: PathPoint, zoom: number): View {
@@ -655,30 +577,14 @@ function viewAtPoint(point: PathPoint, zoom: number): View {
   return { lat, lng, zoom };
 }
 
-/** Where a turn's camera sits when the turn starts — the same trailing point, not a reset. */
-function turnIn(t: GrowthTurn): View {
-  if (!t.follow) return t.view;
-  return viewAtPoint(trailingPoint(t.follow.path, t.from, t.follow.window), t.follow.zoom);
-}
-
-/** Where a turn's camera sits when the turn is over (a flight leaves from exactly here). */
-function turnOut(t: GrowthTurn): View {
-  if (!t.follow) return t.view;
-  return viewAtPoint(trailingPoint(t.follow.path, t.out, t.follow.window), t.follow.zoom);
-}
-
 /** Camera at the start of a beat's hold (where the flight toward the beat lands). */
 function camIn(b: TimelineBeat): View {
-  const turns = b.growth?.turns ?? [];
-  if (turns.length > 1) return turnIn(turns[0]);
   if (!b.follow) return b.view;
   return viewAtPoint(b.follow.path.points[0], b.follow.zoom);
 }
 
 /** Camera at the end of a beat's hold (used to time the flight to the next beat). */
 function camOut(b: TimelineBeat): View {
-  const turns = b.growth?.turns ?? [];
-  if (turns.length > 1) return turnOut(turns[turns.length - 1]);
   if (!b.follow) return b.view;
   const points = b.follow.path.points;
   return viewAtPoint(points[points.length - 1], b.follow.zoom);
@@ -686,8 +592,6 @@ function camOut(b: TimelineBeat): View {
 
 /** View the camera leaves a beat from. Zoom stays put for the whole event — no pull-back, no slow zoom-in. */
 function leaveView(b: TimelineBeat): View {
-  const turns = b.growth?.turns ?? [];
-  if (turns.length > 1) return turnOut(turns[turns.length - 1]);
   if (b.follow) return camOut(b);
   return b.view;
 }
@@ -714,39 +618,69 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
   }
   const beats: TimelineBeat[] = [];
   let cursor = INTRO_HOLD_MS + INTRO_FLY_MS;
+  const push = (beat: TimelineBeat) => {
+    if (beats.length) cursor += flyDurationMs(camOut(beats[beats.length - 1]), camIn(beat));
+    beat.index = beats.length;
+    beat.holdStartMs = cursor;
+    beat.holdEndMs = cursor + Math.max(beat.actionMs, ACTION_MS) + (HOLD_MS - ACTION_MS);
+    cursor = beat.holdEndMs;
+    beats.push(beat);
+  };
   groups.forEach((evs, index) => {
     const ts = evs[0].ts;
-    const { highlightPts } = collectBeatFramingPoints(evs, ts, state);
-    let view = frameForEvents(evs, ts, state, overview, safeW, safeH);
+    const date = evs[0].date;
     // "Note" beats (and any beat dated today) survey the whole system.
     const surveys = evs.some((e) => e.kind === 'note') || ts === todayTs;
-    if (surveys) view = { ...overview };
+    const stageView = surveys ? { ...overview } : frameForEvents(evs, ts, state, overview, safeW, safeH);
     // Calculate growth independently of camera mode, including on overview/note days.
     const opensTrack = evs.some((e) => e.kind === 'station' || e.kind === 'line' || e.kind === 'transfer' || e.kind === 'close' || e.kind === 'reopen');
     const customSec = opts.eventDurations?.[String(ts)];
     const customMs = customSec && customSec > 0 ? customSec * 1000 : null;
     const plan = opensTrack
-      ? planGrowth(state, ts, view, overview, safeW, safeH, growthSpeed, Boolean(opts.follow) && !surveys, customMs, evs)
+      ? planGrowth(state, ts, stageView, overview, safeW, safeH, growthSpeed, Boolean(opts.follow) && !surveys, customMs, evs)
       : null;
-    const actionMs = plan?.actionMs ?? customMs ?? ACTION_MS;
+
+    // A date with several changes plays each of them as a stage of its own, framed on itself and
+    // listed on its own — the strip shows the changes, not the date.
+    const parts = plan && !surveys && plan.parts.length > 1 ? plan.parts : null;
+    if (plan && parts) {
+      parts.forEach((part, partIndex) => {
+        const summary = summarizeBeat(part.events, state);
+        const { highlightPts } = collectBeatFramingPoints(part.events, ts, state);
+        push({
+          id: `beat_${ts}_${index}_${partIndex}`, index: 0, date, ts, events: part.events, ...summary, highlightPts,
+          view: part.view, actionMs: part.actionMs > 0 ? part.actionMs : ACTION_MS,
+          growth: part.growth, follow: part.track, holdStartMs: 0, holdEndMs: 0,
+        });
+      });
+      return;
+    }
+
+    const { highlightPts } = collectBeatFramingPoints(evs, ts, state);
     const summary = summarizeBeat(evs, state);
-    const growth = plan?.growth ?? null;
-    // A date that surveys the whole system (a note, or "today") keeps a single frame for all of it.
-    if (growth && surveys) growth.turns = [];
-    const turns = growth?.turns ?? [];
-    // The flight toward this stage lands where its first event starts riding, and the next flight
-    // leaves from where the last one left the camera.
-    const stageView = turns.length > 1 ? turnIn(turns[0]) : view;
-    const beat: TimelineBeat = {
-      id: `beat_${ts}_${index}`, index, date: evs[0].date, ts, events: evs, ...summary, highlightPts, view: stageView,
-      actionMs, growth, follow: plan?.track ?? null, holdStartMs: 0, holdEndMs: 0,
-    };
-    if (index > 0) cursor += flyDurationMs(camOut(beats[index - 1]), camIn(beat));
-    beat.holdStartMs = cursor;
-    beat.holdEndMs = cursor + Math.max(actionMs, ACTION_MS) + (HOLD_MS - ACTION_MS);
-    cursor = beat.holdEndMs;
-    beats.push(beat);
+    // A single change is a stage of its own already: ride it the way its own stage would.
+    const own = plan && !surveys ? plan.parts[0] ?? null : null;
+    push({
+      id: `beat_${ts}_${index}`, index: 0, date, ts, events: evs, ...summary, highlightPts,
+      view: own?.view ?? stageView,
+      actionMs: own && own.actionMs > 0 ? own.actionMs : plan?.actionMs ?? customMs ?? ACTION_MS,
+      growth: own?.growth ?? plan?.growth ?? null, follow: own?.track ?? null,
+      holdStartMs: 0, holdEndMs: 0,
+    });
   });
+
+  // Two stages of one date follow each other: the date, the colours and the stats do not change
+  // between them, so they get a shorter breath than a change of date does.
+  for (let i = 0; i < beats.length - 1; i++) {
+    if (beats[i].ts !== beats[i + 1].ts) continue;
+    const shift = Math.round((HOLD_MS - ACTION_MS) * 0.6);
+    beats[i].holdEndMs -= shift;
+    for (let j = i + 1; j < beats.length; j++) {
+      beats[j].holdStartMs -= shift;
+      beats[j].holdEndMs -= shift;
+    }
+    cursor -= shift;
+  }
 
   // Insert a dedicated "Today" overview beat when today falls after the first
   // event and no beat already covers today (an existing today beat already
@@ -853,30 +787,9 @@ export function evaluateTimeline(tl: BuiltTimeline, uMs: number, w: number, h: n
       const remain = b.holdEndMs - u;
       const actionProgress = Math.max(0, Math.min(1, elapsed / b.actionMs));
       const eventProgress = Math.max(0, Math.min(1, elapsed / ACTION_MS));
-      let distance = b.growth ? elapsed * b.growth.distancePerMs : null;
+      const distance = b.growth ? elapsed * b.growth.distancePerMs : null;
       let view: View;
-      const turns = b.growth?.turns ?? [];
-      if (turns.length > 1 && distance !== null && b.growth) {
-        // Several events on one date: each plays exactly like a stage of its own — its own camera
-        // riding its own piece of track — and the camera glides from the end of one event to the
-        // start of the next while the drawing rests, instead of jumping there.
-        let turnIndex = 0;
-        for (let i = 0; i < turns.length; i++) if (turns[i].timeStart <= elapsed) turnIndex = i;
-        const turn = turns[turnIndex];
-        const pace = b.growth.distancePerMs;
-        // The drawn distance is what the stripe shows; the camera rides the same shared path, so
-        // two events of one run hand over while the camera keeps riding — nothing is reset and
-        // nothing stops, because no event of a date takes time of its own.
-        const drawn = Math.max(0, Math.min(turn.run, (elapsed - turn.timeStart) * pace));
-        distance = turn.offset + drawn;
-        let own = turn.from + drawn;
-        // Once the whole run is drawn the camera settles onto the finished tip, as a lone stage
-        // does before the flight to the next date.
-        if (turnIndex === turns.length - 1) own += Math.max(0, elapsed - turn.timeStart - turn.growthMs) * pace;
-        view = turn.follow
-          ? viewAtPoint(trailingPoint(turn.follow.path, own, turn.follow.window), turn.follow.zoom)
-          : turn.view;
-      } else if (b.follow && b.growth && distance !== null) {
+      if (b.follow && b.growth && distance !== null) {
         const point = trailingPoint(b.follow.path, distance, b.follow.window);
         view = viewAtPoint(point, b.follow.zoom);
       } else {

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import type { AppState, ClosureSegment, LatLng, Line } from '../types';
+import type { AppState, ClosureSegment, LatLng, Line, WaypointNode } from '../types';
 import {
   allLineNodes, findPermanentClosedEndsAt, HEAD_ID, lineEffectiveDate, lineElementarySegments, lineLinksAt, lineStyleAt,
   sameClosureSegment, stationClosedAt, stationVanishedAt, TAIL_ID,
@@ -36,6 +36,12 @@ function providerOpts(id: TilesKey): L.TileLayerOptions {
   };
 }
 
+/** Everything a rectangle on the map covers: whole stations and line waypoints. */
+export interface RectSelection {
+  stations: string[];
+  waypoints: { lineId: string; id: string }[];
+}
+
 export interface MapViewProps {
   state: AppState;
   activeLineId: string | null;
@@ -58,6 +64,10 @@ export interface MapViewProps {
   /** `origin` = station position before the drag that ended with this commit */
   onDragStation: (id: string, latlng: LatLng, commit: boolean, origin?: LatLng) => void;
   onMoveWaypoint: (lineId: string, wpId: string, latlng: LatLng, commit: boolean) => void;
+  /** `S` — drag a rectangle to pick several stations and waypoints at once. */
+  selectMode?: boolean;
+  rectSelection?: RectSelection | null;
+  onRectSelect?: (selection: RectSelection) => void;
 }
 
 function segProject(map: L.Map, A: LatLng, B: LatLng, P: LatLng) {
@@ -193,6 +203,7 @@ export default function MapView(props: MapViewProps) {
   const wpHistoryLayer = useRef<L.Polyline | null>(null);
   const stHistoryLayer = useRef<L.LayerGroup | null>(null);
   const closureSegGroup = useRef<L.LayerGroup | null>(null);
+  const selLayer = useRef<L.LayerGroup | null>(null);
   const stMarkers = useRef(new Map<string, L.Marker>());
   const wpMarkers = useRef(new Map<string, L.Marker>());
   const previewRef = useRef<L.Polyline | null>(null);
@@ -219,7 +230,7 @@ export default function MapView(props: MapViewProps) {
 
     map.on('click', (e: L.LeafletMouseEvent) => {
       const p = propsRef.current;
-      if (p.closureSelection) return;
+      if (p.closureSelection || p.selectMode) return;
       p.onSelectStation(null);
       p.onSelectWaypoint(null);
       const line = p.activeLineId ? p.state.lines[p.activeLineId] : null;
@@ -271,6 +282,51 @@ export default function MapView(props: MapViewProps) {
         previewRef.current.setStyle({ color: line.bg });
       }
     });
+    // Rectangle selection: drag a box, everything inside it gets picked.
+    let rectStart: L.LatLng | null = null;
+    let rect: L.Rectangle | null = null;
+    const pickIn = (bounds: L.LatLngBounds): RectSelection => {
+      const p = propsRef.current;
+      const stations: string[] = [];
+      Object.values(p.state.stations).forEach((st) => {
+        if (!stationVisibleAt(st.id, p.state, p.simT)) return;
+        const pos = stationPositionAt(st, p.simT);
+        if (pos && bounds.contains(L.latLng(pos[0], pos[1]))) stations.push(st.id);
+      });
+      const waypoints: { lineId: string; id: string }[] = [];
+      Object.values(p.state.lines).forEach((line) => {
+        line.nodes.forEach((node) => {
+          if (node.type !== 'waypoint') return;
+          const n = node as WaypointNode;
+          if (!waypointVisibleAt(n, p.simT)) return;
+          const pos = wpPositionAt(n, p.simT);
+          if (pos && bounds.contains(L.latLng(pos[0], pos[1]))) waypoints.push({ lineId: line.id, id: n.id });
+        });
+      });
+      return { stations, waypoints };
+    };
+    map.on('mousedown', (e: L.LeafletMouseEvent) => {
+      if (!propsRef.current.selectMode || !propsRef.current.onRectSelect) return;
+      if (e.originalEvent.button !== 0) return;
+      L.DomEvent.stop(e.originalEvent);
+      rectStart = e.latlng;
+      clearPreview();
+      rect = L.rectangle(L.latLngBounds(e.latlng, e.latlng), { color: '#0b5fd1', weight: 1.5, fillColor: '#0b5fd1', fillOpacity: 0.12, interactive: false }).addTo(map);
+    });
+    map.on('mousemove', (e: L.LeafletMouseEvent) => {
+      if (!rect || !rectStart) return;
+      rect.setBounds(L.latLngBounds(rectStart, e.latlng));
+    });
+    const finishRect = (e: L.LeafletMouseEvent) => {
+      if (!rect || !rectStart) return;
+      const bounds = L.latLngBounds(rectStart, e.latlng);
+      map.removeLayer(rect);
+      rect = null;
+      rectStart = null;
+      propsRef.current.onRectSelect?.(pickIn(bounds));
+    };
+    map.on('mouseup', finishRect);
+    map.on('mouseout', finishRect);
     map.on('mouseout', clearPreview);
     setMapZoom(map.getZoom());
     map.on('zoom', () => setMapZoom(map.getZoom()));
@@ -299,8 +355,41 @@ export default function MapView(props: MapViewProps) {
     const div = divRef.current;
     if (!div) return;
     if (props.closureSelection) { clearPreview(); div.style.cursor = ''; }
-    else div.style.cursor = props.activeLineId ? 'crosshair' : '';
-  }, [props.activeLineId, props.closureSelection]);
+    else div.style.cursor = props.selectMode ? 'crosshair' : props.activeLineId ? 'crosshair' : '';
+  }, [props.activeLineId, props.closureSelection, props.selectMode]);
+
+  // While picking a rectangle the map must not pan under the pointer.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (props.selectMode) map.dragging.disable();
+    else map.dragging.enable();
+  }, [props.selectMode]);
+
+  // What the rectangle picked: a ring around every station and waypoint in it.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    selLayer.current?.remove();
+    const group = L.layerGroup().addTo(map);
+    selLayer.current = group;
+    const sel = props.rectSelection;
+    if (!sel) return;
+    sel.stations.forEach((id) => {
+      const st = props.state.stations[id];
+      if (!st) return;
+      const pos = stationPositionAt(st, props.simT);
+      if (!pos) return;
+      L.circleMarker(L.latLng(pos[0], pos[1]), { radius: 14, color: '#0b5fd1', weight: 3, fillOpacity: 0, interactive: false }).addTo(group);
+    });
+    sel.waypoints.forEach(({ lineId, id }) => {
+      const node = props.state.lines[lineId]?.nodes.find((n) => n.id === id && n.type === 'waypoint') as WaypointNode | undefined;
+      if (!node) return;
+      const pos = wpPositionAt(node, props.simT);
+      if (!pos) return;
+      L.circleMarker(L.latLng(pos[0], pos[1]), { radius: 10, color: '#0b5fd1', weight: 3, fillOpacity: 0, interactive: false }).addTo(group);
+    });
+  }, [props.rectSelection, props.state, props.simT]);
 
   useEffect(() => {
     const map = mapRef.current;

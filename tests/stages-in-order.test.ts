@@ -25,6 +25,15 @@ const beatOn = (tl: ReturnType<typeof timeline>, date: string) => {
   return beat;
 };
 
+/**
+ * The piece a stage draws itself. The stage also carries the pieces of the stages before it on the
+ * same date (their offsets are negative, so they are complete when it opens).
+ */
+const ownWindow = (beat: ReturnType<typeof timeline>['beats'][number], lineId: string) => {
+  const list = beat.growth!.windows.get(lineId)?.tail ?? [];
+  return list.find((w) => w.offset >= -1e-9) ?? list[list.length - 1];
+};
+
 const A = station('A', 55.700, 37.500, '1950-01-01');
 const B = station('B', 55.700, 37.560, '1950-01-01');
 const C = station('C', 55.740, 37.700, '1950-01-01');
@@ -43,24 +52,46 @@ const twoLines = (withTransfer: boolean): AppState => stateOf(
   withTransfer ? { T: { id: 'T', a: 'A', b: 'B', openDate: '1960-01-01' } as never } : {},
 );
 
-test('two events on one date are grown one after another, not all at once', () => {
+test('every change of a date is played as a stage of its own, one after the other', () => {
   const state = twoLines(false);
   const tl = timeline(state);
-  const beat = beatOn(tl, '1960-01-01');
-  assert.ok(beat.growth, 'the stage grows track');
-  assert.ok(beat.events.length >= 2, 'both changes land on the same date');
-  const { windows, length, turns } = beat.growth;
-  assert.equal(windows.size, 2, 'both lines are on the stage');
-  const first = windows.get('L1')!.tail;
-  const second = windows.get('L2')!.tail;
-  assert.equal(first[0].offset, 0, 'the first line starts the stage');
-  const l1End = Math.max(...first.map((w) => w.offset + w.run));
-  const l2Start = Math.min(...second.map((w) => w.offset));
-  assert.ok(Math.abs(l2Start - l1End) < 1e-6, 'the second line starts exactly when the first finishes');
-  const drawn = Math.max(...[...first, ...second].map((w) => w.offset + w.run));
-  assert.ok(Math.abs(length - drawn) < 1e-6, 'the stage lasts for both of them');
-  assert.equal(beat.follow, null, 'the camera stays put so both events are seen');
-  assert.ok(turns.length >= 2, 'every event of the date gets its own turn');
+  const dateBeats = tl.beats.filter((b) => b.date === '1960-01-01');
+  // E, F on L1 and G, H on L2 — four changes, so four stages, in the order they are drawn.
+  assert.equal(dateBeats.length, 4, 'one stage per change of the date');
+  assert.deepEqual(
+    dateBeats.map((b) => b.events.length),
+    [1, 1, 1, 1],
+    'a stage holds exactly one change',
+  );
+  assert.deepEqual(
+    dateBeats.map((b) => b.events[0].lineId),
+    ['L1', 'L1', 'L2', 'L2'],
+    'the stages follow the order of the drawing',
+  );
+  for (const beat of dateBeats) {
+    assert.ok(beat.growth, 'the stage grows its own track');
+    const own = ownWindow(beat, beat.events[0].lineId!);
+    assert.ok(own, 'the line of the change is on the stage');
+    assert.equal(own.offset, 0, 'and it starts drawing the moment the stage opens');
+    assert.ok(Math.abs(own.run - beat.growth.length) < 1e-6, 'the stage is timed on its own piece');
+    assert.ok(beat.follow, 'and the camera rides that track');
+    assert.ok(beat.actionMs > 250, 'the stage is a normal drawing stage');
+  }
+  // What the earlier stages of the date drew stays drawn: it is carried as complete windows.
+  const last = dateBeats[dateBeats.length - 1];
+  for (const lineId of ['L1', 'L2']) {
+    const carried = last.growth!.windows.get(lineId)!.tail;
+    assert.ok(carried.some((w) => w.offset < -1e-9), `${lineId} keeps the pieces of the earlier stages`);
+  }
+  // Each stage is framed on its own piece, not on the whole date.
+  const start = (beat: (typeof dateBeats)[number]) => beat.follow!.path.points[0];
+  assert.ok(Math.hypot(start(dateBeats[0]).x - start(dateBeats[2]).x, start(dateBeats[0]).y - start(dateBeats[2]).y) > 1,
+    'the two lines get two different frames');
+  // The stages follow each other: only a flight between them, no pause.
+  for (let i = 1; i < dateBeats.length; i++) {
+    assert.ok(dateBeats[i].holdStartMs >= dateBeats[i - 1].holdEndMs - 1e-6, 'the next stage starts after the previous one');
+    assert.ok(dateBeats[i].holdStartMs - dateBeats[i - 1].holdEndMs < 2000, 'and it does not wait');
+  }
 });
 
 test('two stations of one line on one date are played one after the other', () => {
@@ -69,19 +100,26 @@ test('two stations of one line on one date are played one after the other', () =
     { L1: line('L1', '#e53935', ['A', 'B', 'E', 'F']) },
   );
   const tl = timeline(state);
-  const beat = beatOn(tl, '1960-01-01');
-  const growth = beat.growth!;
-  assert.equal(beat.events.length, 2, 'two stations open on the same date');
-  assert.equal(growth.turns.length, 2, 'so the date plays in two turns');
-  const [first, second] = growth.windows.get('L1')!.tail;
-  assert.ok(first && second, 'the two stations own two pieces of the same stripe');
-  assert.equal(first.offset, 0);
-  assert.equal(first.from, 0);
-  assert.ok(Math.abs(first.from + first.run - second.from) < 1e-6, 'the pieces are contiguous');
-  assert.ok(Math.abs(second.offset - first.run) < 1e-6, 'the second one starts when the first is done');
-  // The first station is reached exactly when the first turn ends, the second one at the very end.
-  assert.ok(Math.abs(windowsTravelled(growth.windows.get('L1'), first.run).tail - first.run) < 1e-6);
-  assert.ok(Math.abs(windowsTravelled(growth.windows.get('L1'), growth.length).tail - (first.run + second.run)) < 1e-6);
+  const dateBeats = tl.beats.filter((b) => b.date === '1960-01-01');
+  assert.equal(dateBeats.length, 2, 'two stations open on the same date — two stages');
+  const [first, second] = dateBeats;
+  assert.deepEqual(first.events.map((e) => e.stationId), ['E']);
+  assert.deepEqual(second.events.map((e) => e.stationId), ['F']);
+  const firstPiece = ownWindow(first, 'L1');
+  const secondPiece = ownWindow(second, 'L1');
+  assert.ok(firstPiece && secondPiece, 'the two stations own two pieces of the same stripe');
+  assert.equal(firstPiece.from, 0, 'the drawing starts at the old end');
+  assert.ok(secondPiece.from >= firstPiece.from + firstPiece.run - 1e-6, 'the second piece starts where the first stopped');
+  assert.ok(Math.abs(secondPiece.run - second.growth!.length) < 1e-6, 'each stage is timed on its own piece');
+  // The station of the first stage is not drawn twice: its piece is already complete at the start.
+  assert.ok(Math.abs(windowsTravelled(second.growth!.windows.get('L1'), 0).tail - firstPiece.run) < 1e-6,
+    'the first station stays drawn when the second stage opens');
+  // Each stage is reached at the end of its own action: the station pops when its own stage is done.
+  assert.ok(first.follow && second.follow, 'both stages are ridden by the camera');
+  assert.ok(Math.hypot(
+    first.follow!.path.points[0].x - second.follow!.path.points[0].x,
+    first.follow!.path.points[0].y - second.follow!.path.points[0].y,
+  ) > 1e-6, 'the camera moves on to the piece of the next station');
 });
 
 test('a date with a single event keeps the plain one-slot growth and the following camera', () => {
@@ -98,15 +136,14 @@ test('a date with a single event keeps the plain one-slot growth and the followi
   assert.equal(win[0].offset, 0);
   assert.ok(Math.abs(win[0].run - beat.growth.length) < 1e-6);
   assert.ok(beat.follow, 'a single opening point is still ridden by the camera');
+  assert.equal(tl.beats.filter((b) => b.date === '1960-01-01').length, 1, 'one change — one stage');
 });
 
-test('the queued lines are not drawn in the inset before their turn', () => {
+test('the queued line is not drawn in the inset before its own stage', () => {
   const state = twoLines(false);
   const tl = timeline(state);
-  const beat = beatOn(tl, '1960-01-01');
-  const growth = beat.growth!;
-  const win = growth.windows.get('L2')!.tail[0];
-
+  const dateBeats = tl.beats.filter((b) => b.date === '1960-01-01');
+  const last = dateBeats[dateBeats.length - 1];
   const SECOND = '#2e7d32';
   const trailLength = (lines: ReturnType<typeof minimapLines>, color?: string) => {
     let total = 0;
@@ -117,25 +154,26 @@ test('the queued lines are not drawn in the inset before their turn', () => {
     });
     return total;
   };
-  const idle = trailLength(minimapLines(state, beat.ts - 1), SECOND);
-  // Halfway through the first line's turn the second one is still exactly as it was.
-  const queue = minimapLines(state, beat.ts, {
-    actionTs: beat.ts, travelled: win.offset * 0.5, progress: 0.1,
+  const growth = last.growth!;
+  const win = ownWindow(last, 'L2');
+  const idle = trailLength(minimapLines(state, last.ts - 1), SECOND);
+  // On the stage of the first line the second one is still exactly as it was.
+  const firstStage = dateBeats[0];
+  const shown = minimapLines(state, firstStage.ts, {
+    actionTs: firstStage.ts, travelled: 0, progress: 0.5,
+    total: firstStage.growth!.length, windows: firstStage.growth!.windows,
+  });
+  assert.ok(Math.abs(trailLength(shown, SECOND) - idle) < 0.5, 'the second line has not started yet');
+  // On its own stage it does grow.
+  const running = minimapLines(state, last.ts, {
+    actionTs: last.ts, travelled: win.offset + win.run * 0.5, progress: 0.8,
     total: growth.length, windows: growth.windows,
   });
-  assert.ok(Math.abs(trailLength(queue, SECOND) - idle) < 0.5, 'the second line has not started yet');
-  // Once its turn comes it does grow.
-  const running = minimapLines(state, beat.ts, {
-    actionTs: beat.ts, travelled: win.offset + win.run * 0.5, progress: 0.8,
-    total: growth.length, windows: growth.windows,
-  });
-  assert.ok(trailLength(running, SECOND) > trailLength(queue, SECOND) + 5, 'the second line grows on its own turn');
+  assert.ok(trailLength(running, SECOND) > idle + 5, 'the second line grows on its own stage');
 });
 
-test('a date on two lines is framed as a whole and never stops between its events', () => {
-  // L1 gets a short extension, L2 a long one. Two runs that are not one continuous stripe: the
-  // camera holds the whole stage (like it always did) and the drawing carries on without a beat
-  // between them — no flight, no pause, nothing that would stretch the stage.
+test('two lines on one date are framed and ridden one after the other, never as a whole', () => {
+  // L1 gets a short extension, L2 a long one: each one is a stage of its own, framed on itself.
   const Short = station('S', 55.7005, 37.5750, '1960-01-01');
   const Long1 = station('M', 55.740, 37.990, '1960-01-01');
   const state = stateOf(
@@ -146,38 +184,42 @@ test('a date on two lines is framed as a whole and never stops between its event
     },
   );
   const tl = timeline(state);
-  const beat = beatOn(tl, '1960-01-01');
-  const growth = beat.growth!;
-  assert.equal(growth.turns.length, 2, 'one turn per event of the date');
-  for (const turn of growth.turns) {
-    assert.equal(turn.follow, null, 'no camera of its own: the whole stage is framed as one');
-    assert.equal(turn.restMs, 0, 'and nothing pauses');
+  const dateBeats = tl.beats.filter((b) => b.date === '1960-01-01');
+  assert.equal(dateBeats.length, 2, 'one stage per run');
+  const [short, long] = dateBeats;
+  assert.ok(short.follow && long.follow, 'each stage has its own camera');
+  assert.ok(long.actionMs > short.actionMs * 2, 'the long run takes proportionally more time');
+  // The camera of each stage rides its own line — it is not parked on one frame for the date.
+  const track = (beat: (typeof dateBeats)[number]) => {
+    const points: { x: number; y: number }[] = [];
+    const at = (ms: number) => {
+      const view = evaluateTimeline(tl, beat.holdStartMs + ms, W, HGT).view;
+      points.push(projectLL([view.lat, view.lng], PATH_REF_ZOOM));
+    };
+    for (let ms = 0; ms <= beat.actionMs; ms += 32) at(ms);
+    return points;
+  };
+  const shortTrack = track(short);
+  assert.ok(Math.hypot(
+    shortTrack[0].x - shortTrack[shortTrack.length - 1].x,
+    shortTrack[0].y - shortTrack[shortTrack.length - 1].y,
+  ) > 1, 'the camera travels along the short run');
+  for (let ms = 0; ms <= short.actionMs; ms += 32) {
+    const view = evaluateTimeline(tl, short.holdStartMs + ms, W, HGT).view;
+    assert.equal(view.zoom, short.follow!.zoom, 'one zoom for the stage — no re-framing mid-run');
   }
-  assert.equal(beat.follow, null);
-  // Both runs are drawn back to back: the second starts the instant the first is done.
-  assert.ok(
-    Math.abs(growth.turns[1].timeStart - (growth.turns[0].timeStart + growth.turns[0].growthMs)) < 1e-6,
-    'the stripe never stops between two runs',
-  );
-  const drawnMs = growth.turns.reduce((sum, turn) => sum + turn.growthMs, 0);
-  assert.ok(Math.abs(beat.actionMs - drawnMs) < 1e-6, 'the stage is only as long as its drawing');
-
-  // The camera holds one frame for the whole stage — the old behaviour for a date like this.
-  const at = (ms: number) => evaluateTimeline(tl, beat.holdStartMs + ms, W, HGT).view;
-  const first = at(0);
-  for (let ms = 0; ms <= beat.actionMs; ms += 32) {
-    const view = at(ms);
-    assert.ok(Math.abs(view.lat - first.lat) < 1e-9 && Math.abs(view.lng - first.lng) < 1e-9, `camera holds still at ${ms} ms`);
-    assert.equal(view.zoom, first.zoom);
+  // No jump inside a stage.
+  for (let i = 1; i < shortTrack.length; i++) {
+    const step = Math.hypot(shortTrack[i].x - shortTrack[i - 1].x, shortTrack[i].y - shortTrack[i - 1].y);
+    assert.ok(step < 8, `no jump inside the stage (${step.toFixed(1)} px at ${i * 32} ms)`);
   }
-  // …and every event of the date is on that frame.
-  for (const turn of growth.turns) {
-    assert.ok(Math.abs(turn.view.lat - first.lat) < 1e-9 && Math.abs(turn.view.zoom - first.zoom) < 1e-9, 'one frame for the date');
-  }
+  // The second stage carries on where the first stopped in time: a flight, not a pause.
+  assert.ok(long.holdStartMs >= short.holdEndMs - 1e-6);
+  assert.ok(long.holdStartMs - short.holdEndMs < 2000, 'the next stage follows straight away');
 });
 
-test('a run of stations on one date is drawn without a single pause, under one camera', () => {
-  // Five stations open along one line on one date: five events, but one stripe and one camera.
+test('a run of stations on one date is played station by station, each under the camera', () => {
+  // Five stations open along one line on one date: five changes, five stages.
   const P1 = station('P1', 55.703, 37.580, '1960-01-01');
   const P2 = station('P2', 55.708, 37.605, '1960-01-01');
   const P3 = station('P3', 55.714, 37.628, '1960-01-01');
@@ -187,52 +229,37 @@ test('a run of stations on one date is drawn without a single pause, under one c
     { L1: line('L1', '#e53935', ['A', 'B', P1.id, P2.id, P3.id, P4.id]) },
   );
   const tl = timeline(state);
-  const beat = beatOn(tl, '1960-01-01');
-  const growth = beat.growth!;
-  assert.equal(growth.turns.length, 4, 'one event per station');
-  const follow = growth.turns[0].follow;
-  assert.ok(follow, 'the first event has a camera');
-  for (const turn of growth.turns) {
-    assert.equal(turn.follow, follow, 'every event of the run rides the same path — no reset per station');
-  }
-  const dPM = growth.distancePerMs;
-  const samples: { x: number; y: number; own: number; zoom: number }[] = [];
-  for (let ms = 0; ms <= beat.actionMs; ms += 16) {
-    const view = evaluateTimeline(tl, beat.holdStartMs + ms, W, HGT).view;
-    let turn = growth.turns[0];
-    for (const candidate of growth.turns) if (candidate.timeStart <= ms) turn = candidate;
-    const own = turn.from + Math.min(turn.run, Math.max(0, (ms - turn.timeStart) * dPM));
-    const point = projectLL([view.lat, view.lng], PATH_REF_ZOOM);
-    samples.push({ x: point.x, y: point.y, own, zoom: view.zoom });
-    // The camera is exactly the trailing point of the shared path, i.e. it rides the line.
-    const expected = trailingPoint(follow.path, own, follow.window);
-    assert.ok(Math.hypot(point.x - expected.x, point.y - expected.y) < 1e-6, `camera rides the line at ${ms} ms`);
-  }
-  assert.equal(new Set(samples.map((s) => s.zoom.toFixed(4))).size, 1, 'one zoom for the whole run — no re-framing per station');
-  for (let i = 1; i < samples.length; i++) {
-    assert.ok(samples[i].own >= samples[i - 1].own - 1e-9, 'the camera never goes back along the line');
-    const step = Math.hypot(samples[i].x - samples[i - 1].x, samples[i].y - samples[i - 1].y)
-      * Math.pow(2, samples[i].zoom - PATH_REF_ZOOM);
-    assert.ok(step < 8, `no jump between stations (${step.toFixed(1)} px at ${i * 16} ms)`);
-  }
-  // The handover between two events is a no-op for the camera.
-  growth.turns.slice(1).forEach((turn, index) => {
-    const before = growth.turns[index];
-    assert.ok(Math.abs(turn.from - (before.from + before.run)) < 1e-6, 'the next event starts where the drawing stopped');
-    // No pause between two stations: the next one starts drawing the moment the previous stops.
-    assert.ok(
-      Math.abs(turn.timeStart - (before.timeStart + before.growthMs)) < 1e-6,
-      'the stripe never stops between two stations of one date',
-    );
-    assert.equal(turn.restMs, 0, 'a drawing event runs straight on into the next one');
+  const dateBeats = tl.beats.filter((b) => b.date === '1960-01-01');
+  assert.equal(dateBeats.length, 4, 'one stage per station');
+  assert.deepEqual(dateBeats.map((b) => b.events[0].stationId), ['P1', 'P2', 'P3', 'P4']);
+  let travelled = 0;
+  dateBeats.forEach((beat, index) => {
+    assert.ok(beat.follow && beat.growth, `stage ${index + 1} rides its own piece`);
+    const piece = ownWindow(beat, 'L1');
+    assert.ok(piece.from >= travelled - 1e-6, 'the pieces follow each other along the line');
+    travelled = piece.from + piece.run;
+    // Ridden exactly like a lone stage: the camera is the trailing point of its own piece.
+    let previous: { x: number; y: number } | null = null;
+    for (let ms = 0; ms <= beat.actionMs; ms += 16) {
+      const view = evaluateTimeline(tl, beat.holdStartMs + ms, W, HGT).view;
+      const point = projectLL([view.lat, view.lng], PATH_REF_ZOOM);
+      const own = Math.min(piece.run, ms * beat.growth!.distancePerMs);
+      const expected = trailingPoint(beat.follow!.path, own, beat.follow!.window);
+      assert.ok(Math.hypot(point.x - expected.x, point.y - expected.y) < 1e-6, `camera rides the line at ${ms} ms of stage ${index + 1}`);
+      assert.equal(view.zoom, beat.follow!.zoom, 'the zoom of the stage never changes mid-run');
+      if (previous) {
+        const step = Math.hypot(point.x - previous.x, point.y - previous.y) * Math.pow(2, view.zoom - PATH_REF_ZOOM);
+        assert.ok(step < 12, `no jump inside stage ${index + 1} (${step.toFixed(1)} px at ${ms} ms)`);
+      }
+      previous = point;
+    }
+    assert.ok(beat.actionMs < 6000, 'a station stage lasts about four seconds, not ten');
   });
-  const drawnMs = growth.turns.reduce((sum, turn) => sum + turn.growthMs, 0);
-  assert.ok(Math.abs(beat.actionMs - drawnMs) < 1e-6, 'the stage is one continuous drawing, end to end');
 });
 
-test('a station that opens without new track never pauses the date', () => {
+test('a station that opens without new track is still a stage of its own, and a short one', () => {
   // M3 sits exactly between M2 and M4, so opening it adds no track at all; M5 extends the line on
-  // the same date. Neither of them may stop the drawing.
+  // the same date. The intermediate station gets its own short stage instead of stalling the date.
   const M1 = station('M1', 55.700, 37.500, '1950-01-01');
   const M2 = station('M2', 55.700, 37.560, '1950-01-01');
   const M3 = station('M3', 55.700, 37.620, '1970-01-01');
@@ -243,21 +270,39 @@ test('a station that opens without new track never pauses the date', () => {
     { L1: line('L1', '#e53935', ['M1', 'M2', 'M3', 'M4', 'M5']) },
   );
   const tl = timeline(state);
-  const beat = beatOn(tl, '1970-01-01');
-  const growth = beat.growth;
-  assert.ok(growth, 'the date still extends the line');
-  const silent = growth.turns.filter((turn) => turn.run < 1e-6);
-  assert.equal(silent.length, 1, 'the intermediate station opens no track');
-  for (const turn of silent) {
-    assert.equal(turn.growthMs, 0, 'nothing to draw — so nothing to wait for');
-    assert.equal(turn.restMs, 0, 'and no pause of its own');
+  const dateBeats = tl.beats.filter((b) => b.date === '1970-01-01');
+  assert.equal(dateBeats.length, 2, 'both changes are stages of their own');
+  const silent = dateBeats.find((b) => b.events[0].stationId === 'M3')!;
+  const drawing = dateBeats.find((b) => b.events[0].stationId === 'M5')!;
+  assert.ok(silent, 'the intermediate station has a stage');
+  assert.equal(silent.growth, null, 'nothing to draw — so nothing to wait for');
+  assert.ok(silent.actionMs < 1000, 'the stage is only long enough to see the ring');
+  assert.ok(drawing.growth, 'the extension is drawn as usual');
+  assert.ok(drawing.follow, 'and it is ridden by the camera');
+});
+
+test('no stage of a shared date is cut short by the shorter breath between them', () => {
+  const P1 = station('P1', 55.703, 37.580, '1960-01-01');
+  const P2 = station('P2', 55.708, 37.605, '1960-01-01');
+  const P3 = station('P3', 55.714, 37.628, '1960-01-01');
+  const state = stateOf(
+    { A, B, [P1.id]: P1, [P2.id]: P2, [P3.id]: P3 },
+    { L1: line('L1', '#e53935', ['A', 'B', P1.id, P2.id, P3.id]) },
+  );
+  const tl = timeline(state);
+  for (const beat of tl.beats) {
+    assert.ok(beat.holdEndMs > beat.holdStartMs, `${beat.id} lasts some time`);
+    assert.ok(
+      beat.holdEndMs - beat.holdStartMs >= beat.actionMs + 250,
+      `${beat.id} has room to finish drawing before the next stage`,
+    );
+    assert.ok(beat.holdStartMs >= 0, `${beat.id} starts after the intro`);
   }
-  for (const turn of growth.turns) assert.equal(turn.restMs, 0, 'no event of a date holds the shot');
-  // The drawing starts the moment the stage starts, whatever else the date does.
-  const drawing = growth.turns.find((turn) => turn.growthMs > 0)!;
-  assert.equal(drawing.timeStart, 0, 'the stripe does not wait for the station to be placed');
-  const drawnMs = growth.turns.reduce((sum, turn) => sum + turn.growthMs, 0);
-  assert.ok(Math.abs(beat.actionMs - drawnMs) < 1e-6, 'the stage is only as long as its drawing');
+  // Stages are contiguous: nothing waits between two stages of one date.
+  for (let i = 1; i < tl.beats.length; i++) {
+    assert.ok(tl.beats[i].holdStartMs >= tl.beats[i - 1].holdEndMs - 1e-6, 'stages never overlap');
+    assert.ok(tl.beats[i].holdStartMs - tl.beats[i - 1].holdEndMs <= 2000, 'and follow each other closely');
+  }
 });
 
 test('a line closed as a whole leaves the legend and comes back when it reopens', () => {

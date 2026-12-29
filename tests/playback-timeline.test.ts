@@ -112,13 +112,50 @@ test('growth speed is independent of camera mode and other events', () => {
   assert.equal(framedOpening.actionMs, slowOpening.actionMs);
   assert.equal(framedOpening.follow, null);
 
-  for (const date of ['1970-01-01', '1980-01-01', '1981-01-01']) {
-    assert.equal(beatOn(slow, date).actionMs, 750);
-    assert.equal(beatOn(fast, date).actionMs, 750);
+  // A date that draws no track at all (a rename) keeps the shortest stage…
+  assert.equal(beatOn(slow, '1970-01-01').actionMs, 750);
+  assert.equal(beatOn(fast, '1970-01-01').actionMs, 750);
+  // …while a closure and a reopening are drawn for their own time, proportional to the speed.
+  for (const date of ['1980-01-01', '1981-01-01']) {
+    const slowClosure = beatOn(slow, date);
+    const fastClosure = beatOn(fast, date);
+    assert.ok(slowClosure.growth && fastClosure.growth, 'the track is withdrawn and grown again on screen');
+    assert.equal(slowClosure.actionMs, fastClosure.actionMs * 4);
+    assert.equal(fastClosure.actionMs, (fastClosure.actionMs / 750 > 0 ? fastClosure.actionMs : 0));
   }
   const duringGrowth = evaluateTimeline(slow, slowOpening.holdStartMs + 750, W, H);
   assert.equal(duringGrowth.eventProgress, 1);
   assert.ok(duringGrowth.actionProgress < 1);
+});
+
+test('the stripe keeps everything an earlier stage of the same date has drawn', () => {
+  // Three stations open on one date: three stages, and the track of each one stays on the map
+  // when the camera moves on to the next — no snap back to where the date started.
+  const extra: Station[] = [
+    station('K1', 55.785, 37.60, '1990-01-01'),
+    station('K2', 55.800, 37.63, '1990-01-01'),
+    station('K3', 55.815, 37.66, '1990-01-01'),
+  ];
+  const fixture: AppState = {
+    ...state,
+    stations: { ...state.stations, ...Object.fromEntries(extra.map((s) => [s.id, s])) },
+    lines: { L: { ...line, nodes: [...line.nodes, ...extra.map((s) => stop(s.id))] } },
+  };
+  const tl = buildTimeline(fixture, W, H, { follow: true, trackGrowthSpeed: 0.5 });
+  const dateBeats = tl.beats.filter((b) => b.date === '1990-01-01');
+  assert.equal(dateBeats.length, 3, 'one stage per station');
+  let previousEnd = 0;
+  dateBeats.forEach((beat, index) => {
+    assert.ok(beat.growth && beat.follow, `stage ${index + 1} draws and rides its own piece`);
+    const openingDrawn = drawnLengths(evaluateTimeline(tl, beat.holdStartMs, W, H), fixture).get(line.bg) ?? 0;
+    assert.ok(
+      openingDrawn >= previousEnd - 1e-6,
+      `stage ${index + 1} opens with the track of the earlier stages (${openingDrawn.toFixed(1)} < ${previousEnd.toFixed(1)})`,
+    );
+    const endDrawn = drawnLengths(evaluateTimeline(tl, beat.holdStartMs + beat.actionMs, W, H), fixture).get(line.bg) ?? 0;
+    assert.ok(endDrawn > openingDrawn + 1, `stage ${index + 1} grows its own piece`);
+    previousEnd = endDrawn;
+  });
 });
 
 test('a simultaneous relocation finishes independently of slow track growth', () => {

@@ -15,7 +15,7 @@ import {
   sortStationRenames, sortWPEvents, stationClosureScope, stepIsoDate, validStationMoves, wrapLatLng,
 } from './geo';
 import type { ClosureDraft } from './editor/ClosureEditor';
-import MapView, { findInsertion, type TilesKey } from './editor/MapView';
+import MapView, { findInsertion, type RectSelection, type TilesKey } from './editor/MapView';
 import Panel, { type PanelProps } from './editor/Panel';
 import Playback from './playback/Playback';
 import Timeline from './editor/Timeline';
@@ -290,6 +290,11 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
   const [selectedWaypointId, setSelectedWaypointId] = useState<string | null>(null);
   const [closureDraft, setClosureDraft] = useState<ClosureDraft | null>(null);
   const [editMode, setEditMode] = useState<'station' | 'waypoint'>('station');
+  /** `S`: drag a rectangle to pick several stations and waypoints at once. */
+  const [selectMode, setSelectMode] = useState(false);
+  const [rectSelection, setRectSelection] = useState<RectSelection | null>(null);
+  /** Where the last save went, so `J` can overwrite it without asking again. */
+  const lastSaveRef = useRef<{ id: string; name: string } | null>(null);
   const [editorDate, setEditorDate] = useState<string>(today());
   /** Active continuation of a line past a permanently closed section (new stations attach after `afterStationId`). */
   const [continuation, setContinuation] = useState<{
@@ -369,6 +374,32 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [closureDraft, showPlayback, tutorialOpen]);
+
+  // D deletes, S picks a rectangle, J saves — the map keeps 1 / 2 for its click tool.
+  useEffect(() => {
+    if (showPlayback || tutorialOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+      const key = e.key.toLowerCase();
+      if (key === 'd') { e.preventDefault(); deleteSelection(); return; }
+      if (key === 's') {
+        e.preventDefault();
+        setRectSelection(null);
+        setSelectMode((v) => {
+          if (v) showToast(t('Rectangle selection off'));
+          else showToast(t('Rectangle selection — drag a box on the map'));
+          return !v;
+        });
+        return;
+      }
+      if (key === 'j') { e.preventDefault(); quickSave(); return; }
+      if (e.key === 'Escape') { setRectSelection(null); setSelectMode(false); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
 
   // 1 / 2 switch the map click tool between stations and waypoints.
   useEffect(() => {
@@ -755,6 +786,23 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     });
     if (selectedStationId === id) setSelectedStationId(null);
     showToast(t('Station deleted'));
+  };
+  /** `D`: the picked rectangle first, otherwise whatever single station or waypoint is selected. */
+  const deleteSelection = () => {
+    const picked = rectSelection;
+    if (picked && (picked.stations.length || picked.waypoints.length)) {
+      setRectSelection(null);
+      picked.waypoints.forEach((w) => deleteWaypoint(w.lineId, w.id));
+      picked.stations.forEach((id) => deleteStation(id));
+      const n = picked.stations.length + picked.waypoints.length;
+      showToast(t('Deleted {n} object(s)', { n }));
+      return;
+    }
+    if (selectedStationId) { deleteStation(selectedStationId); return; }
+    if (selectedWaypointId) {
+      const owner = Object.values(state.lines).find((l) => l.nodes.some((n) => n.id === selectedWaypointId));
+      if (owner) deleteWaypoint(owner.id, selectedWaypointId);
+    }
   };
   const focusStation = (id: string) => {
     setSelectedWaypointId(null);
@@ -1485,9 +1533,29 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     const data = JSON.stringify(projectPayload());
     // Saving under an existing name replaces that scene instead of piling up copies.
     const same = scenes.find((sc) => sc.name === name);
-    const summary = putScene(same?.id ?? `s${Date.now()}`, data, name);
+    const id = same?.id ?? `s${Date.now()}`;
+    const summary = putScene(id, data, name);
+    if (summary) lastSaveRef.current = { id, name };
     setScenes(listScenes());
     showToast(summary ? t('Scene “{name}” saved', { name }) : t('Could not save the scene — browser storage is full'));
+  };
+
+  /** `J`: save straight away — into the last scene used, or into the autosave slot. */
+  const quickSave = () => {
+    const data = JSON.stringify(projectPayload());
+    const last = lastSaveRef.current;
+    if (last) {
+      const summary = putScene(last.id, data, last.name);
+      setScenes(listScenes());
+      showToast(summary ? t('Saved') : t('Could not save the scene — browser storage is full'));
+      return;
+    }
+    try {
+      autosaveScene(data);
+      showToast(t('Saved'));
+    } catch {
+      showToast(t('Could not save the scene — browser storage is full'));
+    }
   };
 
   const openScene = (id: string) => {
@@ -1605,6 +1673,8 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
   const activeLine = activeLineId ? state.lines[activeLineId] : null;
   const modeLabel = closureDraft
     ? t('🚧 Closure selection — click track sections and stations on the map to toggle them (Esc = cancel)')
+    : selectMode
+      ? t('⬚ Rectangle selection — drag a box, then D deletes what it picked (Esc = done)')
     : !activeLine
       ? t('Select or create a line, then click the map')
       : t('Line {label} — click to add {what} · 1 station · 2 waypoint · drag markers to move', {
@@ -1630,9 +1700,21 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
           onToggleClosureStation={toggleClosureStation} onToggleClosureSegment={toggleClosureSegment}
           onAddStation={addStation} onAddWaypoint={addWaypoint}
           onDragStation={dragStation} onMoveWaypoint={moveWaypoint}
+          selectMode={selectMode} rectSelection={rectSelection}
+          onRectSelect={(selection) => {
+            setRectSelection(selection);
+            const n = selection.stations.length + selection.waypoints.length;
+            showToast(n ? t('Picked {n} object(s) — D deletes them', { n }) : t('Nothing inside the rectangle'));
+          }}
         />
 
-        <div className="absolute right-3 top-3 z-[750]">
+        <button type="button" onClick={() => { setSelectMode((v) => !v); setRectSelection(null); }}
+          title={t('Rectangle selection (S) — drag a box to pick stations and waypoints, D deletes them')}
+          className={'absolute right-3 top-3 z-[750] rounded-md border px-2 py-1 text-[11px] font-semibold shadow ' +
+            (selectMode ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] bg-[var(--panel)] text-[var(--text)]')}>
+          {selectMode ? t('⬚ Picking…') : t('⬚ Select (S)')}
+        </button>
+        <div className="absolute right-3 top-12 z-[750]">
           <select aria-label={t('Editor map')} value={editorBasemap} onChange={(e) => setEditorBasemap(e.target.value)}
             title={t('Base map of the editor only — the animation has its own map in Design')}
             className="rounded-md border border-[var(--border)] bg-[var(--panel)] px-2 py-1 text-[11px] font-semibold text-[var(--text)] shadow">
@@ -1647,7 +1729,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
 
         <div className="pointer-events-none absolute inset-x-0 bottom-0 z-[750] flex items-center justify-between border-t border-[var(--border)] bg-[var(--panel)]/85 px-3 py-1 text-[10px] text-[var(--text-2)] backdrop-blur">
           <span>{modeLabel}</span>
-          <span className="hidden sm:inline">{t('click station/waypoint = edit dates · drag = move')}</span>
+          <span className="hidden sm:inline">{t('click station/waypoint = edit dates · drag = move · D delete · S select · J save')}</span>
         </div>
 
         <button onClick={() => setMobileOpen(true)}
