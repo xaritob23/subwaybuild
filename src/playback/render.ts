@@ -11,7 +11,7 @@ import {
 import { basemapOf, type BasemapProvider } from '../mapTiles';
 import { cachedTile, requestTile, TILE_BUDGET, tileFrame, tilePlan, tileWaiting } from './tiles';
 import { measurePath, PATH_REF_ZOOM, projectPath, slicePath, vertexAtDistance } from './path';
-import { stageTimeAt, windowsArrival, windowsTravel, windowsTravelled, type LineWindows, type TimelineBeat, type View } from './timeline';
+import { windowsArrival, windowsTravel, windowsTravelled, type LineWindows, type TimelineBeat, type View } from './timeline';
 import { computeNetworkStats, formatKm, type NetworkStats } from './stats';
 import { chainAnchor, closureTracks, lineTracksAt, trackSegments } from './track';
 
@@ -729,8 +729,6 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
   const stationFlip = new Map<string, { at: number; closing: boolean }>();
   // Station pop-ins last the same real time whether the run takes 0.75 s or several seconds.
   const popScale = Math.min(1, 750 / Math.max(750, o.actionMs ?? 750));
-  /** The stage's whole action, in ms — the denominator of every fraction on this beat's clock. */
-  const stageMs = Math.max(0, o.actionMs ?? 0);
 
   const innerBg = dark ? '#181b20' : '#ffffff';
   const tracePaths = (paths: Px[][]) => {
@@ -944,18 +942,10 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
           const v = rel * stepMul;
           // Arrival is measured on the stage's clock: distance still to cover before this chain's
           // stripe reaches the platform, plus everything the earlier events of the date took.
-          const vDist = distances?.[v] ?? 0;
-          const arrival = Math.max(
-            windowsArrival(win, 'head', Math.max(0, startDistance - vDist)),
-            windowsArrival(win, 'tail', Math.max(0, vDist - endDistance)),
-          );
-          // Fraction of the stage's action after which the stripe reaches this platform. On a date
-          // that plays several events the clock pauses between them, so this is measured in time.
-          const at = distances && longest > 0
-            ? Math.min(1, Math.max(0, stageMs > 0 && growth
-              ? stageTimeAt(growth, arrival) / stageMs
-              : arrival / longest))
-            : 0;
+          const at = distances && longest > 0 ? Math.min(1, Math.max(0, Math.max(
+            windowsArrival(win, 'head', Math.max(0, startDistance - (distances[v] ?? 0))),
+            windowsArrival(win, 'tail', Math.max(0, (distances[v] ?? 0) - endDistance)),
+          )) / longest) : 0;
           if (!wasServed) {
             const prevNew = newServiceReach.get(sid);
             if (prevNew === undefined || at > prevNew) newServiceReach.set(sid, at);
