@@ -1288,6 +1288,8 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
             const beatCaption = state.captions?.[beat.date] ?? '';
             const durationKey = String(beat.ts);
             const customDuration = settings.eventDurations?.[durationKey];
+            // Two stages of one date share the time of that date: the field sits on its first stage.
+            const firstOfDate = i === 0 || timeline.beats[i - 1].ts !== beat.ts;
             return (
               <div key={beat.id} className={'border-b border-[var(--border-soft)] ' + (active ? 'bg-[var(--accent-soft)]' : '')}>
                 <div className="flex items-stretch">
@@ -1304,6 +1306,10 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
                     </span>
                   </button>
                   {/* Time of this event: the camera distance follows it (longer = closer). */}
+                  {!firstOfDate ? (
+                    <div className="flex w-[62px] flex-shrink-0 items-center justify-center pr-2 text-[10px] text-[var(--text-2)]"
+                      title={t('This stage shares the time of its date')}>↳</div>
+                  ) : (
                   <div className="flex w-[62px] flex-shrink-0 flex-col items-center justify-center gap-0.5 pr-2"
                     title={t('Time of this event in seconds. Empty = automatic. The camera distance follows this time.')}>
                     <input
@@ -1327,6 +1333,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
                       className="w-[50px] rounded border border-[var(--border)] bg-[var(--input)] px-1 py-0.5 text-right text-[11px] text-[var(--text)] outline-none focus:border-[var(--accent)] disabled:opacity-50" />
                     <span className="text-[9px] font-semibold uppercase tracking-wider text-[var(--text-2)]">{t('sec')}</span>
                   </div>
+                  )}
                 </div>
                 {active && onUpdateEventCaption && !recording && (
                   <div className="px-3 pb-2">

@@ -17,7 +17,8 @@ const startOfDay = (ts: number) => {
 };
 const shiftDays = (base: Date, days: number) => new Date(base.getFullYear(), base.getMonth(), base.getDate() + days);
 
-interface Mark { ts: number; color: string; titles: string[]; count: number }
+interface MarkEvent { title: string; detail: string }
+interface Mark { ts: number; color: string; titles: string[]; items: MarkEvent[]; count: number }
 
 export interface TimelineProps {
   state: AppState;
@@ -37,9 +38,10 @@ export default function Timeline({ state, value, onChange, onUpdateEventCaption 
     const map = new Map<number, Mark>();
     deriveEvents(state).forEach((ev) => {
       const ts = startOfDay(ev.ts).getTime();
-      const m = map.get(ts) ?? { ts, color: ev.color, titles: [], count: 0 };
+      const m = map.get(ts) ?? { ts, color: ev.color, titles: [], items: [], count: 0 };
       m.count++;
-      if (m.titles.length < 4) m.titles.push(ev.title);
+      m.titles.push(ev.title);
+      m.items.push({ title: ev.title, detail: ev.detail ?? '' });
       map.set(ts, m);
     });
     return [...map.values()].sort((a, b) => a.ts - b.ts);
@@ -74,7 +76,7 @@ export default function Timeline({ state, value, onChange, onUpdateEventCaption 
         <span className="text-xs font-bold text-[var(--text)]">{fmtDate(curTs)}</span>
         {onCurrentDay && (
           <span className="truncate text-[10px] text-[var(--text-2)]" title={onCurrentDay.titles.join(' · ')}>
-            · {onCurrentDay.count} event{onCurrentDay.count === 1 ? '' : 's'}
+            · {onCurrentDay.count === 1 ? t('1 change') : t('{n} changes', { n: onCurrentDay.count })}
           </span>
         )}
         {onCurrentDay && onUpdateEventCaption && (
@@ -100,10 +102,27 @@ export default function Timeline({ state, value, onChange, onUpdateEventCaption 
         </div>
       </div>
 
+      {/* Every change of the selected date, one chip each: clicking a date shows all of them. */}
+      {onCurrentDay && onCurrentDay.items.length > 1 && (
+        <div className="mb-1 flex flex-wrap gap-1" aria-label={t('Changes on this date')}>
+          {onCurrentDay.items.slice(0, 12).map((item, index) => (
+            <span key={`${item.title}_${index}`} title={item.detail || item.title}
+              className="max-w-[220px] truncate rounded border border-[var(--border)] bg-[var(--panel-2)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--text)]">
+              {index + 1}. {item.title}
+            </span>
+          ))}
+          {onCurrentDay.items.length > 12 && (
+            <span className="px-1 py-0.5 text-[10px] text-[var(--text-2)]">+{onCurrentDay.items.length - 12}</span>
+          )}
+        </div>
+      )}
+
       {/* Ticks: planned dates (click to jump) and today (taller, accent) */}
       <div className="relative h-4">
         {marks.map((m) => (
-          <button key={m.ts} type="button" onClick={() => go(m.ts)} title={`${fmtDate(m.ts)} — ${m.titles.join(' · ')}`}
+          <button key={m.ts} type="button" onClick={() => go(m.ts)} title={`${fmtDate(m.ts)} — ${m.titles
+            .map((title, i) => `${i + 1}. ${title}`)
+            .join(' · ')}`}
             aria-label={`Go to ${fmtDate(m.ts)}: ${m.titles.join(', ')}`}
             className="absolute top-0 h-3 w-[3px] -translate-x-1/2 rounded-sm opacity-90 hover:scale-y-125"
             style={{ left: `${pct(m.ts)}%`, background: m.color }} />

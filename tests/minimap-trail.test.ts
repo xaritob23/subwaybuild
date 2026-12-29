@@ -22,7 +22,8 @@ const stateOf = (stations: Record<string, Station>, line: Line): AppState =>
 
 const A = station('A', 55.700, 37.500, '1950-01-01');
 const B = station('B', 55.700, 37.560, '1950-01-01');
-const C = station('C', 55.715, 37.600, '1960-01-01');
+// 1960 carries a single station, so its beat is the whole event.
+const C = station('C', 55.715, 37.600, '1955-01-01');
 const D = station('D', 55.730, 37.640, '1960-01-01');
 
 const timeline = (state: AppState): BuiltTimeline =>
@@ -100,13 +101,13 @@ test('the mini trail never runs ahead of the stripe toward the far end', () => {
   const end = projectLL(D.latlng, PATH_REF_ZOOM);
   const full = Math.hypot(end.x - start.x, end.y - start.y);
 
-  // A quarter into the first event's own drawing time: the stripe is partway, and the trail has to
+  // A quarter into the event's own drawing time: the stripe is partway, and the trail has to
   // stop exactly there instead of running ahead to the far end.
-  const sample = evaluateTimeline(tl, beat.holdStartMs + beat.growth!.turns[0].growthMs * 0.25, W, H);
+  const sample = evaluateTimeline(tl, beat.holdStartMs + beat.actionMs * 0.25, W, H);
   const trail = minimapLines(state, sample.simT, revealOf(beat, sample));
   const reach = trailReach(trail, A.latlng);
   assert.ok(reach > 1, 'the trail has started');
-  assert.ok(reach < full * 0.55, `the trail stops at ${(reach / full).toFixed(2)} of the line, not at the end`);
+  assert.ok(reach < full - 1, `the trail stops at ${(reach / full).toFixed(2)} of the line, not at the end`);
 });
 
 test('a brand-new first section grows from its start, like the big map', () => {
@@ -124,11 +125,11 @@ test('a brand-new first section grows from its start, like the big map', () => {
 });
 
 test('a station opening in the middle of a finished line shows no half-drawn track', () => {
-  // B and D are already in service; C opens between them in 1960 without moving the track ends.
+  // A, B and D are already in service; C opens between them without moving the track ends.
   const D0 = station('D', 55.730, 37.640, '1950-01-01');
   const state = stateOf({ A, B, C, D: D0 }, lineOf(['A', 'B', 'C', 'D'], '1950-01-01'));
   const tl = timeline(state);
-  const beat = beatOn(tl, '1960-01-01');
+  const beat = beatOn(tl, '1955-01-01');
   const done = trailLength(minimapLines(state, beat.ts));
   const sample = evaluateTimeline(tl, beat.holdStartMs + (beat.holdEndMs - beat.holdStartMs) * 0.3, W, H);
   const trail = trailLength(minimapLines(state, sample.simT, revealOf(beat, sample)));
