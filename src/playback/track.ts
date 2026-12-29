@@ -46,10 +46,10 @@ export interface LineTrack {
  * Build one `LineTrack` per active chain of `line` at `simT` (a line normally has 1 chain;
  * a middle `breakFrom` cut splits it into independent chains whose curves and growth never tangle).
  */
-export function lineTracksAt(line: Line, state: AppState, simT: number, actionTs: number | null, actionProgress: number, eventProgress = actionProgress): LineTrack[] {
+export function lineTracksAt(line: Line, state: AppState, simT: number, actionTs: number | null, actionProgress: number, eventProgress = actionProgress, alongScale?: number): LineTrack[] {
   const opening = lineEffectiveDate(line, state);
   if (opening !== null && simT < opening) return [];
-  const allNodes = lineNodesAt(line, state, simT);
+  const allNodes = lineNodesAt(line, state, simT, alongScale);
   const chains = splitLineChains(allNodes, simT);
   const inAction = actionTs !== null && (actionProgress < 1 || eventProgress < 1);
   const stepMul = line.smooth ? STEPS : 1;

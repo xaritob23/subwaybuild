@@ -23,6 +23,11 @@ export interface WaypointNode {
   breakFrom?: string | null;
   /** Waypoint added while continuing a line after a closure: absent from the line before this date. */
   branchFrom?: string | null;
+  /**
+   * Set on nodes generated for an "along another line" stretch: they are geometry only, not
+   * editable stops of the line.
+   */
+  alongId?: string;
 }
 
 export interface StationStop {
@@ -157,6 +162,26 @@ export interface RetiredBranch {
   farId?: string;
 }
 
+/**
+ * A stretch where this line runs beside another one, following its track with a small sideways
+ * shift. The two stations are stops of both lines (they read as interchanges); the stations the
+ * reference line serves in between are not stops of this line — the parallel track simply passes
+ * them, so they are counted once and never shown as transfers.
+ */
+export interface AlongSection {
+  id: string;
+  /** The line this one runs along. */
+  refLineId: string;
+  /** Its own stop where the stretch starts (a station of the reference line). */
+  fromStationId: string;
+  /** Its own stop where the stretch ends. */
+  toStationId: string;
+  /** Sideways shift of the parallel track, in projected px at the reference zoom. */
+  gap?: number;
+  /** Which side of the reference line to run on: 1 = left of its direction, -1 = right. */
+  side?: 1 | -1;
+}
+
 export interface Line extends ClosureDates {
   id: string;
   label: string; // 1-4 chars badge
@@ -179,6 +204,8 @@ export interface Line extends ClosureDates {
   nodes: LineNode[];
   /** Permanently closed tails/heads retired from `nodes` when continuing the line. */
   retiredBranches?: RetiredBranch[];
+  /** Stretches where this line runs alongside another one. */
+  along?: AlongSection[];
 }
 
 export interface Transfer extends ClosureDates {

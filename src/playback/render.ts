@@ -858,7 +858,9 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     const line = styledLineAt(baseLine, simT);
     const closures = lineClosureState(line, state, simT);
     if (closures.wholeLineVanished) return;
-    const chainTracks = lineTracksAt(line, state, simT, actionTs, actionProgress, eventProgress);
+    // The parallel track of an "along" stretch is a screen distance, so it is converted with the
+    // scale this frame is drawn at: the gap stays one line width at every zoom.
+    const chainTracks = lineTracksAt(line, state, simT, actionTs, actionProgress, eventProgress, pathScale);
     if (!chainTracks.length) return;
     const previousClosures = closureActive && actionTs !== null ? lineClosureState(line, state, actionTs - 1) : null;
     const lineClosed = closures.wholeLine;
