@@ -115,7 +115,7 @@ test('growth speed is independent of camera mode and other events', () => {
   // A date that draws no track at all (a rename) keeps the shortest stage…
   assert.equal(beatOn(slow, '1970-01-01').actionMs, 750);
   assert.equal(beatOn(fast, '1970-01-01').actionMs, 750);
-  // …while a closure and a reopening are drawn for their own time, proportional to the speed.
+  // …while a closed and a reopened section are drawn for their own time, proportional to speed.
   for (const date of ['1980-01-01', '1981-01-01']) {
     const slowClosure = beatOn(slow, date);
     const fastClosure = beatOn(fast, date);
