@@ -102,7 +102,7 @@ test('the mini trail never runs ahead of the stripe toward the far end', () => {
 
   // A quarter into the first event's own drawing time: the stripe is partway, and the trail has to
   // stop exactly there instead of running ahead to the far end.
-  const sample = evaluateTimeline(tl, beat.holdStartMs + beat.growth!.turns[0].growthMs * 0.25, W, H);
+  const sample = evaluateTimeline(tl, beat.holdStartMs + beat.actionMs * 0.25, W, H);
   const trail = minimapLines(state, sample.simT, revealOf(beat, sample));
   const reach = trailReach(trail, A.latlng);
   assert.ok(reach > 1, 'the trail has started');
