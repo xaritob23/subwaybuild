@@ -5,7 +5,7 @@ import {
 } from './types';
 import type {
   AppState, ClosureContinuation, ClosureSegment, LatLng, Line, LineNode, LineRename, MapEvent,
-  NetworkClosure, RetiredBranch, Station, StationMove, TimelineNote, Transfer, WPEvent,
+  NetworkClosure, RetiredBranch, Station, StationMove, StationStop, TimelineNote, Transfer, WPEvent,
 } from './types';
 import {
   allLineNodes, findPermanentClosedEndsAt, isOpenEndId, permanentClosuresForStation, retireClosedBranch,
@@ -447,6 +447,63 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
       return l ? { ...p, lines: { ...p.lines, [id]: { ...l, ...patch } } } : p;
     });
   };
+  /**
+   * Run a line alongside another one: both stations become stops of this line (they read as
+   * interchanges), and the stretch between them copies the reference track with a small sideways
+   * shift. The stations the reference serves in between stay its own — they are counted once and
+   * never become transfers.
+   */
+  const addAlongSection: PanelProps['onAddAlongSection'] = (lineId, refLineId, fromStationId, toStationId, opts = {}) => {
+    const date = editorDate || today();
+    setState((p) => {
+      const line = p.lines[lineId];
+      const ref = p.lines[refLineId];
+      if (!line || !ref || lineId === refLineId) return p;
+      const existing = line.along ?? [];
+      if (existing.some((sec) => sec.refLineId === refLineId
+        && ((sec.fromStationId === fromStationId && sec.toStationId === toStationId)
+          || (sec.fromStationId === toStationId && sec.toStationId === fromStationId)))) return p;
+      const nodes = [...line.nodes];
+      const hasStop = (sid: string) => nodes.some((n) => n.type === 'station' && n.id === sid);
+      const push = (sid: string) => {
+        if (hasStop(sid)) return;
+        nodes.push({ type: 'station', id: sid, openDate: date } as StationStop);
+      };
+      // Keep the reference's own order, so the copied track runs the same way round.
+      const refStops = ref.nodes.filter((n): n is StationStop => n.type === 'station').map((n) => n.id);
+      const forward = refStops.indexOf(fromStationId) <= refStops.indexOf(toStationId);
+      if (forward) { push(fromStationId); push(toStationId); } else { push(toStationId); push(fromStationId); }
+      const section = {
+        id: 'along_' + genId(),
+        refLineId,
+        fromStationId,
+        toStationId,
+        gap: opts.gap,
+        side: opts.side,
+      };
+      return { ...p, lines: { ...p.lines, [lineId]: { ...line, nodes, along: [...existing, section] } } };
+    });
+  };
+  const updateAlongSection: PanelProps['onUpdateAlongSection'] = (lineId, sectionId, patch) => {
+    setState((p) => {
+      const line = p.lines[lineId];
+      if (!line?.along) return p;
+      return {
+        ...p,
+        lines: {
+          ...p.lines,
+          [lineId]: { ...line, along: line.along.map((sec) => (sec.id === sectionId ? { ...sec, ...patch } : sec)) },
+        },
+      };
+    });
+  };
+  const removeAlongSection: PanelProps['onRemoveAlongSection'] = (lineId, sectionId) => {
+    setState((p) => {
+      const line = p.lines[lineId];
+      if (!line?.along) return p;
+      return { ...p, lines: { ...p.lines, [lineId]: { ...line, along: line.along.filter((sec) => sec.id !== sectionId) } } };
+    });
+  };
   const addLineRename = (lineId: string) => {
     const date = editorDate || today();
     setState((p) => {
@@ -472,6 +529,13 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     setState((p) => {
       const lines = { ...p.lines };
       delete lines[id];
+      // Nothing can run alongside a line that is gone.
+      Object.keys(lines).forEach((lid) => {
+        const l = lines[lid];
+        if (l.along?.some((sec) => sec.refLineId === id)) {
+          lines[lid] = { ...l, along: l.along.filter((sec) => sec.refLineId !== id) };
+        }
+      });
       const used = new Set<string>();
       Object.values(lines).forEach((l) => allLineNodes(l).forEach((n) => { if (n.type === 'station') used.add(n.id); }));
       const stations: Record<string, Station> = {};
@@ -772,6 +836,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
           nodes: l.nodes.filter((n) => !(n.type === 'station' && n.id === id)),
           retiredBranches: retiredBranches?.length ? retiredBranches : undefined,
           sectionClosures: l.sectionClosures?.filter((s) => s.fromStationId !== id && s.toStationId !== id),
+          along: l.along?.filter((sec) => sec.fromStationId !== id && sec.toStationId !== id),
         };
       });
       const transfers: Record<string, Transfer> = {};
@@ -1346,6 +1411,24 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
               });
               if (branches.length) line.retiredBranches = branches;
             }
+            if (Array.isArray(l.along)) {
+              // Stretches the line copies from another one: keep the ones whose stations exist.
+              const sections = (l.along as (Record<string, unknown> | null)[]).flatMap((sec) => {
+                if (!sec || typeof sec.refLineId !== 'string') return [];
+                if (typeof sec.fromStationId !== 'string' || typeof sec.toStationId !== 'string') return [];
+                if (!stations[sec.fromStationId] || !stations[sec.toStationId]) return [];
+                const gap = Number(sec.gap);
+                return [{
+                  id: typeof sec.id === 'string' && sec.id ? sec.id : genId(),
+                  refLineId: sec.refLineId,
+                  fromStationId: sec.fromStationId,
+                  toStationId: sec.toStationId,
+                  ...(Number.isFinite(gap) && gap > 0 ? { gap } : {}),
+                  side: sec.side === -1 ? -1 as const : 1 as const,
+                }];
+              });
+              if (sections.length) line.along = sections;
+            }
             if (Array.isArray(l.sectionClosures)) {
               line.sectionClosures = (l.sectionClosures as (Record<string, unknown> | null)[]).flatMap((sc) => {
                 if (!sc || typeof sc.fromStationId !== 'string' || typeof sc.toStationId !== 'string' || typeof sc.closeDate !== 'string') return [];
@@ -1755,6 +1838,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
         onToggleDark={toggleDark} onToggleLang={toggleLang} onToggleMobile={() => setMobileOpen(false)}
         onSearch={searchCity}
         onAddLine={addLine} onUpdateLine={updateLine}
+        onAddAlongSection={addAlongSection} onUpdateAlongSection={updateAlongSection} onRemoveAlongSection={removeAlongSection}
         onAddLineRename={addLineRename} onUpdateLineRename={updateLineRename} onDeleteLineRename={deleteLineRename}
         onDeleteLine={deleteLine}
         onUpdateStation={updateStation}

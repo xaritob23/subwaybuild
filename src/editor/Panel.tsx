@@ -3,7 +3,7 @@ import type {
   AppState, ClosureSegment, Line, LineDrawStyle, MapEvent, NetworkClosure, Station, StationStop, WaypointNode,
 } from '../types';
 import {
-  allLineNodes, countWaypointMoves, fmtDate, interchangeEffectiveDate, interchangeNaturalDate, LINE_DRAW_STYLES, lineEffectiveDate,
+  ALONG_DEFAULT_GAP, allLineNodes, countWaypointMoves, fmtDate, interchangeEffectiveDate, interchangeNaturalDate, LINE_DRAW_STYLES, lineEffectiveDate,
   lineIdentityAt, parseDate, permanentClosuresForStation, readClosurePeriod, sortStationMoves, stationEffectiveDate,
   stationNameAt, stationNeighbors, stopEffectiveStart, stopNaturalStart, lineStyleAt,
 } from '../geo';
@@ -37,6 +37,10 @@ export interface PanelProps {
   onSearch: (q: string) => void;
   onAddLine: (def: { label: string; title: string; bg: string; fg: string; lineStyle: LineDrawStyle; openDate: string | null }) => void;
   onUpdateLine: (id: string, patch: Partial<Line>) => void;
+  /** Make `lineId` run alongside `refLineId` between two of its stations. */
+  onAddAlongSection: (lineId: string, refLineId: string, fromStationId: string, toStationId: string, opts?: { gap?: number; side?: 1 | -1 }) => void;
+  onUpdateAlongSection: (lineId: string, sectionId: string, patch: { gap?: number; side?: 1 | -1 }) => void;
+  onRemoveAlongSection: (lineId: string, sectionId: string) => void;
   onAddLineRename: (lineId: string) => void;
   onUpdateLineRename: (lineId: string, renameId: string, patch: { date?: string; title?: string; label?: string; bg?: string | undefined; fg?: string | undefined }) => void;
   continuation?: { lineId: string; afterStationId: string; originStationId?: string } | null;
@@ -165,6 +169,11 @@ export default function Panel(props: PanelProps) {
   const [nfDateTouched, setNfDateTouched] = useState(false);
   const [routeOpen, setRouteOpen] = useState(true);
   const [transferTarget, setTransferTarget] = useState('');
+  /** "Along another line" tool: which line to mirror, the two stations of it, and the gap. */
+  const [alongRef, setAlongRef] = useState('');
+  const [alongFrom, setAlongFrom] = useState('');
+  const [alongTo, setAlongTo] = useState('');
+  const [alongGap, setAlongGap] = useState(ALONG_DEFAULT_GAP);
   /** Explicit opening date for the new passage; blank means "follow the Event date". */
   const [transferOpenDate, setTransferOpenDate] = useState('');
 
@@ -329,6 +338,88 @@ export default function Panel(props: PanelProps) {
               </label>
               <label className="flex items-center justify-between text-[11px] text-[var(--text)]">{t('〜 Smooth')}<input type="checkbox" checked={activeLine.smooth} onChange={(e) => props.onUpdateLine(activeLine.id, { smooth: e.target.checked })} />
               </label>
+              {(() => {
+                const others = Object.values(state.lines).filter((l) => l.id !== activeLine.id);
+                const ref = alongRef ? state.lines[alongRef] ?? null : null;
+                const refStops = ref
+                  ? ref.nodes.filter((n): n is StationStop => n.type === 'station' && Boolean(state.stations[n.id]))
+                  : [];
+                const nameOf = (sid: string) => { const st = state.stations[sid]; return st ? stationNameAt(st, editorT) : sid; };
+                const sections = activeLine.along ?? [];
+                return (
+                  <details className="text-[11px]">
+                    <summary className="cursor-pointer font-semibold text-[var(--text-2)]">
+                      {t('⇉ Run alongside another line')}{sections.length ? ` (${sections.length})` : ''}
+                    </summary>
+                    <div className="mt-2 space-y-1.5">
+                      {sections.map((section) => {
+                        const owner = state.lines[section.refLineId];
+                        return (
+                          <div key={section.id} className="flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--panel)] px-1.5 py-1">
+                            <span className="h-2.5 w-2.5 flex-shrink-0 rounded-full" style={{ background: owner ? lineStyleAt(owner, editorT).bg : '#888' }} />
+                            <span className="min-w-0 flex-1 truncate text-[10px] text-[var(--text)]">
+                              {owner ? owner.label : '?'} · {nameOf(section.fromStationId)} → {nameOf(section.toStationId)}
+                            </span>
+                            <button type="button" className="px-1 text-[10px] text-[var(--text-2)] hover:text-[var(--text)]"
+                              title={t('Mirror the other side')}
+                              onClick={() => props.onUpdateAlongSection(activeLine.id, section.id, { side: (section.side ?? 1) === 1 ? -1 : 1 })}>⇄</button>
+                            <button type="button" className="px-1 text-[10px] font-bold text-[var(--text-2)] hover:text-[var(--text)]"
+                              title={t('Remove this stretch')}
+                              onClick={() => props.onRemoveAlongSection(activeLine.id, section.id)}>✕</button>
+                          </div>
+                        );
+                      })}
+                      {others.length === 0 || refStops.length < 2 ? (
+                        <p className="text-[10px] leading-snug text-[var(--text-2)]">
+                          {t('Another line with at least two stations is needed: this line copies its track.')}
+                        </p>
+                      ) : (
+                        <>
+                          <label className="block text-[10px] text-[var(--text-2)]">{t('Line to copy')}
+                            <select className={inputCls + ' mt-0.5'} value={alongRef}
+                              onChange={(e) => { setAlongRef(e.target.value); setAlongFrom(''); setAlongTo(''); }}>
+                              <option value="">—</option>
+                              {others.map((l) => <option key={l.id} value={l.id}>{l.label} · {lineIdentityAt(l, editorT).displayName}</option>)}
+                            </select>
+                          </label>
+                          {ref && (
+                            <div className="flex gap-1">
+                              <label className="min-w-0 flex-1 text-[10px] text-[var(--text-2)]">{t('From')}
+                                <select className={inputCls + ' mt-0.5'} value={alongFrom} onChange={(e) => setAlongFrom(e.target.value)}>
+                                  <option value="">—</option>
+                                  {refStops.map((n, i) => <option key={`${n.id}_${i}`} value={n.id}>{nameOf(n.id)}</option>)}
+                                </select>
+                              </label>
+                              <label className="min-w-0 flex-1 text-[10px] text-[var(--text-2)]">{t('To')}
+                                <select className={inputCls + ' mt-0.5'} value={alongTo} onChange={(e) => setAlongTo(e.target.value)}>
+                                  <option value="">—</option>
+                                  {refStops.map((n, i) => <option key={`${n.id}_${i}`} value={n.id}>{nameOf(n.id)}</option>)}
+                                </select>
+                              </label>
+                            </div>
+                          )}
+                          {ref && (
+                            <div className="flex items-end gap-1">
+                              <label className="w-20 flex-shrink-0 text-[10px] text-[var(--text-2)]">{t('Gap, px')}
+                                <input type="number" min={1} max={40} step={1} className={inputCls + ' mt-0.5'} value={alongGap}
+                                  onChange={(e) => setAlongGap(Math.max(1, Math.min(40, Number(e.target.value) || ALONG_DEFAULT_GAP)))} />
+                              </label>
+                              <button type="button" disabled={!alongFrom || !alongTo || alongFrom === alongTo}
+                                onClick={() => { props.onAddAlongSection(activeLine.id, alongRef, alongFrom, alongTo, { gap: alongGap }); setAlongFrom(''); setAlongTo(''); }}
+                                className="flex-1 rounded-md bg-[var(--accent)] py-1.5 text-[11px] font-bold text-white disabled:opacity-40">
+                                {t('Run alongside')}
+                              </button>
+                            </div>
+                          )}
+                          <p className="text-[10px] leading-snug text-[var(--text-2)]">
+                            {t('The stretch copies the other line\'s track, shifted by the gap and pulled back onto both stations. Stations in between stay the other line\'s only: counted once, never a transfer.')}
+                          </p>
+                        </>
+                      )}
+                    </div>
+                  </details>
+                );
+              })()}
               {props.continuation && props.continuation.lineId === activeLine.id && props.onStopContinuation && (() => {
                 const orig = state.stations[props.continuation.originStationId ?? props.continuation.afterStationId];
                 return (

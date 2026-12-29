@@ -7,7 +7,7 @@ import {
   sameClosureSegment, stationClosedAt, stationVanishedAt, TAIL_ID,
   stationNameAt, stationPositionAt, stationTrackAngle, stationVisibleAt, transferClosedAt, transferStartedAt, validStationMoves,
   waypointVisibleAt, wpPositionAt, wrapLatLng,
-  retiredTracesAt, waypointRetiredAt, waypointRetireTs, isRetiredId, parseDate,
+  retiredTracesAt, waypointRetiredAt, waypointRetireTs, isRetiredId, parseDate, ALONG_REF_ZOOM,
 } from '../geo';
 import { BASEMAPS, noteBasemapTile, OSM_COPYRIGHT_URL, type BasemapId } from '../mapTiles';
 import { t as tr } from '../i18n';
@@ -440,7 +440,8 @@ export default function MapView(props: MapViewProps) {
       const zScale = Math.max(0.3, Math.min(3, Math.pow(2, mapZoom - 14.2)));
       const dash = (...parts: number[]) => parts.map((n) => Math.max(0.5, n * zScale)).join(' ');
       const openLinks: LatLng[][] = [];
-      lineLinksAt(base, props.state, t).forEach((link) => {
+      // Parallel stretches are a screen distance: convert it with the zoom the editor draws at.
+      lineLinksAt(base, props.state, t, Math.pow(2, mapZoom - ALONG_REF_ZOOM)).forEach((link) => {
         if (link.pts.length < 2) return;
         if (link.closed) {
           // closed section: grey, dashed (it is still there on this date)

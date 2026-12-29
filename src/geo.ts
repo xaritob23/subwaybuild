@@ -1,4 +1,5 @@
 import type {
+  AlongSection,
   AppState, ClosureDates, ClosureSegment, DisappearDelayMonths, LatLng, Line, LineDrawStyle, LineNode,
   LineRename, MapEvent, NetworkClosure, RetiredBranch, SectionClosure, Station,
   StationClosureScope, StationMove, StationRename, StationStop, Transfer, WaypointNode, WPEvent,
@@ -344,6 +345,133 @@ export function hangingRange(nodes: LineNode[], first: number, last: number, t: 
   return [s, e];
 }
 
+/** Zoom the alongside gap is measured at (same reference zoom the animation grows track in). */
+export const ALONG_REF_ZOOM = 10;
+/** How far (screen px) a parallel track sits from the one it mirrors — about one line width. */
+export const ALONG_DEFAULT_GAP = 7;
+/**
+ * Screen px per projected px at `ALONG_REF_ZOOM` when the caller does not say: strokes are drawn
+ * at a roughly constant screen width, so the shift has to be converted with the zoom it is drawn
+ * at. This default is the map's usual city zoom.
+ */
+export const ALONG_DEFAULT_SCALE = Math.pow(2, 13.5 - ALONG_REF_ZOOM);
+/** Most geometry points one alongside stretch turns into. */
+const ALONG_MAX_POINTS = 26;
+
+/**
+ * Points of the stretch where `line` runs beside `section.refLineId`, in the direction from its
+ * `fromStationId` to its `toStationId`, endpoints excluded (the two stations themselves are the
+ * line's own stops). The reference track is copied and shifted sideways, and the shift fades to
+ * zero at both stations so the two tracks meet there — no gap in between, no gap at the ends. */
+export function alongSectionPoints(section: AlongSection, state: AppState, t: number, alongScale = ALONG_DEFAULT_SCALE): LatLng[] {
+  const ref = state.lines[section.refLineId];
+  if (!ref) return [];
+  const refNodes = lineNodesAt(ref, state, t, alongScale);
+  const at = (sid: string) => refNodes.findIndex((n) => n.type === 'station' && n.id === sid);
+  const from = at(section.fromStationId);
+  const to = at(section.toStationId);
+  if (from < 0 || to < 0 || from === to) return [];
+  const forward = from < to;
+  const slice = forward ? refNodes.slice(from, to + 1) : refNodes.slice(to, from + 1).reverse();
+  const anchors = slice.flatMap((n, i) => (n.type === 'station' ? [i] : []));
+  const base: LatLng[] = [];
+  slice.forEach((n) => {
+    const p = nodePos(n, state, t);
+    if (p) base.push(p);
+  });
+  if (base.length < 2) return [];
+  // Copy the track as it is drawn: a smooth line bends between its nodes, and the copy has to
+  // bend with it.
+  const path = ref.smooth && base.length > 2 ? catmullRom(base, false) : base;
+  const step = ref.smooth && base.length > 2 ? STEPS : 1;
+  const px = path.map((p) => projectLL(p, ALONG_REF_ZOOM));
+
+  // Keep the shape but bound the number of points: evenly spaced samples plus every station the
+  // reference line serves in between, so the copy bends exactly where the original does.
+  const n = px.length;
+  const keep = new Set<number>();
+  keep.add(0);
+  keep.add(n - 1);
+  anchors.forEach((i) => { keep.add(Math.min(n - 1, i * step)); });
+  const stride = Math.max(1, Math.ceil(n / ALONG_MAX_POINTS));
+  for (let i = 0; i < n; i += stride) keep.add(i);
+  const kept = [...keep].sort((a, b) => a - b);
+
+  // The gap is a screen distance: convert it to the projected px the geometry lives in.
+  const gap = Math.max(1, section.gap ?? ALONG_DEFAULT_GAP) / Math.max(1e-6, alongScale) * (section.side === -1 ? -1 : 1);
+  // The shift eases in and out over the ends of the stretch, so the copy slides out of the station
+  // instead of kinking away from it.
+  const ramp = Math.max(4, Math.round(n * 0.16));
+  const out: LatLng[] = [];
+  for (const i of kept) {
+    if (i === 0 || i === n - 1) continue;
+    const prev = px[Math.max(0, i - 1)];
+    const next = px[Math.min(n - 1, i + 1)];
+    const dx = next.x - prev.x;
+    const dy = next.y - prev.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-9) continue;
+    // Left normal of the direction of travel, eased to zero toward both stations.
+    const t = Math.max(0, Math.min(1, Math.min(i / ramp, (n - 1 - i) / ramp)));
+    const shift = gap * (t * t * (3 - 2 * t));
+    out.push(unprojectLL({ x: px[i].x - (dy / len) * shift, y: px[i].y + (dx / len) * shift }, ALONG_REF_ZOOM));
+  }
+  return forward ? out : out.reverse();
+}
+
+/** Date the alongside stretch appears: the later of the two stops and their stations. */
+function alongSectionDate(line: Line, section: AlongSection, state: AppState): string | null {
+  const stops = line.nodes.filter((n): n is StationStop => n.type === 'station'
+    && (n.id === section.fromStationId || n.id === section.toStationId));
+  const dates = [
+    line.openDate,
+    ...stops.map((n) => n.openDate),
+    state.stations[section.fromStationId]?.openDate,
+    state.stations[section.toStationId]?.openDate,
+  ]
+    .map((d) => parseDate(d))
+    .filter((d): d is number => d !== null);
+  return dates.length ? isoDate(Math.max(...dates)) : null;
+}
+
+/** Lines currently being expanded, so two lines running along each other cannot loop forever. */
+const expandingAlong = new Set<string>();
+
+/**
+ * Splice the geometry of every alongside stretch between the two stations it spans. The nodes are
+ * generated, not stored: the copy always follows the line it mirrors, and the stations it passes
+ * stay stations of the other line only — counted once, never a transfer.
+ */
+function applyAlongSections(line: Line, state: AppState, t: number, nodes: LineNode[], alongScale: number): LineNode[] {
+  if (!line.along?.length || expandingAlong.has(line.id)) return nodes;
+  let out = nodes;
+  expandingAlong.add(line.id);
+  try {
+    for (const section of line.along) {
+      const fi = out.findIndex((n) => n.type === 'station' && n.id === section.fromStationId);
+      const ti = out.findIndex((n) => n.type === 'station' && n.id === section.toStationId);
+      if (fi < 0 || ti < 0 || fi === ti) continue;
+      const lo = Math.min(fi, ti);
+      const hi = Math.max(fi, ti);
+      const pts = alongSectionPoints(section, state, t, alongScale);
+      if (pts.length < 2) continue;
+      const ordered = fi < ti ? pts : [...pts].reverse();
+      const date = alongSectionDate(line, section, state);
+      const generated: WaypointNode[] = ordered.map((latlng, index) => ({
+        type: 'waypoint',
+        id: `along_${section.id}_${index}`,
+        latlng,
+        events: [{ date, latlng }],
+        alongId: section.id,
+      }));
+      out = [...out.slice(0, lo + 1), ...generated, ...out.slice(hi)];
+    }
+  } finally {
+    expandingAlong.delete(line.id);
+  }
+  return out;
+}
+
 export function nodePos(n: LineNode, state: AppState, t?: number): LatLng | null {
   if (n.type === 'station') {
     const st = state.stations[n.id];
@@ -679,7 +807,7 @@ export function splitLineChains(nodes: LineNode[], t: number): LineNode[][] {
  * plus any retired branches that have NOT retired yet at `t` seamlessly re-attached at their anchor.
  * Outside the span of in-service stations (per chain), only waypoints that have already appeared are kept.
  */
-export function lineNodesAt(line: Line, state: AppState, t: number): LineNode[] {
+export function lineNodesAt(line: Line, state: AppState, t: number, alongScale = ALONG_DEFAULT_SCALE): LineNode[] {
   const branched = (n: LineNode) => {
     const b = parseDate(n.branchFrom);
     return b === null || b <= t;
@@ -719,6 +847,8 @@ export function lineNodesAt(line: Line, state: AppState, t: number): LineNode[] 
       }
     }
   }
+
+  base = applyAlongSections(line, state, t, base, alongScale);
 
   if (line.circular && !base.some((n) => { const b = parseDate(n.breakFrom); return b !== null && b <= t; })) {
     return base;
@@ -937,8 +1067,8 @@ export function linePresentNodes(line: Line, state: AppState, t: number): LineNo
  * Track links of a line as they exist on date `t` (editor view): split cleanly per active
  * `breakFrom` chain so curves NEVER cross a cut, only stations already in service, positions at `t`.
  */
-export function lineLinksAt(line: Line, state: AppState, t: number): { key: string; pts: LatLng[]; closed: boolean }[] {
-  const all = lineNodesAt(line, state, t);
+export function lineLinksAt(line: Line, state: AppState, t: number, alongScale = ALONG_DEFAULT_SCALE): { key: string; pts: LatLng[]; closed: boolean }[] {
+  const all = lineNodesAt(line, state, t, alongScale);
   const chains = splitLineChains(all, t);
   const closures = lineClosureState(line, state, t);
   const stepMul = line.smooth ? STEPS : 1;
