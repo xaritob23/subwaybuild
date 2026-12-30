@@ -19,7 +19,7 @@ const project = () => ({
   stations: { s1: { id: 's1', name: 'One', latlng: [55.7, 37.6] } },
   lines: {},
   vehicles: {
-    v1: { id: 'v1', name: 'МБ Brush', date: '1930-01-01', lineIds: ['L1'], photo: PHOTO },
+    v1: { id: 'v1', name: 'МБ Brush', date: '1930-01-01', from: '1930-01-01', to: '1953-06-01', lineIds: ['L1'], photo: PHOTO },
     v2: { id: 'v2', name: 'МФ', date: '1935-01-01', lineIds: [] },
   },
   playerSettings: { customTracks: [{ id: 'c1', name: 'Song', dataUrl: SONG }] },
@@ -39,6 +39,8 @@ test('a project goes through the container untouched, photos and songs included'
   assert.deepEqual(back.stations, original.stations);
   assert.equal(back.vehicles.v1.photo, PHOTO, 'the photo comes back byte for byte');
   assert.equal(back.vehicles.v1.name, 'МБ Brush', 'and the text stays text');
+  assert.equal(back.vehicles.v1.from, '1930-01-01', 'the dates of service come back as plain dates');
+  assert.equal(back.vehicles.v1.to, '1953-06-01');
   assert.equal(back.playerSettings.customTracks[0].dataUrl, SONG, 'the song too');
 });
 

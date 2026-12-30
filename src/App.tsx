@@ -21,7 +21,8 @@ import Playback from './playback/Playback';
 import Timeline from './editor/Timeline';
 import Tutorial, { TUTORIAL_SEEN_KEY } from './Tutorial';
 import MenuBar, { type MenuDef } from './desktop/MenuBar';
-import { AppSettingsDialog, ScenePicker } from './desktop/Dialogs';
+import { AppSettingsDialog, ScenePicker, WhatsNewDialog } from './desktop/Dialogs';
+import { APP_VERSION, hasUnseenChanges, markVersionSeen } from './changelog';
 import { desktopBridge } from './desktop/bridge';
 import { loadAppSettings, saveAppSettings, themeIsDark, type AppSettings } from './appSettings';
 import { setLang, t, useT } from './i18n';
@@ -331,6 +332,10 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
   const [settings, setSettings] = useState<PlayerSettings>(DEFAULT_PLAYER_SETTINGS);
   const [dark, setDark] = useState(() => themeIsDark(appSettings.theme));
   const [showAppSettings, setShowAppSettings] = useState(false);
+  /** The list of changes, and whether this version's list has been read already. */
+  const [showWhatsNew, setShowWhatsNew] = useState(false);
+  const [newsSeen, setNewsSeen] = useState(() => !hasUnseenChanges());
+  const openWhatsNew = () => { setShowWhatsNew(true); setNewsSeen(true); markVersionSeen(); };
   const [scenePicker, setScenePicker] = useState(false);
   const [scenes, setScenes] = useState<SceneSummary[]>(() => listScenes());
   const [exited, setExited] = useState(false);
@@ -1229,7 +1234,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     const id = genId();
     const date = editorDate || today();
     const lineIds = activeLineId && state.lines[activeLineId] ? [activeLineId] : [];
-    setState((p) => ({ ...p, vehicles: { ...(p.vehicles ?? {}), [id]: { id, name: '', date, lineIds } } }));
+    setState((p) => ({ ...p, vehicles: { ...(p.vehicles ?? {}), [id]: { id, name: '', date, from: date, lineIds } } }));
     showToast(t('Rolling stock added — pick a photo and a model name'));
   };
   const updateVehicle = (id: string, patch: Partial<Vehicle>) => {
@@ -1240,6 +1245,9 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
       // An empty photo/detail/style is a removal, not an empty string in the file.
       if (!next.photo) delete next.photo;
       if (!next.detail?.trim()) delete next.detail;
+      // Empty dates mean "not known", not an empty string in the file.
+      if (!next.from) delete next.from;
+      if (!next.to) delete next.to;
       if (next.style && !Object.keys(next.style).length) delete next.style;
       return { ...p, vehicles: { ...(p.vehicles ?? {}), [id]: next } };
     });
@@ -1600,7 +1608,11 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
           const photo = typeof v.photo === 'string' && v.photo.startsWith('data:image/') ? v.photo : undefined;
           const detail = typeof v.detail === 'string' && v.detail.trim() ? v.detail.trim() : undefined;
           const style = v.style && typeof v.style === 'object' ? cleanVehicleStyle(v.style) : undefined;
-          vehicles[id] = { id, name, date: v.date, lineIds, ...(photo ? { photo } : {}), ...(detail ? { detail } : {}), ...(style ? { style } : {}) };
+          const iso = (raw: unknown) => (typeof raw === 'string' && parseDate(raw) !== null ? raw : undefined);
+          const from = iso(v.from);
+          const to = iso(v.to);
+          vehicles[id] = { id, name, date: v.date, lineIds, ...(from ? { from } : {}), ...(to ? { to } : {}),
+            ...(photo ? { photo } : {}), ...(detail ? { detail } : {}), ...(style ? { style } : {}) };
         });
 
         const captions: Record<string, string> = {};
@@ -1791,6 +1803,8 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
         { label: t('Animation'), hint: 'Ctrl+Enter', onSelect: () => setShowPlayback(true) },
         { label: t('Dark theme'), hint: dark ? 'on' : 'off', onSelect: toggleDark },
         { label: t('Tutorial'), onSelect: () => openTutorial(0) },
+        { separator: true },
+        { label: t('What’s new'), hint: APP_VERSION, onSelect: openWhatsNew },
       ],
     },
     {
@@ -1930,6 +1944,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
         onLoadDemo={loadDemo} onHelp={() => openTutorial(0)}
         onAddVehicle={addVehicle} onUpdateVehicle={updateVehicle} onDeleteVehicle={deleteVehicle}
         onSave={saveToFile} onLoad={loadFromFile} onAnimate={() => setShowPlayback(true)} onClearAll={clearAll}
+        onWhatsNew={openWhatsNew} hasNews={!newsSeen} version={APP_VERSION}
       />
       </div>
 
@@ -1938,6 +1953,8 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
           onUpdateEventCaption={updateEventCaption} onUpdateVehicle={updateVehicle}
           onClose={() => setShowPlayback(false)} onAutoAssignDates={autoAssignDates} onHelp={() => openTutorial(6)} />
       )}
+
+      {showWhatsNew && <WhatsNewDialog onClose={() => setShowWhatsNew(false)} />}
 
       {shell && showAppSettings && (
         <AppSettingsDialog

@@ -1,6 +1,7 @@
 import type { AppState, Corner, DesignFont, DesignSettings, LatLng, Line, LineDrawStyle } from '../types';
 import { DEFAULT_DESIGN_SETTINGS, DEFAULT_VEHICLE_STYLE, type Vehicle, type VehicleStyle } from '../types';
 import { resolveVehicleStyle } from '../playerSettings';
+import { servicePeriodText } from '../vehiclePeriod';
 import {
   allPoints, boundsCenter, boundsOfPoints, catmullRom, closureActiveAt, fitZoom, interchangeStartedAt,
   lineClosureState, lineIdentityAt, lineLinksAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
@@ -2300,20 +2301,26 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
         ctx.font = nameFont;
         const rawName = style.nameUppercase ? vehicle.name.toUpperCase() : vehicle.name;
         const nameLines = wrapTextLines(ctx, rawName || '—', cardW * 0.86, 2);
-        const detailShown = style.showDetail && Boolean(vehicle.detail?.trim());
+        // Small lines under the name: the years in service the card knows from its two dates,
+        // then the free-form second line ("депо 1"). Both are switched by the same design toggle.
+        const smallLines = style.showDetail
+          ? [servicePeriodText(vehicle), (vehicle.detail ?? '').trim()].filter(Boolean)
+          : [];
         const detailPx = Math.max(7, namePx * 0.42 * style.detailScale);
         const lineH = namePx * 1.06;
-        const nameY = drawY + photoH - Math.round(cardW * 0.07) - (detailShown ? detailPx * 1.5 : 0);
+        const nameY = drawY + photoH - Math.round(cardW * 0.07) - smallLines.length * detailPx * 1.5;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'alphabetic';
         nameLines.forEach((line, i) => {
           ctx.fillStyle = style.nameColor;
           ctx.fillText(line, drawX + cardW * 0.07, nameY - (nameLines.length - 1 - i) * lineH);
         });
-        if (detailShown) {
+        if (smallLines.length) {
           ctx.font = fontOf(design, 600, detailPx);
           ctx.fillStyle = style.detailColor;
-          ctx.fillText(String(vehicle.detail).trim(), drawX + cardW * 0.07, nameY + detailPx * 1.35);
+          smallLines.forEach((line, i) => {
+            ctx.fillText(line, drawX + cardW * 0.07, nameY + detailPx * 1.35 * (i + 1));
+          });
         }
 
         // The badges of the lines the vehicle works on, in the top-right corner.

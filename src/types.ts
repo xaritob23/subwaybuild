@@ -317,11 +317,15 @@ export interface Vehicle {
   name: string;
   /** 'YYYY-MM-DD' — the date the card takes the stage. */
   date: string;
+  /** 'YYYY-MM-DD' — the day the model entered service; the year is printed on the card. */
+  from?: string;
+  /** 'YYYY-MM-DD' — the day it was withdrawn; empty while it is still in service. */
+  to?: string;
   /** Lines it works on: their badges are printed on the card, and the camera frames them. */
   lineIds: string[];
   /** Photo as a data URL, stored in the project file. */
   photo?: string;
-  /** Optional small line under the name ("1930–1953 · депо 1"). */
+  /** Optional small line under the years in service ("депо 1", "моторный вагон"). */
   detail?: string;
   /** Per-card overrides of the global look. */
   style?: Partial<VehicleStyle>;

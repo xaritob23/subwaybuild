@@ -6,6 +6,8 @@ import { deriveEvents } from '../src/geo';
 import { buildTimeline, evaluateTimeline } from '../src/playback/timeline';
 import { cleanVehicleStyle, resolveVehicleStyle } from '../src/playerSettings';
 import { placeCardStack, type Rect } from '../src/playback/render';
+import { servicePeriod, servicePeriodText } from '../src/vehiclePeriod';
+import { setLang } from '../src/i18n';
 
 const W = 960;
 const H = 600;
@@ -152,4 +154,35 @@ test('when every corner is taken the cards give way by shrinking, not by coverin
   const spot = stack(blocked);
   assert.ok(spot.cardW <= 240, 'never wider than asked');
   assert.ok(spot.cardW > 0 && spot.cardH > 0, 'and still a card');
+});
+
+// ---------------------------------------------------------------- dates of service
+
+test('a card knows the years its model spent in service', () => {
+  setLang('ru');
+  assert.equal(servicePeriodText({ from: '1935-04-01', to: '1968-11-20' }), '1935 — 1968', 'two dates, one period');
+  assert.equal(servicePeriodText({ from: '1935-04-01' }), 'с 1935', 'no end date — the model still runs');
+  assert.equal(servicePeriodText({ to: '1968-11-20' }), 'по 1968', 'only the withdrawal is known');
+  assert.equal(servicePeriodText({}), '', 'nothing to print when neither date is set');
+  assert.equal(servicePeriodText(undefined), '', 'and a card that does not exist prints nothing either');
+  assert.equal(servicePeriodText({ from: '1935-01-01', to: '1935-12-31' }), '1935', 'one and the same year is printed once');
+  setLang('en');
+  assert.equal(servicePeriodText({ from: '1935-04-01' }), 'since 1935', 'the line follows the interface language');
+  assert.equal(servicePeriodText({ from: '1935-04-01', to: '1968-11-20' }), '1935 — 1968');
+  setLang('ru');
+});
+
+test('a mistyped pair of dates still reads as a period, never backwards', () => {
+  assert.deepEqual(servicePeriod({ from: '1968-11-20', to: '1935-04-01' }), { from: 1935, to: 1968 });
+  assert.equal(servicePeriodText({ from: '1968-11-20', to: '1935-04-01' }), '1935 — 1968');
+  assert.deepEqual(servicePeriod({ from: '1935-04-01', to: 'not a date' }), { from: 1935, to: undefined },
+    'a broken date is simply not known');
+});
+
+test('the dates of service ride along with the card into its event', () => {
+  const state = baseState({ v1: vehicle({ from: '1930-01-01', to: '1953-06-01', detail: 'депо 1' }) });
+  const ev = deriveEvents(state).filter((e) => e.kind === 'vehicle');
+  assert.equal(ev.length, 1, 'the dates do not make a second event');
+  assert.equal(state.vehicles!.v1.from, '1930-01-01');
+  assert.equal(state.vehicles!.v1.to, '1953-06-01');
 });

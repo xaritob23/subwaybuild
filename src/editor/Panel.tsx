@@ -10,6 +10,7 @@ import {
 import { ClosureDateFields, ClosurePickerSection, type ClosureDraft } from './ClosureEditor';
 import Collapsible from './Collapsible';
 import { photoBytes, readPhotoFile } from './photoFile';
+import { servicePeriodText } from '../vehiclePeriod';
 import { getLang, t, useT } from '../i18n';
 
 export interface PanelProps {
@@ -85,6 +86,11 @@ export interface PanelProps {
   onDeleteWaypoint: (lineId: string, wpId: string) => void;
   onLoadDemo: () => void;
   onHelp: () => void;
+  /** Opens the list of changes; `hasNews` shows a dot while this version's list is unread. */
+  onWhatsNew: () => void;
+  hasNews: boolean;
+  /** Version of the app, printed next to the list of changes. */
+  version: string;
   onSave: () => void;
   onLoad: () => void;
   onAnimate: () => void;
@@ -233,6 +239,10 @@ export default function Panel(props: PanelProps) {
         <span className="text-lg">🚇</span>
         <h1 className="flex-1 truncate text-[15px] font-bold text-[var(--text)]">{t('Metro Timeline Studio')}</h1>
         <button onClick={props.onHelp} className={btnCls} title={t('Tutorial')}>❓</button>
+        <button onClick={props.onWhatsNew} className={btnCls + ' relative'}
+          title={t('What’s new — version {v}', { v: props.version })}>ℹ️
+          {props.hasNews && <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-[var(--danger)]" />}
+        </button>
         <button onClick={props.onToggleDark} className={btnCls} title={t('Toggle theme')}>{dark ? '☀️' : '🌙'}</button>
         <button onClick={props.onToggleLang} className={btnCls} title={t('Language')}>{getLang() === 'ru' ? 'EN' : 'RU'}</button>
         <button onClick={props.onToggleMobile} className={btnCls + ' md:hidden'}>✕</button>
@@ -590,11 +600,8 @@ export default function Panel(props: PanelProps) {
                         <div key={v.id} className="space-y-1.5 rounded-md border border-[var(--border)] bg-[var(--panel-2)] p-2">
                           <div className="flex items-center gap-1.5">
                             <span className="truncate text-[10px] font-semibold text-[var(--text-2)]">{label}</span>
-                            <input type="date" aria-label={`${label} date`} value={v.date}
-                              className="ml-auto rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
-                              onChange={(e) => props.onUpdateVehicle(v.id, { date: e.target.value })} />
                             <button type="button" aria-label={`${t('Remove')} ${label}`} onClick={() => props.onDeleteVehicle(v.id)}
-                              className="px-1 text-xs font-bold text-[var(--danger)]" title={t('Remove the rolling stock card')}>×</button>
+                              className="ml-auto px-1 text-xs font-bold text-[var(--danger)]" title={t('Remove the rolling stock card')}>×</button>
                           </div>
                           <input type="text" aria-label={`${label} model`} placeholder={t('Model, e.g. МБ Brush')} className={inputCls} value={v.name}
                             onChange={(e) => props.onUpdateVehicle(v.id, { name: e.target.value })} />
@@ -620,7 +627,34 @@ export default function Panel(props: PanelProps) {
                               </>
                             )}
                           </div>
-                          <input type="text" aria-label={`${label} ${t('second line')}`} placeholder={t('Second line: years in service, depot…')} className={inputCls} value={v.detail ?? ''}
+                          {/* Dates of service: the card prints the years by itself, so nobody types them. */}
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <label className="block space-y-0.5">
+                              <span className="block text-[10px] font-semibold text-[var(--text-2)]">{t('In service from')}</span>
+                              <input type="date" aria-label={`${label} ${t('in service from')}`} value={v.from ?? ''} max={v.to || undefined}
+                                className="w-full rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
+                                onChange={(e) => props.onUpdateVehicle(v.id, { from: e.target.value || undefined })} />
+                            </label>
+                            <label className="block space-y-0.5">
+                              <span className="block text-[10px] font-semibold text-[var(--text-2)]">{t('Withdrawn')}</span>
+                              <input type="date" aria-label={`${label} ${t('withdrawn')}`} value={v.to ?? ''} min={v.from || undefined}
+                                className="w-full rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
+                                onChange={(e) => props.onUpdateVehicle(v.id, { to: e.target.value || undefined })} />
+                            </label>
+                          </div>
+                          <div className="text-[10px] leading-snug text-[var(--text-2)]">
+                            {servicePeriodText(v)
+                              ? t('The card prints {years}, above the second line.', { years: servicePeriodText(v) })
+                              : t('Set the dates and the card prints the years by itself, above the second line.')}
+                          </div>
+                          {/* When the card takes the stage is a different thing from when the cars ran. */}
+                          <label className="block space-y-0.5">
+                            <span className="block text-[10px] font-semibold text-[var(--text-2)]">{t('Card date — the day it takes the stage')}</span>
+                            <input type="date" aria-label={`${label} ${t('card date')}`} value={v.date}
+                              className="w-full rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
+                              onChange={(e) => props.onUpdateVehicle(v.id, { date: e.target.value })} />
+                          </label>
+                          <input type="text" aria-label={`${label} ${t('second line')}`} placeholder={t('Second line: depot, notes…')} className={inputCls} value={v.detail ?? ''}
                             onChange={(e) => props.onUpdateVehicle(v.id, { detail: e.target.value })} />
                           <div>
                             <div className="mb-1 text-[10px] font-semibold text-[var(--text-2)]">{t('Works on the lines')}</div>

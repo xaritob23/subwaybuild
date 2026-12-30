@@ -700,6 +700,22 @@ const RU: Record<string, string> = {
   'general design': 'общий дизайн',
   'This card': 'Эта карточка',
   'Rolling stock cards': 'Карточки подвижного состава',
+  'In service from': 'Начало эксплуатации',
+  'in service from': 'начало эксплуатации',
+  'Withdrawn': 'Конец эксплуатации',
+  'withdrawn': 'конец эксплуатации',
+  'The card prints {years}, above the second line.': 'На карточке: {years} — над второй строкой.',
+  'Set the dates and the card prints the years by itself, above the second line.': 'Задайте даты — и карточка сама напечатает годы над второй строкой.',
+  'Second line: depot, notes…': 'Вторая строка: депо, примечания…',
+  'since {year}': 'с {year}',
+  'until {year}': 'по {year}',
+  '🎉 What’s new — version {v}': '🎉 Что нового — версия {v}',
+  'What’s new': 'Что нового',
+  'What’s new — version {v}': 'Что нового — версия {v}',
+  'Version {v} — the whole list is in CHANGELOG.md next to the app.': 'Версия {v} — полный список в CHANGELOG.md рядом с программой.',
+  'Got it': 'Понятно',
+  'Card date — the day it takes the stage': 'Дата карточки — день, когда она выходит на сцену',
+  'card date': 'дата карточки',
 };
 
 /**
