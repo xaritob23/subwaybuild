@@ -5,7 +5,7 @@ import { DEFAULT_DESIGN_SETTINGS, DEFAULT_VEHICLE_STYLE } from '../src/types';
 import { deriveEvents, parseDate } from '../src/geo';
 import { buildTimeline, evaluateTimeline } from '../src/playback/timeline';
 import { cleanVehicleStyle, resolveVehicleStyle } from '../src/playerSettings';
-import { cardWidthFor, placeCardStack, type Rect } from '../src/playback/render';
+import { cardAlpha, cardWidthFor, placeCardStack, type Rect } from '../src/playback/render';
 import { followedCardDate, servicePeriod, servicePeriodText, vehicleOnStage, vehiclesOnStage } from '../src/vehiclePeriod';
 import { setLang } from '../src/i18n';
 
@@ -152,7 +152,7 @@ test('a card stack never covers the year counter, the legend or a note', () => {
     assert.ok(!hits(spot, legend), 'and so does the legend');
     assert.equal(spot.cardW, 240, 'full size — the year is stepped over, not resized away');
   }
-  // A note in the middle of the frame pushes the cards out of it as well.
+  // Something big in the middle of the frame pushes the cards out of it as well.
   const note: Rect = { x: 100, y: 250, w: 800, h: 120 };
   const spot = stack([year, legend, note]);
   for (const r of [year, legend, note]) assert.ok(!hits(spot, r));
@@ -253,4 +253,25 @@ test('the size setting is one knob that really scales a card', () => {
   assert.equal(cardWidthFor(1000, Number.NaN), 240, 'nonsense falls back to the standard size');
   assert.equal(cleanVehicleStyle({ size: 9 }).size, 1.6, 'the stored value is clamped to its range');
   assert.equal(DEFAULT_VEHICLE_STYLE.size, 1);
+});
+
+// ---------------------------------------------------------------- how a card comes and goes
+
+test('a card never dims at the end of its date and blinks back on the next one', () => {
+  // The card of the date that is playing fades in with the date's own action…
+  assert.equal(cardAlpha(true, 0), 0, 'it starts invisible');
+  assert.equal(cardAlpha(true, 0.2), 0.52, 'and fades in');
+  assert.equal(cardAlpha(true, 1), 1, 'entirely up when the date is');
+  // …but every other frame simply shows it: no fade-out of a card that is already up.
+  for (const progress of [0, 0.01, 0.5, 1]) {
+    assert.equal(cardAlpha(false, progress), 1, 'a card that is up stays up, whatever the beat is doing');
+  }
+  assert.equal(cardAlpha(true, 1), cardAlpha(false, 0), 'and the hand-over at the end of a date is seamless');
+});
+
+test('a full-screen note takes the cards away with it, in place', () => {
+  assert.equal(cardAlpha(false, 1, 1), 1, 'no note — no change');
+  assert.equal(cardAlpha(false, 1, 0.4), 0.4, 'the note sets the opacity');
+  assert.equal(cardAlpha(true, 1, 0), 0, 'a note at full strength hides the cards completely');
+  assert.equal(cardAlpha(false, 1, 0), 0);
 });

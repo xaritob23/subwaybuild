@@ -565,6 +565,19 @@ export interface CardStackPlacement {
 
 const CORNER_ORDER: Corner[] = ['bottom-left', 'bottom-right', 'top-right', 'top-left'];
 
+/**
+ * Opacity of one card.
+ *
+ * Only the card of the date that is playing fades in (`appears` + the beat's action progress).
+ * A card that is already up keeps its full opacity on every other frame — that is what stops it
+ * from dimming at the end of its date and blinking back on the next one. `noteFade` brings the
+ * cards away with a full-screen note.
+ */
+export function cardAlpha(appears: boolean, actionProgress: number, noteFade = 1): number {
+  const enter = appears ? Math.min(1, Math.max(0, actionProgress) * 2.6) : 1;
+  return Math.max(0, Math.min(enter, noteFade));
+}
+
 /** Width of one card: the standard width scaled by the design's size knob, kept on the frame. */
 export function cardWidthFor(frameW: number, size: number): number {
   const k = Math.max(0.5, Math.min(1.6, Number.isFinite(size) ? size : 1));
@@ -1742,8 +1755,8 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     return rect;
   };
 
-  // A note's text block is part of the layout too: it owns the middle of the frame, and the
-  // rolling-stock cards keep out of it.
+  // A note's text block owns the middle of the frame. The cards do not step around it: they fade
+  // away with the note (see 8g), and fading in place reads better than a jump to another corner.
   if (noteOnStage) {
     const notePx = Math.max(12, HU * 0.062 * clampNum(design.noteScale ?? 1, 0.4, 2));
     ctx.save();
@@ -1753,7 +1766,6 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     const lineH = notePx * 1.24;
     const baseY = h / 2 - ((lines.length - 1) * lineH) / 2;
     noteLayout = { lines, textPx: notePx, lineH, baseY };
-    occupied.push({ x: w * 0.1, y: baseY - lineH * 0.7, w: w * 0.8, h: Math.max(lineH, lines.length * lineH) });
   }
 
   const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -2266,8 +2278,10 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
   ]
     .filter((v, i, all) => all.findIndex((x) => x.id === v.id) === i)
     .slice(0, Math.max(1, Math.min(6, Math.round(base.maxCards))));
-  // A full-screen note owns the frame; the cards come back on the next one.
-  if (cards.length && !noteOnStage) {
+  // A full-screen note takes the frame over: the cards fade out with it instead of blinking away.
+  // (Only a note counts — the beat's own focus fade must never dim cards that are already up.)
+  const cardNoteFade = noteOnStage ? 1 - clampNum(noteAlpha, 0, 1) : 1;
+  if (cards.length && cardNoteFade > 0.004) {
     const px1080 = (v: number) => (v * h) / 1080;
     const size = clampNum(base.size ?? 1, 0.5, 1.6);
     const gapPx = px1080(CARD_GAP * size);
@@ -2284,20 +2298,25 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     const step = photoH + gapPx;
     const left = spot.anchor.endsWith('left');
     const up = spot.anchor.startsWith('bottom');
-    // Only the date that owns the cards plays their entrance; on every other frame they simply
-    // are there, so a card never blinks in and out between events.
+    // Only the date that owns a card plays its entrance; on every other frame the card simply is
+    // there — a card that took the stage earlier never blinks out when a new date starts.
     const own = focusedIds.length > 0;
     const progress = own ? clampNum(o.actionProgress ?? 1, 0, 1) : 1;
     const enter = easeOutCubic(progress);
-    const fadeIn = Math.min(1, progress * 2.6);
-    const alpha = own ? fadeIn * clampNum(o.focusAlpha ?? 1, 0, 1) : 1;
+    const arriving = own ? cards.filter((v) => focusedIds.includes(v.id)).length : 0;
     cards.forEach((vehicle, index) => {
       const style = resolveVehicleStyle(base, vehicle.style);
+      const appears = own && focusedIds.includes(vehicle.id);
+      // Fade in only the cards of this date; the ones already up keep their edge.
+      const alpha = cardAlpha(appears, progress, cardNoteFade);
       const x = left ? spot.x : Math.round(spot.x + spot.w - cardW);
       const y = up ? Math.round(spot.y + spot.h - photoH - index * step) : Math.round(spot.y + index * step);
-      const slide = (1 - enter) * step * style.entrance * 2.5;
+      const slide = appears ? (1 - enter) * step * style.entrance * 2.5 : 0;
+      // The stack makes room: the cards that were already up glide from their old slots into the
+      // new ones while the arrivals slide in, so nothing jumps when a date brings another model.
+      const makeRoom = !appears && own ? (1 - enter) * step * arriving : 0;
       const drawX = x + (left ? -slide : slide);
-      const drawY = y + (up ? slide : -slide);
+      const drawY = y + (up ? slide : -slide) + (up ? makeRoom : -makeRoom);
       const radius = px1080(CARD_RADIUS * size);
       const lineOf = (id: string) => state.lines[id];
       const accent = vehicle.lineIds.map(lineOf).find(Boolean)?.bg ?? (dark ? '#3b4654' : '#54606e');

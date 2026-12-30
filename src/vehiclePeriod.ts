@@ -76,7 +76,8 @@ export function followedCardDate(
  */
 export function vehicleOnStage(vehicle: Pick<Vehicle, 'date' | 'to'>, ts: number): boolean {
   const from = parseDate(vehicle.date);
-  if (from === null || ts < from - 1) return false;
+  // Strictly from its own date: the flight that arrives there must not flash the card a frame early.
+  if (from === null || ts < from) return false;
   const to = parseDate(vehicle.to);
   // The whole withdrawal day still counts: the card leaves the day after.
   return to === null || ts <= to + DAY_MS - 1;

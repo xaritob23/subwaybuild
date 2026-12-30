@@ -75,6 +75,11 @@ export const CHANGELOG: Release[] = [
       },
       {
         kind: 'fix',
+        ru: 'Карточки больше не дёргаются при появлении и исчезновении: карточка, которая уже стоит, не гаснет в конце своей даты, стопка плавно расступается под новую карточку, а заметка уводит их вместе с собой, не сдвигая с места.',
+        en: 'Cards no longer flicker in and out: a card that is already up does not dim at the end of its date, the stack glides open for a new card, and a note takes the cards away with it without moving them.',
+      },
+      {
+        kind: 'fix',
         ru: 'Положение карточек наконец работает как настройка: стопка встаёт в выбранный угол и обходит год, легенду, статистику и мини-карту сдвигом в этом же углу, вместо того чтобы молча уезжать в другой.',
         en: 'The position setting finally behaves like a setting: the stack lands in the chosen corner and steps around the year, legend, statistics and minimap inside that same corner instead of quietly moving to another one.',
       },
