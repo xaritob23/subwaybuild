@@ -477,6 +477,8 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose, s
                     { value: 'top-left', label: t('Top left') }, { value: 'top-right', label: t('Top right') },
                   ]}
                   onChange={(v) => setVehicleStyle({ anchor: v as Corner })} />
+                <Slider id="d-veh-size" label={t('Card size')} value={vehicleStyle.size} min={0.5} max={1.6} step={0.05}
+                  format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setVehicleStyle({ size: v })} />
                 <Slider id="d-veh-cards" label={t('Cards at once')} value={vehicleStyle.maxCards} min={1} max={6} step={1}
                   format={(v) => String(Math.round(v))} onChange={(v) => setVehicleStyle({ maxCards: Math.round(v) })} />
                 <Slider id="d-veh-entrance" label={t('Entrance')} value={vehicleStyle.entrance} min={0} max={0.3} step={0.01}

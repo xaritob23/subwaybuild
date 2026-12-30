@@ -716,6 +716,7 @@ const RU: Record<string, string> = {
   'Got it': 'Понятно',
   'Card date — the day it takes the stage': 'Дата карточки — день, когда она выходит на сцену',
   'card date': 'дата карточки',
+  'Card size': 'Размер карточки',
 };
 
 /**

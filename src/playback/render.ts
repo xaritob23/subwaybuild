@@ -4,7 +4,7 @@ import {
   DEFAULT_DESIGN_SETTINGS, DEFAULT_VEHICLE_STYLE, type Vehicle, type VehicleStyle,
 } from '../types';
 import { resolveVehicleStyle } from '../playerSettings';
-import { servicePeriodText } from '../vehiclePeriod';
+import { servicePeriodText, vehiclesOnStage } from '../vehiclePeriod';
 import {
   allPoints, boundsCenter, boundsOfPoints, catmullRom, closureActiveAt, fitZoom, interchangeStartedAt,
   lineClosureState, lineIdentityAt, lineLinksAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
@@ -564,6 +564,12 @@ export interface CardStackPlacement {
 }
 
 const CORNER_ORDER: Corner[] = ['bottom-left', 'bottom-right', 'top-right', 'top-left'];
+
+/** Width of one card: the standard width scaled by the design's size knob, kept on the frame. */
+export function cardWidthFor(frameW: number, size: number): number {
+  const k = Math.max(0.5, Math.min(1.6, Number.isFinite(size) ? size : 1));
+  return Math.max(frameW * 0.06, Math.min(frameW * 0.7, frameW * CARD_WIDTH * k));
+}
 
 /**
  * Where the stack of rolling-stock cards goes.
@@ -2244,149 +2250,164 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
 
   // ---- 8g. Working rolling stock: a photo card per model, its name and the lines it runs on ----
   const vehicleEvents = fb ? fb.events.filter((e) => e.kind === 'vehicle' && e.vehicleId) : [];
-  if (vehicleEvents.length && state.vehicles) {
-    const base: VehicleStyle = design.vehicle ?? DEFAULT_VEHICLE_STYLE;
+  const focusedIds = vehicleEvents.map((e) => e.vehicleId).filter((id): id is string => Boolean(id));
+  const base: VehicleStyle = design.vehicle ?? DEFAULT_VEHICLE_STYLE;
+  /**
+   * The cards stay on the frame: a model that took the stage on an earlier date is still printed
+   * until its withdrawal date, and a model without one stays for the rest of the film.
+   */
+  const inService = state.vehicles ? vehiclesOnStage(Object.values(state.vehicles), simT) : [];
+  const cards = [
+    // The date that is playing comes first, the rest of the running stock follows, newest first.
+    ...focusedIds.map((id) => state.vehicles?.[id]).filter((v): v is Vehicle => Boolean(v)),
+    ...inService
+      .filter((v) => !focusedIds.includes(v.id))
+      .sort((a, b) => (parseDate(b.date) ?? 0) - (parseDate(a.date) ?? 0)),
+  ]
+    .filter((v, i, all) => all.findIndex((x) => x.id === v.id) === i)
+    .slice(0, Math.max(1, Math.min(6, Math.round(base.maxCards))));
+  // A full-screen note owns the frame; the cards come back on the next one.
+  if (cards.length && !noteOnStage) {
     const px1080 = (v: number) => (v * h) / 1080;
-    const cards = vehicleEvents
-      .map((e) => (e.vehicleId ? state.vehicles?.[e.vehicleId] : undefined))
-      .filter((v): v is Vehicle => Boolean(v))
-      .slice(0, Math.max(1, Math.min(6, Math.round(base.maxCards))));
-    if (cards.length) {
-      const gapPx = px1080(CARD_GAP);
-      // The chosen corner is where the cards go: they shrink inside it to keep clear of the year,
-      // the legend and the rest, and only a corner with no room left at all hands them to another.
-      const spot = placeCardStack({
-        frameW: w, frameH: h, pad: padOuter,
-        width: clampNum(w * CARD_WIDTH, w * 0.08, w * 0.6),
-        aspect: CARD_ASPECT, gap: gapPx, count: cards.length,
-        anchor: base.anchor, blocked: occupied,
+    const size = clampNum(base.size ?? 1, 0.5, 1.6);
+    const gapPx = px1080(CARD_GAP * size);
+    // The chosen corner is where the cards go: they shrink inside it to keep clear of the year,
+    // the legend and the rest, and only a corner with no room left at all hands them to another.
+    const spot = placeCardStack({
+      frameW: w, frameH: h, pad: padOuter,
+      width: cardWidthFor(w, size),
+      aspect: CARD_ASPECT, gap: gapPx, count: cards.length,
+      anchor: base.anchor, blocked: occupied,
+    });
+    const cardW = spot.cardW;
+    const photoH = spot.cardH;
+    const step = photoH + gapPx;
+    const left = spot.anchor.endsWith('left');
+    const up = spot.anchor.startsWith('bottom');
+    // Only the date that owns the cards plays their entrance; on every other frame they simply
+    // are there, so a card never blinks in and out between events.
+    const own = focusedIds.length > 0;
+    const progress = own ? clampNum(o.actionProgress ?? 1, 0, 1) : 1;
+    const enter = easeOutCubic(progress);
+    const fadeIn = Math.min(1, progress * 2.6);
+    const alpha = own ? fadeIn * clampNum(o.focusAlpha ?? 1, 0, 1) : 1;
+    cards.forEach((vehicle, index) => {
+      const style = resolveVehicleStyle(base, vehicle.style);
+      const x = left ? spot.x : Math.round(spot.x + spot.w - cardW);
+      const y = up ? Math.round(spot.y + spot.h - photoH - index * step) : Math.round(spot.y + index * step);
+      const slide = (1 - enter) * step * style.entrance * 2.5;
+      const drawX = x + (left ? -slide : slide);
+      const drawY = y + (up ? slide : -slide);
+      const radius = px1080(CARD_RADIUS * size);
+      const lineOf = (id: string) => state.lines[id];
+      const accent = vehicle.lineIds.map(lineOf).find(Boolean)?.bg ?? (dark ? '#3b4654' : '#54606e');
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+
+      // The plate: the photo sits on it, and it stays as the card's own backdrop while the
+      // picture is still being decoded.
+      ctx.beginPath();
+      roundRect(ctx, drawX, drawY, cardW, photoH, radius);
+      const plate = ctx.createLinearGradient(drawX, drawY, drawX, drawY + photoH);
+      plate.addColorStop(0, accent);
+      plate.addColorStop(1, dark ? '#12161b' : '#2b323a');
+      if (style.shadow > 0.01) {
+        ctx.shadowColor = `rgba(0,0,0,${0.5 * style.shadow})`;
+        ctx.shadowBlur = px1080(10 + 22 * style.shadow);
+        ctx.shadowOffsetY = px1080(3 * style.shadow);
+      }
+      ctx.fillStyle = plate;
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+
+      // The photo is clipped to the card, cropped to fill it (never stretched).
+      ctx.save();
+      ctx.beginPath();
+      roundRect(ctx, drawX, drawY, cardW, photoH, radius);
+      ctx.clip();
+      const photo = cachedImage(vehicle.photo ?? '');
+      if (photo && photo.width > 0 && photo.height > 0) {
+        const scale = Math.max(cardW / photo.width, photoH / photo.height);
+        const dw = photo.width * scale;
+        const dh = photo.height * scale;
+        ctx.drawImage(photo, drawX + (cardW - dw) / 2, drawY + (photoH - dh) / 2, dw, dh);
+      }
+
+      // Scrim under the text, so the name reads on any photo.
+      if (style.scrim > 0.01) {
+        const scrim = ctx.createLinearGradient(drawX, drawY + photoH * 0.35, drawX, drawY + photoH);
+        scrim.addColorStop(0, 'rgba(6,8,11,0)');
+        scrim.addColorStop(1, `rgba(6,8,11,${Math.min(1, style.scrim)})`);
+        ctx.fillStyle = scrim;
+        ctx.fillRect(drawX, drawY, cardW, photoH);
+      }
+
+      // The model name, bottom-left, one or two lines.
+      const namePx = Math.max(9, cardW * 0.155 * style.nameScale);
+      const nameFont = fontOf(design, 800, namePx);
+      ctx.font = nameFont;
+      const rawName = style.nameUppercase ? vehicle.name.toUpperCase() : vehicle.name;
+      const nameLines = wrapTextLines(ctx, rawName || '—', cardW * 0.86, 2);
+      // Small lines under the name: the years in service the card knows from its two dates,
+      // then the free-form second line ("депо 1"). Both are switched by the same design toggle.
+      const smallLines = style.showDetail
+        ? [servicePeriodText(vehicle), (vehicle.detail ?? '').trim()].filter(Boolean)
+        : [];
+      const detailPx = Math.max(7, namePx * 0.42 * style.detailScale);
+      const lineH = namePx * 1.06;
+      const nameY = drawY + photoH - Math.round(cardW * 0.07) - smallLines.length * detailPx * 1.5;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      nameLines.forEach((line, i) => {
+        ctx.fillStyle = style.nameColor;
+        ctx.fillText(line, drawX + cardW * 0.07, nameY - (nameLines.length - 1 - i) * lineH);
       });
-      const cardW = spot.cardW;
-      const photoH = spot.cardH;
-      const step = photoH + gapPx;
-      const left = spot.anchor.endsWith('left');
-      const up = spot.anchor.startsWith('bottom');
-      const enter = easeOutCubic(Math.max(0, Math.min(1, o.actionProgress)));
-      const fadeIn = Math.min(1, Math.max(0, (o.actionProgress ?? 1) * 2.6));
-      const alpha = fadeIn * Math.max(0, Math.min(1, o.focusAlpha));
-      cards.forEach((vehicle, index) => {
-        const style = resolveVehicleStyle(base, vehicle.style);
-        const x = left ? spot.x : Math.round(spot.x + spot.w - cardW);
-        const y = up ? Math.round(spot.y + spot.h - photoH - index * step) : Math.round(spot.y + index * step);
-        const slide = (1 - enter) * step * style.entrance * 2.5;
-        const drawX = x + (left ? -slide : slide);
-        const drawY = y + (up ? slide : -slide);
-        const radius = px1080(CARD_RADIUS);
-        const lineOf = (id: string) => state.lines[id];
-        const accent = vehicle.lineIds.map(lineOf).find(Boolean)?.bg ?? (dark ? '#3b4654' : '#54606e');
-
-        ctx.save();
-        ctx.globalAlpha = alpha;
-
-        // The plate: the photo sits on it, and it stays as the card's own backdrop while the
-        // picture is still being decoded.
-        ctx.beginPath();
-        roundRect(ctx, drawX, drawY, cardW, photoH, radius);
-        const plate = ctx.createLinearGradient(drawX, drawY, drawX, drawY + photoH);
-        plate.addColorStop(0, accent);
-        plate.addColorStop(1, dark ? '#12161b' : '#2b323a');
-        if (style.shadow > 0.01) {
-          ctx.shadowColor = `rgba(0,0,0,${0.5 * style.shadow})`;
-          ctx.shadowBlur = px1080(10 + 22 * style.shadow);
-          ctx.shadowOffsetY = px1080(3 * style.shadow);
-        }
-        ctx.fillStyle = plate;
-        ctx.fill();
-        ctx.shadowColor = 'transparent';
-
-        // The photo is clipped to the card, cropped to fill it (never stretched).
-        ctx.save();
-        ctx.beginPath();
-        roundRect(ctx, drawX, drawY, cardW, photoH, radius);
-        ctx.clip();
-        const photo = cachedImage(vehicle.photo ?? '');
-        if (photo && photo.width > 0 && photo.height > 0) {
-          const scale = Math.max(cardW / photo.width, photoH / photo.height);
-          const dw = photo.width * scale;
-          const dh = photo.height * scale;
-          ctx.drawImage(photo, drawX + (cardW - dw) / 2, drawY + (photoH - dh) / 2, dw, dh);
-        }
-
-        // Scrim under the text, so the name reads on any photo.
-        if (style.scrim > 0.01) {
-          const scrim = ctx.createLinearGradient(drawX, drawY + photoH * 0.35, drawX, drawY + photoH);
-          scrim.addColorStop(0, 'rgba(6,8,11,0)');
-          scrim.addColorStop(1, `rgba(6,8,11,${Math.min(1, style.scrim)})`);
-          ctx.fillStyle = scrim;
-          ctx.fillRect(drawX, drawY, cardW, photoH);
-        }
-
-        // The model name, bottom-left, one or two lines.
-        const namePx = Math.max(9, cardW * 0.155 * style.nameScale);
-        const nameFont = fontOf(design, 800, namePx);
-        ctx.font = nameFont;
-        const rawName = style.nameUppercase ? vehicle.name.toUpperCase() : vehicle.name;
-        const nameLines = wrapTextLines(ctx, rawName || '—', cardW * 0.86, 2);
-        // Small lines under the name: the years in service the card knows from its two dates,
-        // then the free-form second line ("депо 1"). Both are switched by the same design toggle.
-        const smallLines = style.showDetail
-          ? [servicePeriodText(vehicle), (vehicle.detail ?? '').trim()].filter(Boolean)
-          : [];
-        const detailPx = Math.max(7, namePx * 0.42 * style.detailScale);
-        const lineH = namePx * 1.06;
-        const nameY = drawY + photoH - Math.round(cardW * 0.07) - smallLines.length * detailPx * 1.5;
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'alphabetic';
-        nameLines.forEach((line, i) => {
-          ctx.fillStyle = style.nameColor;
-          ctx.fillText(line, drawX + cardW * 0.07, nameY - (nameLines.length - 1 - i) * lineH);
+      if (smallLines.length) {
+        ctx.font = fontOf(design, 600, detailPx);
+        ctx.fillStyle = style.detailColor;
+        smallLines.forEach((line, i) => {
+          ctx.fillText(line, drawX + cardW * 0.07, nameY + detailPx * 1.35 * (i + 1));
         });
-        if (smallLines.length) {
-          ctx.font = fontOf(design, 600, detailPx);
-          ctx.fillStyle = style.detailColor;
-          smallLines.forEach((line, i) => {
-            ctx.fillText(line, drawX + cardW * 0.07, nameY + detailPx * 1.35 * (i + 1));
-          });
-        }
+      }
 
-        // The badges of the lines the vehicle works on, in the top-right corner.
-        if (style.badges !== 'none' && vehicle.lineIds.length) {
-          const badgePx = Math.max(8, cardW * 0.085 * style.badgeScale);
-          const padX = badgePx * 0.34;
-          const padY = badgePx * 0.22;
-          const bh = badgePx + padY * 2;
-          let bx = drawX + cardW - Math.round(cardW * 0.06);
-          const by = drawY + Math.round(cardW * 0.06);
-          ctx.textBaseline = 'middle';
-          ctx.textAlign = 'center';
-          for (const lineId of [...vehicle.lineIds].reverse()) {
-            const line = state.lines[lineId];
-            if (!line) continue;
-            const label = lineIdentityAt(line, o.actionTs ?? simT).label;
-            ctx.font = fontOf(design, 800, badgePx);
-            const bw = Math.max(bh, ctx.measureText(label).width + padX * 2);
-            bx -= bw;
-            ctx.beginPath();
-            roundRect(ctx, bx, by, bw, bh, bh / 2);
-            if (style.badges === 'filled') {
-              ctx.fillStyle = line.bg;
-              ctx.fill();
-              ctx.fillStyle = line.fg;
-              ctx.fillText(label, bx + bw / 2, by + bh / 2 + badgePx * 0.04);
-            } else {
-              ctx.strokeStyle = line.bg;
-              ctx.lineWidth = Math.max(1.2, badgePx * 0.12);
-              ctx.stroke();
-              ctx.fillStyle = line.bg;
-              ctx.fillText(label, bx + bw / 2, by + bh / 2 + badgePx * 0.04);
-            }
-            bx -= padX * 0.6;
+      // The badges of the lines the vehicle works on, in the top-right corner.
+      if (style.badges !== 'none' && vehicle.lineIds.length) {
+        const badgePx = Math.max(8, cardW * 0.085 * style.badgeScale);
+        const padX = badgePx * 0.34;
+        const padY = badgePx * 0.22;
+        const bh = badgePx + padY * 2;
+        let bx = drawX + cardW - Math.round(cardW * 0.06);
+        const by = drawY + Math.round(cardW * 0.06);
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'center';
+        for (const lineId of [...vehicle.lineIds].reverse()) {
+          const line = state.lines[lineId];
+          if (!line) continue;
+          const label = lineIdentityAt(line, o.actionTs ?? simT).label;
+          ctx.font = fontOf(design, 800, badgePx);
+          const bw = Math.max(bh, ctx.measureText(label).width + padX * 2);
+          bx -= bw;
+          ctx.beginPath();
+          roundRect(ctx, bx, by, bw, bh, bh / 2);
+          if (style.badges === 'filled') {
+            ctx.fillStyle = line.bg;
+            ctx.fill();
+            ctx.fillStyle = line.fg;
+            ctx.fillText(label, bx + bw / 2, by + bh / 2 + badgePx * 0.04);
+          } else {
+            ctx.strokeStyle = line.bg;
+            ctx.lineWidth = Math.max(1.2, badgePx * 0.12);
+            ctx.stroke();
+            ctx.fillStyle = line.bg;
+            ctx.fillText(label, bx + bw / 2, by + bh / 2 + badgePx * 0.04);
           }
+          bx -= padX * 0.6;
         }
-        ctx.restore();
-        ctx.restore();
-      });
-    }
+      }
+      ctx.restore();
+      ctx.restore();
+    });
   }
 
   // ---- 8h. The note text itself, on top of the dimmed map and the interface ----

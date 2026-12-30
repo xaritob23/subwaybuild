@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { AppState, Line, LineNode, Station, Vehicle } from '../src/types';
 import { DEFAULT_DESIGN_SETTINGS, DEFAULT_VEHICLE_STYLE } from '../src/types';
-import { deriveEvents } from '../src/geo';
+import { deriveEvents, parseDate } from '../src/geo';
 import { buildTimeline, evaluateTimeline } from '../src/playback/timeline';
 import { cleanVehicleStyle, resolveVehicleStyle } from '../src/playerSettings';
-import { placeCardStack, type Rect } from '../src/playback/render';
-import { followedCardDate, servicePeriod, servicePeriodText } from '../src/vehiclePeriod';
+import { cardWidthFor, placeCardStack, type Rect } from '../src/playback/render';
+import { followedCardDate, servicePeriod, servicePeriodText, vehicleOnStage, vehiclesOnStage } from '../src/vehiclePeriod';
 import { setLang } from '../src/i18n';
 
 const W = 960;
@@ -210,4 +210,47 @@ test('a card lands on the day its model entered service, unless it was placed el
   assert.equal(followedCardDate(fresh, { from: '1959-06-01', date: '1980-01-01' }), undefined,
     'and typing the card date in the same step wins');
   assert.equal(followedCardDate(fresh, { to: '1970-01-01' }), undefined, 'the end date never moves the card');
+});
+
+// ---------------------------------------------------------------- how long a card stays up
+
+const at = (iso: string) => parseDate(iso)!;
+
+test('a card stays on the frame from its own date until the model is withdrawn', () => {
+  const card = { date: '1960-01-01', to: '1968-06-01' };
+  assert.equal(vehicleOnStage(card, at('1959-12-31')), false, 'not before its date');
+  assert.equal(vehicleOnStage(card, at('1960-01-01')), true, 'it goes up on its date');
+  assert.equal(vehicleOnStage(card, at('1965-03-04')), true, 'and does not vanish when the film moves on');
+  assert.equal(vehicleOnStage(card, at('1968-06-01')), true, 'the withdrawal day still counts');
+  assert.equal(vehicleOnStage(card, at('1968-06-02')), false, 'the day after it leaves');
+});
+
+test('a model without an end date stays on the frame for the rest of the film', () => {
+  const forever = { date: '1960-01-01' };
+  assert.equal(vehicleOnStage(forever, at('1960-01-01')), true);
+  assert.equal(vehicleOnStage(forever, at('2035-01-01')), true, 'to the very end');
+  assert.equal(vehicleOnStage({ date: '' }, at('1960-01-01')), false, 'a card without a date never shows');
+});
+
+test('the frame carries every model that is in service at that moment', () => {
+  const stock = [
+    { id: 'a', date: '1935-01-01', to: '1953-01-01' },
+    { id: 'b', date: '1950-01-01' },
+    { id: 'c', date: '1970-01-01' },
+  ];
+  const ids = (iso: string) => vehiclesOnStage(stock, at(iso)).map((v) => v.id);
+  assert.deepEqual(ids('1934-06-01'), [], 'nothing has entered service yet');
+  assert.deepEqual(ids('1940-01-01'), ['a']);
+  assert.deepEqual(ids('1955-01-01'), ['b'], 'the first model is gone, the second runs on');
+  assert.deepEqual(ids('1980-01-01'), ['b', 'c'], 'and a model without an end date never leaves');
+});
+
+test('the size setting is one knob that really scales a card', () => {
+  assert.equal(cardWidthFor(1000, 1), 240, 'the standard card');
+  assert.equal(Math.round(cardWidthFor(1000, 1.6)), 384, 'half as big again');
+  assert.equal(cardWidthFor(1000, 0.5), 120, 'and half of it');
+  assert.equal(cardWidthFor(1000, 99), 384, 'a wild number is clamped to the biggest card');
+  assert.equal(cardWidthFor(1000, Number.NaN), 240, 'nonsense falls back to the standard size');
+  assert.equal(cleanVehicleStyle({ size: 9 }).size, 1.6, 'the stored value is clamped to its range');
+  assert.equal(DEFAULT_VEHICLE_STYLE.size, 1);
 });

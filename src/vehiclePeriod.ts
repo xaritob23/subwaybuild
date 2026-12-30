@@ -2,6 +2,8 @@ import { parseDate } from './geo';
 import { t } from './i18n';
 import type { Vehicle } from './types';
 
+const DAY_MS = 86_400_000;
+
 /**
  * Years a model spent in service.
  *
@@ -63,4 +65,24 @@ export function followedCardDate(
   if (!patch.from || patch.date !== undefined) return undefined;
   if (!prev.from || prev.date === prev.from) return patch.from;
   return undefined;
+}
+
+/**
+ * True while a card belongs on the frame.
+ *
+ * A card goes up on its own date and stays there — it does not vanish when the film moves on to
+ * the next date. It leaves when the model was withdrawn (`to`), and a model without an end date
+ * stays on the frame for the rest of the film.
+ */
+export function vehicleOnStage(vehicle: Pick<Vehicle, 'date' | 'to'>, ts: number): boolean {
+  const from = parseDate(vehicle.date);
+  if (from === null || ts < from - 1) return false;
+  const to = parseDate(vehicle.to);
+  // The whole withdrawal day still counts: the card leaves the day after.
+  return to === null || ts <= to + DAY_MS - 1;
+}
+
+/** The rolling stock on the frame at `ts`, in no particular order. */
+export function vehiclesOnStage<T extends Pick<Vehicle, 'date' | 'to'>>(vehicles: readonly T[], ts: number): T[] {
+  return vehicles.filter((v) => vehicleOnStage(v, ts));
 }

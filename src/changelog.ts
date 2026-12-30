@@ -64,9 +64,14 @@ export const CHANGELOG: Release[] = [
         en: 'The cards no longer cover other elements of the frame: the year, caption, legend, statistics, minimap, scale bar, map credit and note text. Inside its own corner the stack steps around them, and it takes another corner only when there is no room left at all.',
       },
       {
+        kind: 'new',
+        ru: 'Карточка больше не исчезает со сменой даты: модель выходит на кадр в свою дату и висит до даты снятия с эксплуатации, а если конца нет — до конца фильма. Карточки идущей даты стоят первыми в стопке, остальной работающий парк — за ними, новые выше старых.',
+        en: 'A card no longer vanishes when the film moves on: a model goes up on its own date and stays until the day it was withdrawn, or to the end of the film when there is no end date. The cards of the running date come first in the stack, the rest of the working stock follows, newest above oldest.',
+      },
+      {
         kind: 'better',
-        ru: 'У карточек больше нет настроек ширины, высоты, скругления и расстояния между ними: карточка одного размера во всех проектах, и стопка уменьшается только тогда, когда угол занят ею одной.',
-        en: 'The cards no longer have settings for width, height, corner radius or the space between them: one size in every project, and the stack shrinks only when its corner is filled by it alone.',
+        ru: 'Вместо ширины, высоты, скругления и расстояния между карточками осталась одна настройка — размер карточки от 0.5× до 1.6×: пропорции у всех карточек одни и те же, и стопка уменьшается только тогда, когда угол занят ею одной.',
+        en: 'Width, height, corner radius and spacing are gone; one setting is left — the card size from 0.5× to 1.6×. The proportions are the same for every card, and the stack shrinks only when its corner is filled by it alone.',
       },
       {
         kind: 'fix',

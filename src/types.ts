@@ -257,6 +257,8 @@ export type MapDetail = 'camera' | 'sharp' | 'max';
 export interface VehicleStyle {
   /** Corner the stack of cards is anchored to — the cards go there, not somewhere else. */
   anchor: Corner;
+  /** One knob for the size: 1 = the standard card, 0.5 half of it, 1.6 half as big again. */
+  size: number;
   /** Dark gradient over the photo under the text, 0..1. */
   scrim: number;
   /** Colour of the model name. */
@@ -280,9 +282,9 @@ export interface VehicleStyle {
 }
 
 /**
- * The card is one size: width, height, corner radius and the space between cards are not settings
- * any more. A stack only ever gets smaller when the corner it was sent to has no room left, so the
- * cards look the same in every project.
+ * The proportions of a card: width, height, corner radius and the space between cards. Only the
+ * overall size is a setting (`VehicleStyle.size`); everything else is fixed, so the cards look the
+ * same in every project. A stack only ever gets smaller than this when its corner has no room.
  */
 export const CARD_WIDTH = 0.24;
 export const CARD_ASPECT = 0.62;
@@ -293,6 +295,7 @@ export const CARD_GAP = 12;
 
 export const DEFAULT_VEHICLE_STYLE: VehicleStyle = {
   anchor: 'bottom-left',
+  size: 1,
   scrim: 0.72,
   nameColor: '#ffffff',
   nameScale: 1,
