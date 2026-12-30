@@ -84,7 +84,7 @@ test('a stored card look is clamped field by field, and nonsense falls back', ()
   assert.equal(cleaned.nameScale, 2.5, 'a size is clamped to its range');
   assert.equal(cleaned.anchor, 'top-right', 'a good value is kept');
   assert.equal(cleaned.badges, DEFAULT_VEHICLE_STYLE.badges);
-  assert.equal(cleaned.width, 0.08, 'and so is a width');
+  assert.ok(!('width' in cleaned), 'a setting that no longer exists is dropped, not kept around');
 });
 
 test('a note takes the stage with the map dimmed, and keeps the interface crisp', () => {
@@ -124,9 +124,22 @@ const hits = (a: Rect, b: Rect) =>
 test('the cards stay in the corner the design asks for while it is free', () => {
   const spot = stack([]);
   assert.equal(spot.anchor, 'bottom-left');
-  assert.equal(spot.cardW, 240, 'and at the size the design asks for');
+  assert.equal(spot.cardW, 240, 'and at the one size every card has');
   assert.equal(spot.x, 20);
   assert.equal(Math.round(spot.y + spot.h), 620, 'flush with the bottom padding');
+});
+
+test('the position setting decides the corner — the cards do not wander off on their own', () => {
+  const year: Rect = { x: 20, y: 470, w: 190, h: 150 };
+  const legend: Rect = { x: 860, y: 20, w: 120, h: 90 };
+  for (const anchor of ['bottom-left', 'bottom-right', 'top-left', 'top-right'] as const) {
+    const spot = stack([year, legend], anchor);
+    assert.equal(spot.anchor, anchor, `the cards go to ${anchor}`);
+    assert.equal(spot.cardW, 240, 'at full size — they step past the year instead of shrinking for it');
+    assert.ok(!hits(spot, year) && !hits(spot, legend), `and keep clear of what is already in ${anchor}`);
+    assert.ok(spot.x >= 20 && spot.x + spot.w <= 980, 'still on the frame');
+    assert.ok(spot.y >= 20 && spot.y + spot.h <= 620);
+  }
 });
 
 test('a card stack never covers the year counter, the legend or a note', () => {
@@ -137,7 +150,7 @@ test('a card stack never covers the year counter, the legend or a note', () => {
     const spot = stack(blocked);
     assert.ok(!hits(spot, year), 'the year stays readable');
     assert.ok(!hits(spot, legend), 'and so does the legend');
-    assert.equal(spot.cardW, 240, 'full size, just another corner');
+    assert.equal(spot.cardW, 240, 'full size — the year is stepped over, not resized away');
   }
   // A note in the middle of the frame pushes the cards out of it as well.
   const note: Rect = { x: 100, y: 250, w: 800, h: 120 };
@@ -152,8 +165,9 @@ test('when every corner is taken the cards give way by shrinking, not by coverin
     { x: 0, y: 0, w: 1000, h: 640 },       // the whole frame
   ];
   const spot = stack(blocked);
-  assert.ok(spot.cardW <= 240, 'never wider than asked');
+  assert.ok(spot.cardW < 240, 'smaller than usual, because nothing else helped');
   assert.ok(spot.cardW > 0 && spot.cardH > 0, 'and still a card');
+  assert.equal(spot.anchor, 'bottom-left', 'the chosen corner is the last thing to give up');
 });
 
 // ---------------------------------------------------------------- dates of service

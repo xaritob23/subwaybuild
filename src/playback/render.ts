@@ -1,5 +1,8 @@
 import type { AppState, Corner, DesignFont, DesignSettings, LatLng, Line, LineDrawStyle } from '../types';
-import { DEFAULT_DESIGN_SETTINGS, DEFAULT_VEHICLE_STYLE, type Vehicle, type VehicleStyle } from '../types';
+import {
+  CARD_ASPECT, CARD_GAP, CARD_RADIUS, CARD_WIDTH,
+  DEFAULT_DESIGN_SETTINGS, DEFAULT_VEHICLE_STYLE, type Vehicle, type VehicleStyle,
+} from '../types';
 import { resolveVehicleStyle } from '../playerSettings';
 import { servicePeriodText } from '../vehiclePeriod';
 import {
@@ -572,37 +575,60 @@ const CORNER_ORDER: Corner[] = ['bottom-left', 'bottom-right', 'top-right', 'top
  */
 export function placeCardStack(i: CardStackInput): CardStackPlacement {
   const count = Math.max(1, Math.round(i.count));
-  const order: Corner[] = [i.anchor, ...CORNER_ORDER.filter((c) => c !== i.anchor)];
-  const build = (width: number, anchor: Corner): CardStackPlacement => {
+  const tried: Corner[] = [i.anchor, ...CORNER_ORDER.filter((c) => c !== i.anchor)];
+  /** A little air between the cards and whatever they step over. */
+  const clear = Math.max(6, Math.round(i.gap * 0.6));
+  /**
+   * Every place the stack could take in one corner at one width: sitting right in the corner,
+   * then stepped past each box that is in the way (above the year, under the legend…) — the stack
+   * moves along its corner instead of giving the corner up, so the position the user picked holds.
+   */
+  const variants = (anchor: Corner, width: number): CardStackPlacement[] => {
     const cardW = Math.max(24, Math.min(width, i.frameW - i.pad * 2));
     const cardH = cardW * i.aspect;
-    const w = cardW;
     const h = cardH * count + i.gap * (count - 1);
     const left = anchor.endsWith('left');
     const top = anchor.startsWith('top');
-    const x = left ? i.pad : Math.round(i.frameW - i.pad - w);
-    const y = top ? i.pad : Math.round(i.frameH - i.pad - h);
-    return { x, y, w, h, cardW, cardH, anchor };
+    const x = left ? i.pad : Math.round(i.frameW - i.pad - cardW);
+    const baseY = top ? i.pad : Math.round(i.frameH - i.pad - h);
+    const lo = i.pad;
+    const hi = Math.max(lo, Math.round(i.frameH - i.pad - h));
+    const shifts = new Set<number>([0]);
+    for (const r of i.blocked) {
+      if (Math.min(x + cardW, r.x + r.w) - Math.max(x, r.x) <= 0) continue;
+      const shift = top ? r.y + r.h + clear - baseY : baseY + h - (r.y - clear);
+      if (shift > 0) shifts.add(Math.round(shift));
+    }
+    return [...shifts]
+      .sort((a, b) => a - b)
+      .map((shift) => {
+        const y = Math.min(hi, Math.max(lo, top ? baseY + shift : baseY - shift));
+        return { x, y, w: cardW, h, cardW, cardH, anchor };
+      });
   };
   const score = (p: CardStackPlacement) => i.blocked.reduce((sum, r) => sum + overlapArea(p, r), 0);
-  // 1. The corner the design asks for, at the size it asks for.
-  const preferred = build(i.width, i.anchor);
-  if (score(preferred) <= 0) return preferred;
-  // 2. Another corner, still at full size.
-  for (const anchor of order.slice(1)) {
-    const candidate = build(i.width, anchor);
-    if (score(candidate) <= 0) return candidate;
+  const room = (anchor: Corner, width: number): CardStackPlacement | undefined =>
+    variants(anchor, width).find((p) => score(p) <= 0);
+
+  // 1. The corner the design asks for, at the size every card always has.
+  for (const anchor of tried) {
+    const p = room(anchor, i.width);
+    if (p) return p;
   }
-  // 3. Shrink in the preferred corner, then anywhere: the smallest card that clears everything.
-  let best = preferred;
-  let bestScore = score(preferred);
-  for (let step = 1; step <= 6; step++) {
-    const width = i.width * (1 - step * 0.12);
-    for (const anchor of order) {
-      const candidate = build(width, anchor);
-      const s = score(candidate);
-      if (s <= 0) return candidate;
-      if (s < bestScore - 0.5) { best = candidate; bestScore = s; }
+  // 2. Only when no corner has room edge to edge do the cards get smaller — the chosen corner first.
+  for (const k of [0.88, 0.76, 0.64]) {
+    for (const anchor of tried) {
+      const p = room(anchor, i.width * k);
+      if (p) return p;
+    }
+  }
+  // 3. A frame packed with everything: the smallest stack in the chosen corner, least covered.
+  let best = variants(i.anchor, i.width * 0.64)[0];
+  let bestScore = score(best);
+  for (const anchor of tried) {
+    for (const p of variants(anchor, i.width * 0.64)) {
+      const s = score(p);
+      if (s < bestScore - 0.5) { best = p; bestScore = s; }
     }
   }
   return best;
@@ -2226,13 +2252,13 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
       .filter((v): v is Vehicle => Boolean(v))
       .slice(0, Math.max(1, Math.min(6, Math.round(base.maxCards))));
     if (cards.length) {
-      const gapPx = px1080(base.gap);
-      // The stack never covers the rest of the interface: it keeps the corner the design asks for
-      // while that corner is free and moves (or shrinks) only when it has to.
+      const gapPx = px1080(CARD_GAP);
+      // The chosen corner is where the cards go: they shrink inside it to keep clear of the year,
+      // the legend and the rest, and only a corner with no room left at all hands them to another.
       const spot = placeCardStack({
         frameW: w, frameH: h, pad: padOuter,
-        width: clampNum(w * base.width, w * 0.08, w * 0.6),
-        aspect: base.aspect, gap: gapPx, count: cards.length,
+        width: clampNum(w * CARD_WIDTH, w * 0.08, w * 0.6),
+        aspect: CARD_ASPECT, gap: gapPx, count: cards.length,
         anchor: base.anchor, blocked: occupied,
       });
       const cardW = spot.cardW;
@@ -2250,7 +2276,7 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
         const slide = (1 - enter) * step * style.entrance * 2.5;
         const drawX = x + (left ? -slide : slide);
         const drawY = y + (up ? slide : -slide);
-        const radius = px1080(style.radius);
+        const radius = px1080(CARD_RADIUS);
         const lineOf = (id: string) => state.lines[id];
         const accent = vehicle.lineIds.map(lineOf).find(Boolean)?.bg ?? (dark ? '#3b4654' : '#54606e');
 

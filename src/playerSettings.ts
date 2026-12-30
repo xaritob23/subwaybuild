@@ -57,10 +57,6 @@ export function cleanVehicleStyle(raw: unknown): VehicleStyle {
     : d.anchor);
   return {
     anchor,
-    width: num(r.width, 0.08, 0.6, d.width),
-    aspect: num(r.aspect, 0.3, 1.4, d.aspect),
-    radius: num(r.radius, 0, 64, d.radius),
-    gap: num(r.gap, 0, 64, d.gap),
     scrim: num(r.scrim, 0, 1, d.scrim),
     nameColor: color(r.nameColor, d.nameColor),
     nameScale: num(r.nameScale, 0.4, 2.5, d.nameScale),

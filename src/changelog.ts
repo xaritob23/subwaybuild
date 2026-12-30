@@ -60,8 +60,18 @@ export const CHANGELOG: Release[] = [
       },
       {
         kind: 'better',
-        ru: 'Карточки больше не перекрывают другие элементы кадра: год, подпись, легенду, статистику, мини-карту, масштабную линейку, кредит карты и текст заметки. Если угол занят, стопка переезжает в свободный, а если заняты все — уменьшается.',
-        en: 'The cards no longer cover other elements of the frame: the year, caption, legend, statistics, minimap, scale bar, map credit and note text. A busy corner sends the stack to a free one, and a frame with every corner taken makes it shrink.',
+        ru: 'Карточки больше не перекрывают другие элементы кадра: год, подпись, легенду, статистику, мини-карту, масштабную линейку, кредит карты и текст заметки. В своём углу стопка обходит их сдвигом, а другой угол занимает только тогда, когда места нет совсем.',
+        en: 'The cards no longer cover other elements of the frame: the year, caption, legend, statistics, minimap, scale bar, map credit and note text. Inside its own corner the stack steps around them, and it takes another corner only when there is no room left at all.',
+      },
+      {
+        kind: 'better',
+        ru: 'У карточек больше нет настроек ширины, высоты, скругления и расстояния между ними: карточка одного размера во всех проектах, и стопка уменьшается только тогда, когда угол занят ею одной.',
+        en: 'The cards no longer have settings for width, height, corner radius or the space between them: one size in every project, and the stack shrinks only when its corner is filled by it alone.',
+      },
+      {
+        kind: 'fix',
+        ru: 'Положение карточек наконец работает как настройка: стопка встаёт в выбранный угол и обходит год, легенду, статистику и мини-карту сдвигом в этом же углу, вместо того чтобы молча уезжать в другой.',
+        en: 'The position setting finally behaves like a setting: the stack lands in the chosen corner and steps around the year, legend, statistics and minimap inside that same corner instead of quietly moving to another one.',
       },
       {
         kind: 'better',

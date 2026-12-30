@@ -29,9 +29,6 @@ export function VehicleFields({ value, onChange, title }: VehicleFieldsProps) {
     nameScale: 'Name size',
     detailScale: 'Second line size',
     badgeScale: 'Badge size',
-    width: 'Card width',
-    aspect: 'Card height',
-    radius: 'Corner radius',
     scrim: 'Darkening under the text',
     shadow: 'Shadow',
   };
@@ -113,9 +110,6 @@ export function VehicleFields({ value, onChange, title }: VehicleFieldsProps) {
           <option value="top-right">{t('Top right')}</option>
         </select>
       </label>
-      {number('width', 0.1, 0.5, 0.01, true)}
-      {number('aspect', 0.35, 1.2, 0.02, false, '×')}
-      {number('radius', 0, 48, 1, false, ' px')}
       {number('scrim', 0, 1, 0.02, true)}
       {number('shadow', 0, 1, 0.05, true)}
     </div>

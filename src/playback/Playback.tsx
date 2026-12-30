@@ -477,14 +477,6 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose, s
                     { value: 'top-left', label: t('Top left') }, { value: 'top-right', label: t('Top right') },
                   ]}
                   onChange={(v) => setVehicleStyle({ anchor: v as Corner })} />
-                <Slider id="d-veh-w" label={t('Card width')} value={vehicleStyle.width} min={0.1} max={0.5} step={0.01}
-                  format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setVehicleStyle({ width: v })} />
-                <Slider id="d-veh-aspect" label={t('Card height')} value={vehicleStyle.aspect} min={0.35} max={1.2} step={0.02}
-                  format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setVehicleStyle({ aspect: v })} />
-                <Slider id="d-veh-radius" label={t('Corner radius')} value={vehicleStyle.radius} min={0} max={48} step={1}
-                  format={(v) => `${Math.round(v)} px`} onChange={(v) => setVehicleStyle({ radius: v })} />
-                <Slider id="d-veh-gap" label={t('Space between cards')} value={vehicleStyle.gap} min={0} max={48} step={1}
-                  format={(v) => `${Math.round(v)} px`} onChange={(v) => setVehicleStyle({ gap: v })} />
                 <Slider id="d-veh-cards" label={t('Cards at once')} value={vehicleStyle.maxCards} min={1} max={6} step={1}
                   format={(v) => String(Math.round(v))} onChange={(v) => setVehicleStyle({ maxCards: Math.round(v) })} />
                 <Slider id="d-veh-entrance" label={t('Entrance')} value={vehicleStyle.entrance} min={0} max={0.3} step={0.01}
