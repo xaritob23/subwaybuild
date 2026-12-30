@@ -1,4 +1,5 @@
-import { t } from '../i18n';
+import { t, useLang, useT } from '../i18n';
+import { APP_VERSION, CHANGELOG, type ChangeKind } from '../changelog';
 import type { AppSettings, AppTheme } from '../appSettings';
 import type { SceneSummary } from '../scenes';
 
@@ -149,6 +150,56 @@ export function ScenePicker({ autosave, scenes, onOpen, onOpenFile, onDelete, on
           : scenes.map(row)}
         <div className="flex justify-end border-t border-[var(--border)] px-4 py-2">
           <button type="button" className={BTN} onClick={onOpenFile}>{t('Open from a file…')}</button>
+        </div>
+      </div>
+    </Overlay>
+  );
+}
+
+const KIND: Record<ChangeKind, { cls: string; ru: string; en: string }> = {
+  new: { cls: 'bg-[var(--accent-soft)] text-[var(--accent)]', ru: 'Новое', en: 'New' },
+  better: { cls: 'bg-[var(--panel-2)] text-[var(--text-2)]', ru: 'Улучшено', en: 'Improved' },
+  fix: { cls: 'bg-[var(--panel-2)] text-[var(--text-2)]', ru: 'Исправлено', en: 'Fixed' },
+};
+
+/**
+ * The list of changes: the version at the top and every release under it, one line per change.
+ * Each line is already written in both languages, so the dialog just picks the interface one.
+ */
+export function WhatsNewDialog({ onClose }: { onClose: () => void }) {
+  const tr = useT();
+  const lang = useLang();
+  return (
+    <Overlay onClose={onClose}>
+      <div className={CARD}>
+        <div className={TITLE}>
+          <span className="min-w-0 truncate">{tr('🎉 What’s new — version {v}', { v: APP_VERSION })}</span>
+          <button type="button" onClick={onClose} className={BTN}>{tr('Close')}</button>
+        </div>
+        <div className="max-h-[62vh] overflow-y-auto">
+          {CHANGELOG.map((rel) => (
+            <div key={rel.version} className="border-b border-[var(--border)] px-4 py-3 last:border-0">
+              <div className="flex items-baseline gap-2">
+                <span className="text-sm font-bold text-[var(--text)]">{rel.version}</span>
+                <span className="text-[10px] text-[var(--text-2)]">{rel.date}</span>
+              </div>
+              <div className="mt-0.5 text-[11px] font-semibold leading-snug text-[var(--text)]">{lang === 'ru' ? rel.ru : rel.en}</div>
+              <ul className="mt-2 space-y-2">
+                {rel.changes.map((c, i) => (
+                  <li key={i} className="flex items-start gap-2">
+                    <span className={'mt-0.5 flex-shrink-0 rounded px-1 py-0.5 text-[9px] font-bold uppercase tracking-wide ' + KIND[c.kind].cls}>
+                      {KIND[c.kind][lang]}
+                    </span>
+                    <span className="min-w-0 text-[11px] leading-snug text-[var(--text)]">{c[lang]}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+        <div className="flex items-center justify-between border-t border-[var(--border)] px-4 py-2 text-[10px] text-[var(--text-2)]">
+          <span>{tr('Version {v} — the whole list is in CHANGELOG.md next to the app.', { v: APP_VERSION })}</span>
+          <button type="button" onClick={onClose} className={PRIMARY}>{tr('Got it')}</button>
         </div>
       </div>
     </Overlay>

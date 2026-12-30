@@ -1718,6 +1718,33 @@ export function deriveEvents(state: AppState): MapEvent[] {
       detail: t('Note'), latlng: noteCenter, highlightPts: [], color: '#0b5fd1' });
   }
 
+  // Vehicles of the working rolling stock: on their date the card takes the stage, and the camera
+  // frames the lines the vehicle runs on (or the whole network, when it is not tied to a line).
+  for (const vehicle of Object.values(state.vehicles ?? {})) {
+    if (!vehicle) continue;
+    const ts = parseDate(vehicle.date);
+    if (ts === null) continue;
+    const ridden = (Array.isArray(vehicle.lineIds) ? vehicle.lineIds : [])
+      .map((id) => state.lines[id])
+      .filter((l): l is Line => Boolean(l));
+    const pts = ridden.flatMap((l) => pointsAt(allLineNodes(l), ts));
+    const stops = ridden.flatMap((l) => stationPtsOf(allLineNodes(l)));
+    const lineNames = ridden.map((l) => lineIdentityAt(l, ts).displayName);
+    evs.push({
+      id: `ev_vehicle_${vehicle.id}`,
+      date: isoDate(ts),
+      ts,
+      kind: 'vehicle',
+      title: vehicle.name.trim() || t('Rolling stock'),
+      detail: lineNames.length ? lineNames.join(' · ') : t('Whole network'),
+      latlng: pts.length ? centroid(pts) : noteCenter,
+      focusPoints: pts.length ? pts : undefined,
+      highlightPts: stops,
+      vehicleId: vehicle.id,
+      color: ridden[0] ? lineStyleAt(ridden[0], ts).bg : '#54606e',
+    });
+  }
+
   // Event colours follow the line's colour at the event date (a rename can change the colour).
   for (const ev of evs) {
     const l = ev.lineId ? state.lines[ev.lineId] : undefined;

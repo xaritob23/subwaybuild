@@ -1,5 +1,10 @@
 import type { AppState, Corner, DesignFont, DesignSettings, LatLng, Line, LineDrawStyle } from '../types';
-import { DEFAULT_DESIGN_SETTINGS } from '../types';
+import {
+  CARD_ASPECT, CARD_GAP, CARD_RADIUS, CARD_WIDTH,
+  DEFAULT_DESIGN_SETTINGS, DEFAULT_VEHICLE_STYLE, type Vehicle, type VehicleStyle,
+} from '../types';
+import { resolveVehicleStyle } from '../playerSettings';
+import { servicePeriodText, vehiclesOnStage } from '../vehiclePeriod';
 import {
   allPoints, boundsCenter, boundsOfPoints, catmullRom, closureActiveAt, fitZoom, interchangeStartedAt,
   lineClosureState, lineIdentityAt, lineLinksAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
@@ -449,6 +454,54 @@ function scratchCanvas(w: number, h: number): HTMLCanvasElement {
   return frameCanvas;
 }
 
+/**
+ * Photos of the rolling stock, decoded once and kept for every following frame. A card whose photo
+ * is still loading simply draws its plate — the next frame picks the picture up.
+ */
+interface LoadedImage { image: HTMLImageElement; ready: boolean }
+const imageCache = new Map<string, LoadedImage>();
+const MAX_IMAGE_CACHE = 24;
+
+function cachedImage(src: string): HTMLImageElement | null {
+  if (!src) return null;
+  const hit = imageCache.get(src);
+  if (hit) return hit.ready ? hit.image : null;
+  const ImageCtor = (globalThis as { Image?: typeof Image }).Image;
+  if (!ImageCtor) return null;
+  const image = new ImageCtor();
+  const entry: LoadedImage = { image, ready: false };
+  image.onload = () => { entry.ready = true; };
+  image.onerror = () => { entry.ready = false; };
+  image.src = src;
+  if (imageCache.size >= MAX_IMAGE_CACHE) {
+    const oldest = imageCache.keys().next().value;
+    if (oldest !== undefined) imageCache.delete(oldest);
+  }
+  imageCache.set(src, entry);
+  // Most browsers have the data URL decoded by the time `src` returns; a network image has not.
+  return entry.ready ? entry.image : null;
+}
+
+/** Decode every photo of the project before a recording starts, so no frame misses its card. */
+export async function preloadVehicleImages(state: AppState): Promise<void> {
+  const ImageCtor = (globalThis as { Image?: typeof Image }).Image;
+  if (!ImageCtor) return;
+  const sources = Object.values(state.vehicles ?? {})
+    .map((v) => v.photo)
+    .filter((p): p is string => Boolean(p));
+  await Promise.all(sources.map((src) => new Promise<void>((resolve) => {
+    const hit = imageCache.get(src);
+    if (hit?.ready) { resolve(); return; }
+    const image = hit?.image ?? new ImageCtor();
+    const entry: LoadedImage = hit ?? { image, ready: false };
+    const done = () => { entry.ready = true; resolve(); };
+    image.onload = done;
+    image.onerror = () => resolve();
+    if (!imageCache.has(src)) imageCache.set(src, entry);
+    image.src = src;
+  })));
+}
+
 /** Text with a soft contrasting halo — the way station names sit on the map in the reference videos. */
 function haloText(
   ctx: CanvasRenderingContext2D,
@@ -471,6 +524,133 @@ function haloText(
   ctx.fillStyle = o.fill;
   ctx.fillText(text, x, y);
   ctx.restore();
+}
+
+/** A box on the frame, in the frame's own pixels. */
+export interface Rect { x: number; y: number; w: number; h: number }
+
+const overlapArea = (a: Rect, b: Rect): number => {
+  const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+  const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  return ox > 0 && oy > 0 ? ox * oy : 0;
+};
+
+export interface CardStackInput {
+  frameW: number;
+  frameH: number;
+  pad: number;
+  /** Card width before any shrink, and its height as a fraction of that width. */
+  width: number;
+  aspect: number;
+  gap: number;
+  count: number;
+  /** The corner the design asks for; the stack moves away only when it has to. */
+  anchor: Corner;
+  /** Everything already drawn on the frame — the stack must not cover any of it. */
+  blocked: readonly Rect[];
+}
+
+export interface CardStackPlacement {
+  /** Box of the whole stack. */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Card size actually used (narrower than asked when that is what makes it fit). */
+  cardW: number;
+  cardH: number;
+  /** The corner it ended up in. */
+  anchor: Corner;
+}
+
+const CORNER_ORDER: Corner[] = ['bottom-left', 'bottom-right', 'top-right', 'top-left'];
+
+/**
+ * Opacity of one card.
+ *
+ * Only the card of the date that is playing fades in (`appears` + the beat's action progress).
+ * A card that is already up keeps its full opacity on every other frame — that is what stops it
+ * from dimming at the end of its date and blinking back on the next one. `noteFade` brings the
+ * cards away with a full-screen note.
+ */
+export function cardAlpha(appears: boolean, actionProgress: number, noteFade = 1): number {
+  const enter = appears ? Math.min(1, Math.max(0, actionProgress) * 2.6) : 1;
+  return Math.max(0, Math.min(enter, noteFade));
+}
+
+/** Width of one card: the standard width scaled by the design's size knob, kept on the frame. */
+export function cardWidthFor(frameW: number, size: number): number {
+  const k = Math.max(0.5, Math.min(1.6, Number.isFinite(size) ? size : 1));
+  return Math.max(frameW * 0.06, Math.min(frameW * 0.7, frameW * CARD_WIDTH * k));
+}
+
+/**
+ * Where the stack of rolling-stock cards goes.
+ *
+ * The cards are a picture of their own, so they must not sit on top of the year counter, the
+ * caption, the legend, the statistics table, the minimap, the scale bar or a note: the stack keeps
+ * the corner the design asks for while that corner is free, and otherwise moves to the first free
+ * one. Only when every corner is taken does it shrink, and only as much as it takes to fit.
+ */
+export function placeCardStack(i: CardStackInput): CardStackPlacement {
+  const count = Math.max(1, Math.round(i.count));
+  const tried: Corner[] = [i.anchor, ...CORNER_ORDER.filter((c) => c !== i.anchor)];
+  /** A little air between the cards and whatever they step over. */
+  const clear = Math.max(6, Math.round(i.gap * 0.6));
+  /**
+   * Every place the stack could take in one corner at one width: sitting right in the corner,
+   * then stepped past each box that is in the way (above the year, under the legend…) — the stack
+   * moves along its corner instead of giving the corner up, so the position the user picked holds.
+   */
+  const variants = (anchor: Corner, width: number): CardStackPlacement[] => {
+    const cardW = Math.max(24, Math.min(width, i.frameW - i.pad * 2));
+    const cardH = cardW * i.aspect;
+    const h = cardH * count + i.gap * (count - 1);
+    const left = anchor.endsWith('left');
+    const top = anchor.startsWith('top');
+    const x = left ? i.pad : Math.round(i.frameW - i.pad - cardW);
+    const baseY = top ? i.pad : Math.round(i.frameH - i.pad - h);
+    const lo = i.pad;
+    const hi = Math.max(lo, Math.round(i.frameH - i.pad - h));
+    const shifts = new Set<number>([0]);
+    for (const r of i.blocked) {
+      if (Math.min(x + cardW, r.x + r.w) - Math.max(x, r.x) <= 0) continue;
+      const shift = top ? r.y + r.h + clear - baseY : baseY + h - (r.y - clear);
+      if (shift > 0) shifts.add(Math.round(shift));
+    }
+    return [...shifts]
+      .sort((a, b) => a - b)
+      .map((shift) => {
+        const y = Math.min(hi, Math.max(lo, top ? baseY + shift : baseY - shift));
+        return { x, y, w: cardW, h, cardW, cardH, anchor };
+      });
+  };
+  const score = (p: CardStackPlacement) => i.blocked.reduce((sum, r) => sum + overlapArea(p, r), 0);
+  const room = (anchor: Corner, width: number): CardStackPlacement | undefined =>
+    variants(anchor, width).find((p) => score(p) <= 0);
+
+  // 1. The corner the design asks for, at the size every card always has.
+  for (const anchor of tried) {
+    const p = room(anchor, i.width);
+    if (p) return p;
+  }
+  // 2. Only when no corner has room edge to edge do the cards get smaller — the chosen corner first.
+  for (const k of [0.88, 0.76, 0.64]) {
+    for (const anchor of tried) {
+      const p = room(anchor, i.width * k);
+      if (p) return p;
+    }
+  }
+  // 3. A frame packed with everything: the smallest stack in the chosen corner, least covered.
+  let best = variants(i.anchor, i.width * 0.64)[0];
+  let bestScore = score(best);
+  for (const anchor of tried) {
+    for (const p of variants(anchor, i.width * 0.64)) {
+      const s = score(p);
+      if (s < bestScore - 0.5) { best = p; bestScore = s; }
+    }
+  }
+  return best;
 }
 
 /** Lightweight network geometry for the minimap inset (open track only). */
@@ -1530,6 +1710,23 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     ctx.globalAlpha = 1;
   }
 
+  // ---- 7b. A note dims the map itself, not the interface on top of it: the year, the legend and
+  // the counters stay crisp, the map behind them recedes.
+  const noteAlpha = Math.max(0, Math.min(1, o.focusAlpha));
+  const noteTexts = fb
+    ? fb.events.filter((e) => e.kind === 'note' && e.id !== 'ev_today_overview').map((e) => e.title.trim()).filter(Boolean)
+    : [];
+  const noteOnStage = Boolean(design.noteStyle === 'card' && noteAlpha > 0.01 && noteTexts.length);
+  if (noteOnStage) {
+    ctx.save();
+    ctx.globalAlpha = noteAlpha * Math.max(0, Math.min(0.9, design.noteDim ?? 0.55));
+    ctx.fillStyle = dark ? '#05070a' : '#0b0d11';
+    ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+  }
+  /** Where the note's text sits — set once the overlay layout exists, so cards can avoid it. */
+  let noteLayout: { lines: string[]; textPx: number; lineH: number; baseY: number } | null = null;
+
   // ---- 8. Overlay layout: every element is anchored to a corner and stacked ----
   const u = h / 1080; // line-width unit for hairline details
   const padOuter = Math.round(HU * 0.018);
@@ -1539,18 +1736,37 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     'bottom-left': h - padOuter, 'bottom-right': h - padOuter,
   };
   const clampNum = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+  /** Every box the interface already occupies — the rolling-stock cards keep clear of all of them. */
+  const occupied: Rect[] = [];
   const reserve = (corner: Corner, width: number, height: number, gap = gapOuter) => {
     const left = corner.endsWith('left');
     const x = left ? padOuter : Math.round(w - padOuter - width);
     if (corner.startsWith('top')) {
       const y = stacks[corner];
       stacks[corner] = y + height + gap;
-      return { x, y, w: width, h: height };
+      const rect = { x, y, w: width, h: height };
+      occupied.push(rect);
+      return rect;
     }
     const y = stacks[corner] - height;
     stacks[corner] = y - gap;
-    return { x, y, w: width, h: height };
+    const rect = { x, y, w: width, h: height };
+    occupied.push(rect);
+    return rect;
   };
+
+  // A note's text block owns the middle of the frame. The cards do not step around it: they fade
+  // away with the note (see 8g), and fading in place reads better than a jump to another corner.
+  if (noteOnStage) {
+    const notePx = Math.max(12, HU * 0.062 * clampNum(design.noteScale ?? 1, 0.4, 2));
+    ctx.save();
+    ctx.font = fontOf(design, 800, notePx);
+    const lines = wrapTextLines(ctx, noteTexts.join(' · '), w * 0.74, 6);
+    ctx.restore();
+    const lineH = notePx * 1.24;
+    const baseY = h / 2 - ((lines.length - 1) * lineH) / 2;
+    noteLayout = { lines, textPx: notePx, lineH, baseY };
+  }
 
   const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -1616,7 +1832,7 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
 
   // ---- 8b. Caption (bottom-left by default, big bold text with a soft halo) ----
   const customCaption = fb ? (state.captions?.[fb.date]?.trim() ?? '') : '';
-  const noteFallback = fb
+  const noteFallback = fb && design.noteStyle !== 'card'
     ? fb.events.filter((e) => e.kind === 'note' && e.id !== 'ev_today_overview').map((e) => e.title.trim()).filter(Boolean).join(' · ')
     : '';
   const captionText = customCaption || noteFallback;
@@ -2036,6 +2252,194 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
         font: fontOf(design, 700, labelPx), fill: text, halo: haloCol, haloWidth: haloW, align: 'center',
       });
     }
+    ctx.restore();
+  }
+
+  // The basemap credit sits along the bottom edge, so the cards leave that strip alone.
+  if (o.showMapBg && design.showAttribution && !o.noCredit) {
+    occupied.push({ x: w * 0.22, y: h - Math.max(12, h * 0.026), w: w * 0.56, h: Math.max(12, h * 0.026) });
+  }
+
+  // ---- 8g. Working rolling stock: a photo card per model, its name and the lines it runs on ----
+  const vehicleEvents = fb ? fb.events.filter((e) => e.kind === 'vehicle' && e.vehicleId) : [];
+  const focusedIds = vehicleEvents.map((e) => e.vehicleId).filter((id): id is string => Boolean(id));
+  const base: VehicleStyle = design.vehicle ?? DEFAULT_VEHICLE_STYLE;
+  /**
+   * The cards stay on the frame: a model that took the stage on an earlier date is still printed
+   * until its withdrawal date, and a model without one stays for the rest of the film.
+   */
+  const inService = state.vehicles ? vehiclesOnStage(Object.values(state.vehicles), simT) : [];
+  const cards = [
+    // The date that is playing comes first, the rest of the running stock follows, newest first.
+    ...focusedIds.map((id) => state.vehicles?.[id]).filter((v): v is Vehicle => Boolean(v)),
+    ...inService
+      .filter((v) => !focusedIds.includes(v.id))
+      .sort((a, b) => (parseDate(b.date) ?? 0) - (parseDate(a.date) ?? 0)),
+  ]
+    .filter((v, i, all) => all.findIndex((x) => x.id === v.id) === i)
+    .slice(0, Math.max(1, Math.min(6, Math.round(base.maxCards))));
+  // A full-screen note takes the frame over: the cards fade out with it instead of blinking away.
+  // (Only a note counts — the beat's own focus fade must never dim cards that are already up.)
+  const cardNoteFade = noteOnStage ? 1 - clampNum(noteAlpha, 0, 1) : 1;
+  if (cards.length && cardNoteFade > 0.004) {
+    const px1080 = (v: number) => (v * h) / 1080;
+    const size = clampNum(base.size ?? 1, 0.5, 1.6);
+    const gapPx = px1080(CARD_GAP * size);
+    // The chosen corner is where the cards go: they shrink inside it to keep clear of the year,
+    // the legend and the rest, and only a corner with no room left at all hands them to another.
+    const spot = placeCardStack({
+      frameW: w, frameH: h, pad: padOuter,
+      width: cardWidthFor(w, size),
+      aspect: CARD_ASPECT, gap: gapPx, count: cards.length,
+      anchor: base.anchor, blocked: occupied,
+    });
+    const cardW = spot.cardW;
+    const photoH = spot.cardH;
+    const step = photoH + gapPx;
+    const left = spot.anchor.endsWith('left');
+    const up = spot.anchor.startsWith('bottom');
+    // Only the date that owns a card plays its entrance; on every other frame the card simply is
+    // there — a card that took the stage earlier never blinks out when a new date starts.
+    const own = focusedIds.length > 0;
+    const progress = own ? clampNum(o.actionProgress ?? 1, 0, 1) : 1;
+    const enter = easeOutCubic(progress);
+    const arriving = own ? cards.filter((v) => focusedIds.includes(v.id)).length : 0;
+    cards.forEach((vehicle, index) => {
+      const style = resolveVehicleStyle(base, vehicle.style);
+      const appears = own && focusedIds.includes(vehicle.id);
+      // Fade in only the cards of this date; the ones already up keep their edge.
+      const alpha = cardAlpha(appears, progress, cardNoteFade);
+      const x = left ? spot.x : Math.round(spot.x + spot.w - cardW);
+      const y = up ? Math.round(spot.y + spot.h - photoH - index * step) : Math.round(spot.y + index * step);
+      const slide = appears ? (1 - enter) * step * style.entrance * 2.5 : 0;
+      // The stack makes room: the cards that were already up glide from their old slots into the
+      // new ones while the arrivals slide in, so nothing jumps when a date brings another model.
+      const makeRoom = !appears && own ? (1 - enter) * step * arriving : 0;
+      const drawX = x + (left ? -slide : slide);
+      const drawY = y + (up ? slide : -slide) + (up ? makeRoom : -makeRoom);
+      const radius = px1080(CARD_RADIUS * size);
+      const lineOf = (id: string) => state.lines[id];
+      const accent = vehicle.lineIds.map(lineOf).find(Boolean)?.bg ?? (dark ? '#3b4654' : '#54606e');
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+
+      // The plate: the photo sits on it, and it stays as the card's own backdrop while the
+      // picture is still being decoded.
+      ctx.beginPath();
+      roundRect(ctx, drawX, drawY, cardW, photoH, radius);
+      const plate = ctx.createLinearGradient(drawX, drawY, drawX, drawY + photoH);
+      plate.addColorStop(0, accent);
+      plate.addColorStop(1, dark ? '#12161b' : '#2b323a');
+      if (style.shadow > 0.01) {
+        ctx.shadowColor = `rgba(0,0,0,${0.5 * style.shadow})`;
+        ctx.shadowBlur = px1080(10 + 22 * style.shadow);
+        ctx.shadowOffsetY = px1080(3 * style.shadow);
+      }
+      ctx.fillStyle = plate;
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+
+      // The photo is clipped to the card, cropped to fill it (never stretched).
+      ctx.save();
+      ctx.beginPath();
+      roundRect(ctx, drawX, drawY, cardW, photoH, radius);
+      ctx.clip();
+      const photo = cachedImage(vehicle.photo ?? '');
+      if (photo && photo.width > 0 && photo.height > 0) {
+        const scale = Math.max(cardW / photo.width, photoH / photo.height);
+        const dw = photo.width * scale;
+        const dh = photo.height * scale;
+        ctx.drawImage(photo, drawX + (cardW - dw) / 2, drawY + (photoH - dh) / 2, dw, dh);
+      }
+
+      // Scrim under the text, so the name reads on any photo.
+      if (style.scrim > 0.01) {
+        const scrim = ctx.createLinearGradient(drawX, drawY + photoH * 0.35, drawX, drawY + photoH);
+        scrim.addColorStop(0, 'rgba(6,8,11,0)');
+        scrim.addColorStop(1, `rgba(6,8,11,${Math.min(1, style.scrim)})`);
+        ctx.fillStyle = scrim;
+        ctx.fillRect(drawX, drawY, cardW, photoH);
+      }
+
+      // The model name, bottom-left, one or two lines.
+      const namePx = Math.max(9, cardW * 0.155 * style.nameScale);
+      const nameFont = fontOf(design, 800, namePx);
+      ctx.font = nameFont;
+      const rawName = style.nameUppercase ? vehicle.name.toUpperCase() : vehicle.name;
+      const nameLines = wrapTextLines(ctx, rawName || '—', cardW * 0.86, 2);
+      // Small lines under the name: the years in service the card knows from its two dates,
+      // then the free-form second line ("депо 1"). Both are switched by the same design toggle.
+      const smallLines = style.showDetail
+        ? [servicePeriodText(vehicle), (vehicle.detail ?? '').trim()].filter(Boolean)
+        : [];
+      const detailPx = Math.max(7, namePx * 0.42 * style.detailScale);
+      const lineH = namePx * 1.06;
+      const nameY = drawY + photoH - Math.round(cardW * 0.07) - smallLines.length * detailPx * 1.5;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      nameLines.forEach((line, i) => {
+        ctx.fillStyle = style.nameColor;
+        ctx.fillText(line, drawX + cardW * 0.07, nameY - (nameLines.length - 1 - i) * lineH);
+      });
+      if (smallLines.length) {
+        ctx.font = fontOf(design, 600, detailPx);
+        ctx.fillStyle = style.detailColor;
+        smallLines.forEach((line, i) => {
+          ctx.fillText(line, drawX + cardW * 0.07, nameY + detailPx * 1.35 * (i + 1));
+        });
+      }
+
+      // The badges of the lines the vehicle works on, in the top-right corner.
+      if (style.badges !== 'none' && vehicle.lineIds.length) {
+        const badgePx = Math.max(8, cardW * 0.085 * style.badgeScale);
+        const padX = badgePx * 0.34;
+        const padY = badgePx * 0.22;
+        const bh = badgePx + padY * 2;
+        let bx = drawX + cardW - Math.round(cardW * 0.06);
+        const by = drawY + Math.round(cardW * 0.06);
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'center';
+        for (const lineId of [...vehicle.lineIds].reverse()) {
+          const line = state.lines[lineId];
+          if (!line) continue;
+          const label = lineIdentityAt(line, o.actionTs ?? simT).label;
+          ctx.font = fontOf(design, 800, badgePx);
+          const bw = Math.max(bh, ctx.measureText(label).width + padX * 2);
+          bx -= bw;
+          ctx.beginPath();
+          roundRect(ctx, bx, by, bw, bh, bh / 2);
+          if (style.badges === 'filled') {
+            ctx.fillStyle = line.bg;
+            ctx.fill();
+            ctx.fillStyle = line.fg;
+            ctx.fillText(label, bx + bw / 2, by + bh / 2 + badgePx * 0.04);
+          } else {
+            ctx.strokeStyle = line.bg;
+            ctx.lineWidth = Math.max(1.2, badgePx * 0.12);
+            ctx.stroke();
+            ctx.fillStyle = line.bg;
+            ctx.fillText(label, bx + bw / 2, by + bh / 2 + badgePx * 0.04);
+          }
+          bx -= padX * 0.6;
+        }
+      }
+      ctx.restore();
+      ctx.restore();
+    });
+  }
+
+  // ---- 8h. The note text itself, on top of the dimmed map and the interface ----
+  if (noteLayout) {
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.globalAlpha = noteAlpha;
+    ctx.font = fontOf(design, 800, noteLayout.textPx);
+    ctx.fillStyle = '#ffffff';
+    noteLayout.lines.forEach((line, i) => {
+      ctx.fillText(line, w / 2, noteLayout.baseY + i * noteLayout.lineH);
+    });
     ctx.restore();
   }
 
