@@ -23,6 +23,7 @@ import Tutorial, { TUTORIAL_SEEN_KEY } from './Tutorial';
 import MenuBar, { type MenuDef } from './desktop/MenuBar';
 import { AppSettingsDialog, ScenePicker, WhatsNewDialog } from './desktop/Dialogs';
 import { APP_VERSION, hasUnseenChanges, markVersionSeen } from './changelog';
+import { followedCardDate } from './vehiclePeriod';
 import { desktopBridge } from './desktop/bridge';
 import { loadAppSettings, saveAppSettings, themeIsDark, type AppSettings } from './appSettings';
 import { setLang, t, useT } from './i18n';
@@ -1248,6 +1249,9 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
       // Empty dates mean "not known", not an empty string in the file.
       if (!next.from) delete next.from;
       if (!next.to) delete next.to;
+      // The card lands on the day its model entered service until it is placed on another day.
+      const follow = followedCardDate(vehicle, patch);
+      if (follow) next.date = follow;
       if (next.style && !Object.keys(next.style).length) delete next.style;
       return { ...p, vehicles: { ...(p.vehicles ?? {}), [id]: next } };
     });

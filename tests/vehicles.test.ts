@@ -6,7 +6,7 @@ import { deriveEvents } from '../src/geo';
 import { buildTimeline, evaluateTimeline } from '../src/playback/timeline';
 import { cleanVehicleStyle, resolveVehicleStyle } from '../src/playerSettings';
 import { placeCardStack, type Rect } from '../src/playback/render';
-import { servicePeriod, servicePeriodText } from '../src/vehiclePeriod';
+import { followedCardDate, servicePeriod, servicePeriodText } from '../src/vehiclePeriod';
 import { setLang } from '../src/i18n';
 
 const W = 960;
@@ -185,4 +185,15 @@ test('the dates of service ride along with the card into its event', () => {
   assert.equal(ev.length, 1, 'the dates do not make a second event');
   assert.equal(state.vehicles!.v1.from, '1930-01-01');
   assert.equal(state.vehicles!.v1.to, '1953-06-01');
+});
+
+test('a card lands on the day its model entered service, unless it was placed elsewhere', () => {
+  const fresh = { date: '1960-01-01', from: '1960-01-01' };
+  assert.equal(followedCardDate(fresh, { from: '1959-06-01' }), '1959-06-01', 'the card moves with the start date');
+  assert.equal(followedCardDate({ date: '1960-01-01' }, { from: '1959-06-01' }), '1959-06-01', 'and a card without a start date takes one');
+  assert.equal(followedCardDate({ date: '1975-01-01', from: '1959-06-01' }, { from: '1950-01-01' }), undefined,
+    'a card deliberately placed on another day stays there');
+  assert.equal(followedCardDate(fresh, { from: '1959-06-01', date: '1980-01-01' }), undefined,
+    'and typing the card date in the same step wins');
+  assert.equal(followedCardDate(fresh, { to: '1970-01-01' }), undefined, 'the end date never moves the card');
 });

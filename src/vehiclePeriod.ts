@@ -48,3 +48,19 @@ export function servicePeriodReversed(vehicle?: Pick<Vehicle, 'from' | 'to'> | n
   const to = yearOf(vehicle?.to);
   return from !== undefined && to !== undefined && to < from;
 }
+
+/**
+ * A card takes the stage on the day its model entered service until it is placed somewhere else.
+ *
+ * Changing the start date moves the card with it, but only while the two still agree (or the card
+ * has no date yet) and the user is not typing the card date in the same step — so a card that was
+ * deliberately put on another day stays there.
+ */
+export function followedCardDate(
+  prev: Pick<Vehicle, 'date' | 'from'>,
+  patch: Pick<Partial<Vehicle>, 'date' | 'from'>,
+): string | undefined {
+  if (!patch.from || patch.date !== undefined) return undefined;
+  if (!prev.from || prev.date === prev.from) return patch.from;
+  return undefined;
+}
