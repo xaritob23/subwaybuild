@@ -1935,7 +1935,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
 
       {showPlayback && (
         <Playback state={state} dark={dark} settings={settings} onSettingsChange={setSettings}
-          onUpdateEventCaption={updateEventCaption}
+          onUpdateEventCaption={updateEventCaption} onUpdateVehicle={updateVehicle}
           onClose={() => setShowPlayback(false)} onAutoAssignDates={autoAssignDates} onHelp={() => openTutorial(6)} />
       )}
 

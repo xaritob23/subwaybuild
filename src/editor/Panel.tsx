@@ -9,7 +9,6 @@ import {
 } from '../geo';
 import { ClosureDateFields, ClosurePickerSection, type ClosureDraft } from './ClosureEditor';
 import Collapsible from './Collapsible';
-import { VehicleFields } from './VehicleFields';
 import { photoBytes, readPhotoFile } from './photoFile';
 import { getLang, t, useT } from '../i18n';
 
@@ -573,6 +572,7 @@ export default function Panel(props: PanelProps) {
         <Collapsible title={t('🚋 Working rolling stock')} badge={Object.keys(state.vehicles ?? {}).length || undefined}>
         <div className="px-3.5 pb-3">
           <p className="mb-2 text-[10px] leading-snug text-[var(--text-2)]">{t('A card with a photo of a vehicle, its model name and the badges of the lines it runs on. It takes the stage on its own date, and the camera frames those lines.')}</p>
+          <p className="mb-2 text-[10px] leading-snug text-[var(--text-2)]">{t('Here you set what the card says; how it looks — size, colours, badges, position — is in the animation settings (Animation ▸ Design ▸ Rolling stock).')}</p>
           {(() => {
             const vehicles = Object.values(state.vehicles ?? {}).sort((a, b) => (parseDate(a.date) ?? 0) - (parseDate(b.date) ?? 0));
             const allLines = Object.values(state.lines);
@@ -640,7 +640,6 @@ export default function Panel(props: PanelProps) {
                               })}
                             </div>
                           </div>
-                          <VehicleFields value={v.style} onChange={(style) => props.onUpdateVehicle(v.id, { style })} />
                         </div>
                       );
                     })}

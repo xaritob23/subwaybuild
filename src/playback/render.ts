@@ -522,6 +522,91 @@ function haloText(
   ctx.restore();
 }
 
+/** A box on the frame, in the frame's own pixels. */
+export interface Rect { x: number; y: number; w: number; h: number }
+
+const overlapArea = (a: Rect, b: Rect): number => {
+  const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+  const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  return ox > 0 && oy > 0 ? ox * oy : 0;
+};
+
+export interface CardStackInput {
+  frameW: number;
+  frameH: number;
+  pad: number;
+  /** Card width before any shrink, and its height as a fraction of that width. */
+  width: number;
+  aspect: number;
+  gap: number;
+  count: number;
+  /** The corner the design asks for; the stack moves away only when it has to. */
+  anchor: Corner;
+  /** Everything already drawn on the frame — the stack must not cover any of it. */
+  blocked: readonly Rect[];
+}
+
+export interface CardStackPlacement {
+  /** Box of the whole stack. */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Card size actually used (narrower than asked when that is what makes it fit). */
+  cardW: number;
+  cardH: number;
+  /** The corner it ended up in. */
+  anchor: Corner;
+}
+
+const CORNER_ORDER: Corner[] = ['bottom-left', 'bottom-right', 'top-right', 'top-left'];
+
+/**
+ * Where the stack of rolling-stock cards goes.
+ *
+ * The cards are a picture of their own, so they must not sit on top of the year counter, the
+ * caption, the legend, the statistics table, the minimap, the scale bar or a note: the stack keeps
+ * the corner the design asks for while that corner is free, and otherwise moves to the first free
+ * one. Only when every corner is taken does it shrink, and only as much as it takes to fit.
+ */
+export function placeCardStack(i: CardStackInput): CardStackPlacement {
+  const count = Math.max(1, Math.round(i.count));
+  const order: Corner[] = [i.anchor, ...CORNER_ORDER.filter((c) => c !== i.anchor)];
+  const build = (width: number, anchor: Corner): CardStackPlacement => {
+    const cardW = Math.max(24, Math.min(width, i.frameW - i.pad * 2));
+    const cardH = cardW * i.aspect;
+    const w = cardW;
+    const h = cardH * count + i.gap * (count - 1);
+    const left = anchor.endsWith('left');
+    const top = anchor.startsWith('top');
+    const x = left ? i.pad : Math.round(i.frameW - i.pad - w);
+    const y = top ? i.pad : Math.round(i.frameH - i.pad - h);
+    return { x, y, w, h, cardW, cardH, anchor };
+  };
+  const score = (p: CardStackPlacement) => i.blocked.reduce((sum, r) => sum + overlapArea(p, r), 0);
+  // 1. The corner the design asks for, at the size it asks for.
+  const preferred = build(i.width, i.anchor);
+  if (score(preferred) <= 0) return preferred;
+  // 2. Another corner, still at full size.
+  for (const anchor of order.slice(1)) {
+    const candidate = build(i.width, anchor);
+    if (score(candidate) <= 0) return candidate;
+  }
+  // 3. Shrink in the preferred corner, then anywhere: the smallest card that clears everything.
+  let best = preferred;
+  let bestScore = score(preferred);
+  for (let step = 1; step <= 6; step++) {
+    const width = i.width * (1 - step * 0.12);
+    for (const anchor of order) {
+      const candidate = build(width, anchor);
+      const s = score(candidate);
+      if (s <= 0) return candidate;
+      if (s < bestScore - 0.5) { best = candidate; bestScore = s; }
+    }
+  }
+  return best;
+}
+
 /** Lightweight network geometry for the minimap inset (open track only). */
 export interface MiniLine { color: string; pts: LatLng[] }
 /**
@@ -1582,8 +1667,10 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
   // ---- 7b. A note dims the map itself, not the interface on top of it: the year, the legend and
   // the counters stay crisp, the map behind them recedes.
   const noteAlpha = Math.max(0, Math.min(1, o.focusAlpha));
-  const noteOnStage = Boolean(fb && design.noteStyle === 'card' && noteAlpha > 0.01
-    && fb.events.some((e) => e.kind === 'note' && e.id !== 'ev_today_overview'));
+  const noteTexts = fb
+    ? fb.events.filter((e) => e.kind === 'note' && e.id !== 'ev_today_overview').map((e) => e.title.trim()).filter(Boolean)
+    : [];
+  const noteOnStage = Boolean(design.noteStyle === 'card' && noteAlpha > 0.01 && noteTexts.length);
   if (noteOnStage) {
     ctx.save();
     ctx.globalAlpha = noteAlpha * Math.max(0, Math.min(0.9, design.noteDim ?? 0.55));
@@ -1591,6 +1678,8 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     ctx.fillRect(0, 0, w, h);
     ctx.restore();
   }
+  /** Where the note's text sits — set once the overlay layout exists, so cards can avoid it. */
+  let noteLayout: { lines: string[]; textPx: number; lineH: number; baseY: number } | null = null;
 
   // ---- 8. Overlay layout: every element is anchored to a corner and stacked ----
   const u = h / 1080; // line-width unit for hairline details
@@ -1601,18 +1690,38 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     'bottom-left': h - padOuter, 'bottom-right': h - padOuter,
   };
   const clampNum = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+  /** Every box the interface already occupies — the rolling-stock cards keep clear of all of them. */
+  const occupied: Rect[] = [];
   const reserve = (corner: Corner, width: number, height: number, gap = gapOuter) => {
     const left = corner.endsWith('left');
     const x = left ? padOuter : Math.round(w - padOuter - width);
     if (corner.startsWith('top')) {
       const y = stacks[corner];
       stacks[corner] = y + height + gap;
-      return { x, y, w: width, h: height };
+      const rect = { x, y, w: width, h: height };
+      occupied.push(rect);
+      return rect;
     }
     const y = stacks[corner] - height;
     stacks[corner] = y - gap;
-    return { x, y, w: width, h: height };
+    const rect = { x, y, w: width, h: height };
+    occupied.push(rect);
+    return rect;
   };
+
+  // A note's text block is part of the layout too: it owns the middle of the frame, and the
+  // rolling-stock cards keep out of it.
+  if (noteOnStage) {
+    const notePx = Math.max(12, HU * 0.062 * clampNum(design.noteScale ?? 1, 0.4, 2));
+    ctx.save();
+    ctx.font = fontOf(design, 800, notePx);
+    const lines = wrapTextLines(ctx, noteTexts.join(' · '), w * 0.74, 6);
+    ctx.restore();
+    const lineH = notePx * 1.24;
+    const baseY = h / 2 - ((lines.length - 1) * lineH) / 2;
+    noteLayout = { lines, textPx: notePx, lineH, baseY };
+    occupied.push({ x: w * 0.1, y: baseY - lineH * 0.7, w: w * 0.8, h: Math.max(lineH, lines.length * lineH) });
+  }
 
   const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -2101,6 +2210,11 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     ctx.restore();
   }
 
+  // The basemap credit sits along the bottom edge, so the cards leave that strip alone.
+  if (o.showMapBg && design.showAttribution && !o.noCredit) {
+    occupied.push({ x: w * 0.22, y: h - Math.max(12, h * 0.026), w: w * 0.56, h: Math.max(12, h * 0.026) });
+  }
+
   // ---- 8g. Working rolling stock: a photo card per model, its name and the lines it runs on ----
   const vehicleEvents = fb ? fb.events.filter((e) => e.kind === 'vehicle' && e.vehicleId) : [];
   if (vehicleEvents.length && state.vehicles) {
@@ -2111,19 +2225,27 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
       .filter((v): v is Vehicle => Boolean(v))
       .slice(0, Math.max(1, Math.min(6, Math.round(base.maxCards))));
     if (cards.length) {
-      const cardW = clampNum(w * base.width, w * 0.08, w * 0.6);
-      const photoH = cardW * base.aspect;
       const gapPx = px1080(base.gap);
+      // The stack never covers the rest of the interface: it keeps the corner the design asks for
+      // while that corner is free and moves (or shrinks) only when it has to.
+      const spot = placeCardStack({
+        frameW: w, frameH: h, pad: padOuter,
+        width: clampNum(w * base.width, w * 0.08, w * 0.6),
+        aspect: base.aspect, gap: gapPx, count: cards.length,
+        anchor: base.anchor, blocked: occupied,
+      });
+      const cardW = spot.cardW;
+      const photoH = spot.cardH;
       const step = photoH + gapPx;
-      const left = base.anchor.endsWith('left');
-      const up = base.anchor.startsWith('bottom');
+      const left = spot.anchor.endsWith('left');
+      const up = spot.anchor.startsWith('bottom');
       const enter = easeOutCubic(Math.max(0, Math.min(1, o.actionProgress)));
       const fadeIn = Math.min(1, Math.max(0, (o.actionProgress ?? 1) * 2.6));
       const alpha = fadeIn * Math.max(0, Math.min(1, o.focusAlpha));
       cards.forEach((vehicle, index) => {
         const style = resolveVehicleStyle(base, vehicle.style);
-        const x = left ? padOuter : Math.round(w - padOuter - cardW);
-        const y = up ? Math.round(h - padOuter - photoH - index * step) : Math.round(padOuter + index * step);
+        const x = left ? spot.x : Math.round(spot.x + spot.w - cardW);
+        const y = up ? Math.round(spot.y + spot.h - photoH - index * step) : Math.round(spot.y + index * step);
         const slide = (1 - enter) * step * style.entrance * 2.5;
         const drawX = x + (left ? -slide : slide);
         const drawY = y + (up ? slide : -slide);
@@ -2234,25 +2356,16 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     }
   }
 
-  // ---- 8h. A note takes the stage on its own: the map dims and the note is read ----
-  const noteTexts = fb
-    ? fb.events.filter((e) => e.kind === 'note' && e.id !== 'ev_today_overview').map((e) => e.title.trim()).filter(Boolean)
-    : [];
-  if (design.noteStyle === 'card' && noteTexts.length && focusAlpha > 0.01) {
-    const scale = clampNum(design.noteScale ?? 1, 0.4, 2);
-    const textPx = Math.max(12, HU * 0.062 * scale);
-    const font = fontOf(design, 800, textPx);
+  // ---- 8h. The note text itself, on top of the dimmed map and the interface ----
+  if (noteLayout) {
     ctx.save();
-    ctx.font = font;
-    const lines = wrapTextLines(ctx, noteTexts.join(' · '), w * 0.74, 6);
-    const lineH = textPx * 1.24;
-    const baseY = h / 2 - ((lines.length - 1) * lineH) / 2;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.globalAlpha = focusAlpha;
-    lines.forEach((line, i) => {
-      ctx.fillStyle = '#ffffff';
-      ctx.fillText(line, w / 2, baseY + i * lineH);
+    ctx.globalAlpha = noteAlpha;
+    ctx.font = fontOf(design, 800, noteLayout.textPx);
+    ctx.fillStyle = '#ffffff';
+    noteLayout.lines.forEach((line, i) => {
+      ctx.fillText(line, w / 2, noteLayout.baseY + i * noteLayout.lineH);
     });
     ctx.restore();
   }

@@ -5,6 +5,7 @@ import { DEFAULT_DESIGN_SETTINGS, DEFAULT_VEHICLE_STYLE } from '../src/types';
 import { deriveEvents } from '../src/geo';
 import { buildTimeline, evaluateTimeline } from '../src/playback/timeline';
 import { cleanVehicleStyle, resolveVehicleStyle } from '../src/playerSettings';
+import { placeCardStack, type Rect } from '../src/playback/render';
 
 const W = 960;
 const H = 600;
@@ -107,4 +108,48 @@ test('the clip opens without a dead second, and a note at the start opens it fas
   // With a note on the first date the camera does not need to travel, so the opening flight is short.
   const plain = buildTimeline(baseState(), W, H, { follow: true });
   assert.ok(tl.introFlyMs < plain.introFlyMs, 'a note at the start skips the long opening flight');
+});
+
+// ---------------------------------------------------------------- layout on the frame
+
+const frame = { frameW: 1000, frameH: 640, pad: 20 };
+const stack = (blocked: Rect[], anchor: 'bottom-left' | 'bottom-right' | 'top-left' | 'top-right' = 'bottom-left') =>
+  placeCardStack({ ...frame, width: 240, aspect: 0.62, gap: 12, count: 2, anchor, blocked });
+
+const hits = (a: Rect, b: Rect) =>
+  Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x) > 0 && Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > 0;
+
+test('the cards stay in the corner the design asks for while it is free', () => {
+  const spot = stack([]);
+  assert.equal(spot.anchor, 'bottom-left');
+  assert.equal(spot.cardW, 240, 'and at the size the design asks for');
+  assert.equal(spot.x, 20);
+  assert.equal(Math.round(spot.y + spot.h), 620, 'flush with the bottom padding');
+});
+
+test('a card stack never covers the year counter, the legend or a note', () => {
+  // The year block sits bottom-left, the legend top-right — both are already on the frame.
+  const year: Rect = { x: 20, y: 470, w: 190, h: 150 };
+  const legend: Rect = { x: 860, y: 20, w: 120, h: 90 };
+  for (const blocked of [[year], [year, legend]]) {
+    const spot = stack(blocked);
+    assert.ok(!hits(spot, year), 'the year stays readable');
+    assert.ok(!hits(spot, legend), 'and so does the legend');
+    assert.equal(spot.cardW, 240, 'full size, just another corner');
+  }
+  // A note in the middle of the frame pushes the cards out of it as well.
+  const note: Rect = { x: 100, y: 250, w: 800, h: 120 };
+  const spot = stack([year, legend, note]);
+  for (const r of [year, legend, note]) assert.ok(!hits(spot, r));
+});
+
+test('when every corner is taken the cards give way by shrinking, not by covering', () => {
+  const blocked: Rect[] = [
+    { x: 0, y: 0, w: 1000, h: 200 },       // top band
+    { x: 0, y: 440, w: 1000, h: 200 },     // bottom band
+    { x: 0, y: 0, w: 1000, h: 640 },       // the whole frame
+  ];
+  const spot = stack(blocked);
+  assert.ok(spot.cardW <= 240, 'never wider than asked');
+  assert.ok(spot.cardW > 0 && spot.cardH > 0, 'and still a card');
 });

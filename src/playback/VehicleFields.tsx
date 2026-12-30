@@ -1,6 +1,6 @@
 import { DEFAULT_VEHICLE_STYLE, type VehicleStyle } from '../types';
 import { resolveVehicleStyle } from '../playerSettings';
-import { t } from '../i18n';
+import { useT } from '../i18n';
 
 /**
  * The detailed look of one rolling-stock card.
@@ -12,13 +12,16 @@ import { t } from '../i18n';
 export interface VehicleFieldsProps {
   value: Partial<VehicleStyle> | undefined;
   onChange: (next: Partial<VehicleStyle> | undefined) => void;
+  /** Rendered only when the caller has a compact place for it (the design tab has not). */
+  title?: string;
 }
 
 const field = 'w-full rounded-md border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-[11px] text-[var(--text)] outline-none focus:border-[var(--accent)]';
 const row = 'flex items-center justify-between gap-2 py-1 text-[11px] font-semibold text-[var(--text)]';
 const group = 'mb-1 mt-2 text-[9px] font-bold uppercase tracking-widest text-[var(--text-2)]';
 
-export function VehicleFields({ value, onChange }: VehicleFieldsProps) {
+export function VehicleFields({ value, onChange, title }: VehicleFieldsProps) {
+  const t = useT();
   const merged: VehicleStyle = resolveVehicleStyle(DEFAULT_VEHICLE_STYLE, value);
   const overridden = Object.keys(value ?? {}).length > 0;
   const set = (patch: Partial<VehicleStyle>) => onChange({ ...(value ?? {}), ...patch });
@@ -54,7 +57,7 @@ export function VehicleFields({ value, onChange }: VehicleFieldsProps) {
   return (
     <div className="rounded-md border border-[var(--border)] bg-[var(--panel-2)]/40 px-2.5 py-1.5">
       <div className="flex items-center justify-between">
-        <span className="text-[10px] font-bold uppercase tracking-widest text-[var(--text-2)]">{t('Detailed settings of this card')}</span>
+        <span className="text-[10px] font-bold uppercase tracking-widest text-[var(--text-2)]">{title ?? t('Detailed settings of this card')}</span>
         <button type="button" onClick={() => onChange(undefined)} disabled={!overridden}
           className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--text-2)] disabled:opacity-40">
           {t('Follow the general design')}

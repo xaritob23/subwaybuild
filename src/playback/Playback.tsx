@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  DEFAULT_DESIGN_SETTINGS, DEFAULT_VEHICLE_STYLE, type AppState, type Corner, type DesignSettings, type PlayerSettings, type VehicleStyle,
+  DEFAULT_DESIGN_SETTINGS, DEFAULT_VEHICLE_STYLE, type AppState, type Corner, type DesignSettings, type PlayerSettings, type Vehicle, type VehicleStyle,
 } from '../types';
 import { fmtDate, projectLL, unprojectLL } from '../geo';
 import {
@@ -13,6 +13,7 @@ import { stageTileZooms, tileZoomAt } from './tiles';
 import { recordCanvas, supportedVideoFormats, videoFrameSize, type VideoFormat, type VideoSession } from './video';
 import { BASEMAPS, BASEMAP_ORDER, basemapOf, onBasemapUnavailable, resetBasemapAvailability } from '../mapTiles';
 import { planWindowTiles, preloadWindow } from './preload';
+import { VehicleFields } from './VehicleFields';
 import { audioEngine, MUSIC_TRACKS, type SfxKind } from './audio';
 import { t, useLang, useT } from '../i18n';
 
@@ -22,6 +23,8 @@ interface Props {
   settings: PlayerSettings;
   onSettingsChange: (next: PlayerSettings) => void;
   onUpdateEventCaption?: (date: string, text: string) => void;
+  /** Change one card of the rolling stock — the look lives here, the content in the editor. */
+  onUpdateVehicle?: (id: string, patch: Partial<Vehicle>) => void;
   onClose: () => void;
   onAutoAssignDates: () => void;
   onHelp: () => void;
@@ -160,15 +163,18 @@ function SelectRow({ label, value, options, onChange }: {
   );
 }
 
-function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }: {
+function SettingsDialog({ settings, formats, previewAspect, onChange, onClose, state, onUpdateVehicle }: {
   settings: PlayerSettings;
   formats: VideoFormat[];
   /** Preview dimensions, used to preview the 'Preview' frame shape. */
   previewAspect: { w: number; h: number };
   onChange: (next: PlayerSettings) => void;
   onClose: () => void;
+  state: AppState;
+  onUpdateVehicle?: (id: string, patch: Partial<Vehicle>) => void;
 }) {
   const t = useT();
+  const vehicleCards = Object.values(state.vehicles ?? {}).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
   const [tab, setTab] = useState<Tab>('design');
   const [previewing, setPreviewing] = useState<string | null>(null);
   const [speedDraft, setSpeedDraft] = useState<string | null>(null);
@@ -515,6 +521,25 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
                   <Slider id="d-veh-shadow" label={t('Shadow')} value={vehicleStyle.shadow} min={0} max={1} step={0.05}
                     format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setVehicleStyle({ shadow: v })} />
                 </div>
+                {vehicleCards.length > 0 && (
+                  <div className="mt-2 border-t border-[var(--border)] pt-2">
+                    <div className="mb-1 text-[10px] font-bold uppercase tracking-widest text-[var(--text-2)]">{t('Each card on its own')}</div>
+                    <p className="mb-1.5 text-[10px] leading-snug text-[var(--text-2)]">{t('The name, the photo and the lines are set in the editor; here you decide how each card is printed.')}</p>
+                    {vehicleCards.map((card) => (
+                      <details key={card.id} className="mb-1 rounded-md border border-[var(--border)] bg-[var(--panel)] px-2 py-1">
+                        <summary className="cursor-pointer text-[11px] font-semibold text-[var(--text)]">
+                          {card.name.trim() || t('Model')}
+                          <span className="ml-1 font-normal text-[var(--text-2)]">{card.date}</span>
+                          {!card.style && <span className="ml-1 text-[10px] font-normal text-[var(--text-2)]">· {t('general design')}</span>}
+                        </summary>
+                        <div className="pt-1">
+                          <VehicleFields title={t('This card')} value={card.style}
+                            onChange={(style) => onUpdateVehicle?.(card.id, { style })} />
+                        </div>
+                      </details>
+                    ))}
+                  </div>
+                )}
               </Section>
 
               <Section icon="🖼" title={t('Video frame')}>
@@ -702,7 +727,7 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
 
 /* ---------------- Player ---------------- */
 
-export default function Playback({ state, dark, settings, onSettingsChange, onUpdateEventCaption, onClose, onAutoAssignDates, onHelp }: Props) {
+export default function Playback({ state, dark, settings, onSettingsChange, onUpdateEventCaption, onUpdateVehicle, onClose, onAutoAssignDates, onHelp }: Props) {
   const t = useT();
   // Language, so the stage labels (built inside buildTimeline → t()) follow a switch.
   const lang = useLang();
@@ -1483,7 +1508,7 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       </div>
 
       {settingsOpen && (
-        <SettingsDialog settings={settings} formats={formats} previewAspect={canvasSize}
+        <SettingsDialog settings={settings} formats={formats} previewAspect={canvasSize} state={state} onUpdateVehicle={onUpdateVehicle}
           onChange={onSettingsChange} onClose={() => setSettingsOpen(false)} />
       )}
     </div>

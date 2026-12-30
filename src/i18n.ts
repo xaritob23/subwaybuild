@@ -694,6 +694,12 @@ const RU: Record<string, string> = {
   'Top right': 'Справа сверху',
   'Save as .metromap': 'Сохранить как .metromap',
   'Open a .metromap or .json project': 'Открыть проект .metromap или .json',
+  'Here you set what the card says; how it looks — size, colours, badges, position — is in the animation settings (Animation ▸ Design ▸ Rolling stock).': 'Здесь задаётся то, что написано на карточке; как она выглядит — размер, цвета, значки, положение — в настройках анимации (Анимация ▸ Дизайн ▸ Подвижной состав).',
+  'Each card on its own': 'Каждая карточка отдельно',
+  'The name, the photo and the lines are set in the editor; here you decide how each card is printed.': 'Название, фото и линии задаются в редакторе; здесь решается, как каждая карточка напечатана.',
+  'general design': 'общий дизайн',
+  'This card': 'Эта карточка',
+  'Rolling stock cards': 'Карточки подвижного состава',
 };
 
 /**
