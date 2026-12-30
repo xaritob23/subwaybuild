@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type {
-  AppState, ClosureSegment, Line, LineDrawStyle, MapEvent, NetworkClosure, Station, StationStop, WaypointNode,
+  AppState, ClosureSegment, Line, LineDrawStyle, MapEvent, NetworkClosure, Station, StationStop, Vehicle, WaypointNode,
 } from '../types';
 import {
   ALONG_DEFAULT_GAP, allLineNodes, countWaypointMoves, fmtDate, interchangeEffectiveDate, interchangeNaturalDate, LINE_DRAW_STYLES, lineEffectiveDate,
@@ -9,6 +9,8 @@ import {
 } from '../geo';
 import { ClosureDateFields, ClosurePickerSection, type ClosureDraft } from './ClosureEditor';
 import Collapsible from './Collapsible';
+import { VehicleFields } from './VehicleFields';
+import { photoBytes, readPhotoFile } from './photoFile';
 import { getLang, t, useT } from '../i18n';
 
 export interface PanelProps {
@@ -72,6 +74,9 @@ export interface PanelProps {
   onSaveClosureDraft: () => void;
   onCancelClosureDraft: () => void;
   onDeleteClosure: (id: string) => void;
+  onAddVehicle: () => void;
+  onUpdateVehicle: (id: string, patch: Partial<Vehicle>) => void;
+  onDeleteVehicle: (id: string) => void;
   onAddNote: () => void;
   onUpdateNote: (id: string, patch: { date?: string; text?: string }) => void;
   onDeleteNote: (id: string) => void;
@@ -563,6 +568,92 @@ export default function Panel(props: PanelProps) {
         </Collapsible>
         </div>
 
+        {/* Working rolling stock: a photo card per model, shown on its own date */}
+        <div className="border-b border-[var(--border)]">
+        <Collapsible title={t('🚋 Working rolling stock')} badge={Object.keys(state.vehicles ?? {}).length || undefined}>
+        <div className="px-3.5 pb-3">
+          <p className="mb-2 text-[10px] leading-snug text-[var(--text-2)]">{t('A card with a photo of a vehicle, its model name and the badges of the lines it runs on. It takes the stage on its own date, and the camera frames those lines.')}</p>
+          {(() => {
+            const vehicles = Object.values(state.vehicles ?? {}).sort((a, b) => (parseDate(a.date) ?? 0) - (parseDate(b.date) ?? 0));
+            const allLines = Object.values(state.lines);
+            return (
+              <>
+                {vehicles.length > 0 && (
+                  <div className="mb-2 space-y-1.5">
+                    {vehicles.map((v, idx) => {
+                      const label = v.name.trim() || `${t('Model')} #${idx + 1}`;
+                      const toggleLine = (lineId: string) => {
+                        const next = v.lineIds.includes(lineId) ? v.lineIds.filter((id) => id !== lineId) : [...v.lineIds, lineId];
+                        props.onUpdateVehicle(v.id, { lineIds: next });
+                      };
+                      return (
+                        <div key={v.id} className="space-y-1.5 rounded-md border border-[var(--border)] bg-[var(--panel-2)] p-2">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-[10px] font-semibold text-[var(--text-2)]">{label}</span>
+                            <input type="date" aria-label={`${label} date`} value={v.date}
+                              className="ml-auto rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-0.5 text-[11px] text-[var(--text)]"
+                              onChange={(e) => props.onUpdateVehicle(v.id, { date: e.target.value })} />
+                            <button type="button" aria-label={`${t('Remove')} ${label}`} onClick={() => props.onDeleteVehicle(v.id)}
+                              className="px-1 text-xs font-bold text-[var(--danger)]" title={t('Remove the rolling stock card')}>×</button>
+                          </div>
+                          <input type="text" aria-label={`${label} model`} placeholder={t('Model, e.g. МБ Brush')} className={inputCls} value={v.name}
+                            onChange={(e) => props.onUpdateVehicle(v.id, { name: e.target.value })} />
+                          <div className="flex items-center gap-2">
+                            <label className="cursor-pointer rounded border border-[var(--border)] bg-[var(--panel)] px-2 py-1 text-[10px] font-semibold text-[var(--text)] hover:bg-[var(--panel-2)]">
+                              {v.photo ? t('Replace photo') : t('+ Photo')}
+                              <input type="file" accept="image/*" className="hidden" aria-label={`${label} ${t('photo')}`}
+                                onChange={(e) => {
+                                  const file = e.target.files?.[0];
+                                  e.target.value = '';
+                                  if (!file) return;
+                                  void readPhotoFile(file).then((dataUrl) => {
+                                    if (dataUrl) props.onUpdateVehicle(v.id, { photo: dataUrl });
+                                  });
+                                }} />
+                            </label>
+                            {v.photo && (
+                              <>
+                                <img src={v.photo} alt="" className="h-9 w-14 flex-shrink-0 rounded object-cover" />
+                                <span className="text-[10px] text-[var(--text-2)]">{Math.round(photoBytes(v.photo) / 1024)} KB</span>
+                                <button type="button" onClick={() => props.onUpdateVehicle(v.id, { photo: undefined })}
+                                  className="ml-auto text-[10px] font-semibold text-[var(--danger)]">{t('Remove photo')}</button>
+                              </>
+                            )}
+                          </div>
+                          <input type="text" aria-label={`${label} ${t('second line')}`} placeholder={t('Second line: years in service, depot…')} className={inputCls} value={v.detail ?? ''}
+                            onChange={(e) => props.onUpdateVehicle(v.id, { detail: e.target.value })} />
+                          <div>
+                            <div className="mb-1 text-[10px] font-semibold text-[var(--text-2)]">{t('Works on the lines')}</div>
+                            {allLines.length === 0 && <div className="text-[10px] text-[var(--text-2)]">{t('No lines yet')}</div>}
+                            <div className="flex flex-wrap gap-1">
+                              {allLines.map((line) => {
+                                const on = v.lineIds.includes(line.id);
+                                return (
+                                  <button key={line.id} type="button" onClick={() => toggleLine(line.id)}
+                                    aria-pressed={on}
+                                    className={'flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ' +
+                                      (on ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-2)]')}>
+                                    <span className="h-2 w-2 rounded-full" style={{ background: line.bg }} />
+                                    {line.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                          <VehicleFields value={v.style} onChange={(style) => props.onUpdateVehicle(v.id, { style })} />
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                <button type="button" onClick={props.onAddVehicle} className={btnCls + ' w-full text-left'}>{t('+ Add rolling stock')}</button>
+              </>
+            );
+          })()}
+        </div>
+        </Collapsible>
+        </div>
+
         {/* Event captions: optional text displayed at the bottom of the screen during an event */}
         <div className="border-b border-[var(--border)]">
           <Collapsible
@@ -1033,8 +1124,8 @@ export default function Panel(props: PanelProps) {
           title={events.length ? t('Play or record the development animation') : t('Add stations first')}>
           🎬 Animate {events.length > 0 ? `(${events.length})` : ''}
         </button>
-        <button onClick={props.onSave} className={btnCls} title={t('Save to JSON')}>💾</button>
-        <button onClick={props.onLoad} className={btnCls} title={t('Load JSON')}>📂</button>
+        <button onClick={props.onSave} className={btnCls} title={t('Save as .metromap')}>💾</button>
+        <button onClick={props.onLoad} className={btnCls} title={t('Open a .metromap or .json project')}>📂</button>
         <button onClick={props.onClearAll} className={btnCls} title={t('Clear everything')}>🗑️</button>
       </div>
     </div>

@@ -1,0 +1,110 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { AppState, Line, LineNode, Station, Vehicle } from '../src/types';
+import { DEFAULT_DESIGN_SETTINGS, DEFAULT_VEHICLE_STYLE } from '../src/types';
+import { deriveEvents } from '../src/geo';
+import { buildTimeline, evaluateTimeline } from '../src/playback/timeline';
+import { cleanVehicleStyle, resolveVehicleStyle } from '../src/playerSettings';
+
+const W = 960;
+const H = 600;
+
+const station = (id: string, lat: number, lng: number, date = '1950-01-01'): Station =>
+  ({ id, name: id, latlng: [lat, lng], openDate: date } as Station);
+const stop = (id: string): LineNode => ({ type: 'station', id });
+const line = (id: string, ids: string[], bg = '#e53935', open = '1950-01-01'): Line =>
+  ({ id, label: id.replace('L', ''), title: `Line ${id}`, bg, fg: '#ffffff', openDate: open, circular: false, smooth: true, nodes: ids.map(stop) } as Line);
+
+const A = station('A', 55.700, 37.500);
+const B = station('B', 55.700, 37.560);
+const C = station('C', 55.720, 37.600);
+const D = station('D', 55.740, 37.560);
+const E = station('E', 55.740, 37.680);
+
+const baseState = (vehicles: Record<string, Vehicle> = {}, extra: Partial<AppState> = {}): AppState => ({
+  stations: { A, B, C, D, E },
+  lines: { L1: line('L1', ['A', 'B', 'C']), L2: line('L2', ['B', 'D', 'E'], '#1e88e5') },
+  transfers: {}, closures: {}, notes: {}, vehicles, captions: {}, ...extra,
+} as AppState);
+
+const vehicle = (over: Partial<Vehicle> = {}): Vehicle => ({
+  id: 'v1', name: 'МБ Brush', date: '1970-01-01', lineIds: ['L1'], ...over,
+});
+
+test('a vehicle becomes an event on its own date, tied to the lines it runs on', () => {
+  const state = baseState({ v1: vehicle({ lineIds: ['L1', 'L2'], detail: '1930–1953' }) });
+  const ev = deriveEvents(state).filter((e) => e.kind === 'vehicle');
+  assert.equal(ev.length, 1, 'one card, one event');
+  assert.equal(ev[0].date, '1970-01-01');
+  assert.equal(ev[0].vehicleId, 'v1');
+  assert.equal(ev[0].title, 'МБ Brush', 'the model name is the title');
+  assert.ok((ev[0].focusPoints ?? []).length > 4, 'the camera has the lines to frame');
+  assert.ok(ev[0].detail.length > 0, 'and a second line of text');
+});
+
+test('a date with only a vehicle takes a stage of its own, with no track to grow', () => {
+  const state = baseState({ v1: vehicle() });
+  const tl = buildTimeline(state, W, H, { follow: true });
+  const beat = tl.beats.find((b) => b.date === '1970-01-01');
+  assert.ok(beat, 'the vehicle has a stage');
+  assert.equal(beat.kind, 'vehicle');
+  assert.equal(beat.events.filter((e) => e.kind === 'vehicle').length, 1);
+  assert.equal(beat.growth, null, 'a card grows no track');
+  assert.ok(beat.actionMs > 0, 'but it does take time on screen');
+});
+
+test('a card on the same date as an opening is played with it, not after it', () => {
+  const X = station('X', 55.700, 37.620, '1970-01-01');
+  const state = baseState({ v1: vehicle() }, {
+    stations: { A, B, X, C, D, E },
+    lines: { L1: line('L1', ['A', 'B', 'X', 'C']), L2: line('L2', ['B', 'D', 'E'], '#1e88e5') },
+  } as Partial<AppState>);
+  const tl = buildTimeline(state, W, H, { follow: true });
+  const beats = tl.beats.filter((b) => b.date === '1970-01-01');
+  assert.equal(beats.length, 1, 'one date, one stage');
+  assert.ok(beats[0].events.some((e) => e.kind === 'vehicle'), 'the card is on that stage');
+  assert.ok(beats[0].events.some((e) => e.kind === 'station'), 'together with the opening');
+  const sample = evaluateTimeline(tl, beats[0].holdStartMs + beats[0].actionMs * 0.5, W, H);
+  assert.ok(sample.view.zoom >= tl.overview.zoom, 'the camera works on that stage as usual');
+});
+
+test('the card look is the general design with the card overrides on top', () => {
+  const own = resolveVehicleStyle(DEFAULT_VEHICLE_STYLE, { nameColor: '#ffd54f', nameScale: 1.4 });
+  assert.equal(own.nameColor, '#ffd54f', 'the model prints in its own colour');
+  assert.equal(own.nameScale, 1.4);
+  assert.equal(own.width, DEFAULT_VEHICLE_STYLE.width, 'everything else is the general design');
+});
+
+test('a stored card look is clamped field by field, and nonsense falls back', () => {
+  const cleaned = cleanVehicleStyle({ nameColor: 'not-a-colour', nameScale: 99, anchor: 'top-right', badges: 'weird', width: -3 });
+  assert.equal(cleaned.nameColor, DEFAULT_VEHICLE_STYLE.nameColor, 'a bad colour is replaced');
+  assert.equal(cleaned.nameScale, 2.5, 'a size is clamped to its range');
+  assert.equal(cleaned.anchor, 'top-right', 'a good value is kept');
+  assert.equal(cleaned.badges, DEFAULT_VEHICLE_STYLE.badges);
+  assert.equal(cleaned.width, 0.08, 'and so is a width');
+});
+
+test('a note takes the stage with the map dimmed, and keeps the interface crisp', () => {
+  const state = baseState({}, {
+    notes: { n1: { id: 'n1', date: '1970-01-01', text: 'Трамвай выходит на маршрут' } },
+  } as Partial<AppState>);
+  const tl = buildTimeline(state, W, H, { follow: true });
+  const beat = tl.beats.find((b) => b.date === '1970-01-01');
+  assert.ok(beat, 'the note has a stage');
+  assert.equal(beat.kind, 'note');
+  assert.equal(beat.events[0].title, 'Трамвай выходит на маршрут');
+  assert.equal(DEFAULT_DESIGN_SETTINGS.noteStyle, 'card', 'a note covers the frame by default');
+  assert.ok(DEFAULT_DESIGN_SETTINGS.noteDim > 0, 'and dims the map behind it');
+});
+
+test('the clip opens without a dead second, and a note at the start opens it faster', () => {
+  const state = baseState({}, {
+    notes: { n1: { id: 'n1', date: '1950-01-01', text: 'Открытие' } },
+  } as Partial<AppState>);
+  const tl = buildTimeline(state, W, H, { follow: true });
+  assert.ok(tl.beats[0].holdStartMs <= 700, `the first stage starts after ${Math.round(tl.beats[0].holdStartMs)} ms`);
+  assert.ok(tl.introHoldMs < 400, 'the opening still frame is short');
+  // With a note on the first date the camera does not need to travel, so the opening flight is short.
+  const plain = buildTimeline(baseState(), W, H, { follow: true });
+  assert.ok(tl.introFlyMs < plain.introFlyMs, 'a note at the start skips the long opening flight');
+});

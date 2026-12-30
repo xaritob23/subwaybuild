@@ -1,13 +1,13 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  DEFAULT_DESIGN_SETTINGS, type AppState, type Corner, type DesignSettings, type PlayerSettings,
+  DEFAULT_DESIGN_SETTINGS, DEFAULT_VEHICLE_STYLE, type AppState, type Corner, type DesignSettings, type PlayerSettings, type VehicleStyle,
 } from '../types';
 import { fmtDate, projectLL, unprojectLL } from '../geo';
 import {
   clampEventDuration, EVENT_DURATION_MAX, EVENT_DURATION_MIN, normalizeEventDurations,
   normalizeTrackGrowthSpeed, TRACK_GROWTH_SPEED_MAX, TRACK_GROWTH_SPEED_MIN,
 } from '../playerSettings';
-import { drawScene } from './render';
+import { drawScene, preloadVehicleImages } from './render';
 import { buildTimeline, evaluateTimeline, remapTimelineTime, type BuiltTimeline, type TimelineBeat, type View } from './timeline';
 import { stageTileZooms, tileZoomAt } from './tiles';
 import { recordCanvas, supportedVideoFormats, videoFrameSize, type VideoFormat, type VideoSession } from './video';
@@ -29,13 +29,13 @@ interface Props {
 
 const KIND_ICON: Record<TimelineBeat['kind'], string> = {
   station: '🚉', line: '🚇', transfer: '⇄', rename: '🏷️', relocate: '📍',
-  wpmove: '🛠️', close: '🚧', reopen: '🔓', note: '📝', multi: '✨',
+  wpmove: '🛠️', close: '🚧', reopen: '🔓', note: '📝', vehicle: '🚋', multi: '✨',
 };
 
 /** Which sound effect plays when a stage becomes active. */
 const SFX_FOR: Record<TimelineBeat['kind'], SfxKind | null> = {
   station: 'open', line: 'open', transfer: 'transfer', rename: 'rename', relocate: 'relocate',
-  wpmove: 'align', close: 'close', reopen: 'reopen', note: 'note', multi: 'open',
+  wpmove: 'align', close: 'close', reopen: 'reopen', note: 'note', vehicle: 'open', multi: 'open',
 };
 
 const SPEED_PRESETS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5];
@@ -238,6 +238,8 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
   ];
   const design = settings.design ?? DEFAULT_DESIGN_SETTINGS;
   const setDesign = (patch: Partial<DesignSettings>) => set({ design: { ...design, ...patch } });
+  const vehicleStyle: VehicleStyle = design.vehicle ?? DEFAULT_VEHICLE_STYLE;
+  const setVehicleStyle = (patch: Partial<VehicleStyle>) => setDesign({ vehicle: { ...vehicleStyle, ...patch } });
   const size = videoFrameSize(settings.videoQuality, settings.videoAspect, previewAspect.w, previewAspect.h);
 
   return (
@@ -444,6 +446,75 @@ function SettingsDialog({ settings, formats, previewAspect, onChange, onClose }:
                       onChange={(v) => setDesign({ scaleUnits: v as DesignSettings['scaleUnits'] })} />
                   </>
                 )}
+              </Section>
+
+              <Section icon="📝" title={t('Notes')}>
+                <SelectRow label={t('How a note is shown')} value={design.noteStyle}
+                  options={[{ value: 'card', label: t('Full screen, map dimmed') }, { value: 'caption', label: t('Caption') }]}
+                  onChange={(v) => setDesign({ noteStyle: v as DesignSettings['noteStyle'] })} />
+                <p className="text-[10px] leading-snug text-[var(--text-2)]">{t('A full-screen note takes the stage on its date: the map dims and the text is read on its own. Notes at the very start of the clip are shown this way.')}</p>
+                {design.noteStyle === 'card' && (
+                  <>
+                    <Slider id="d-note-dim" label={t('Background dimming')} value={design.noteDim} min={0} max={0.9} step={0.05}
+                      format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setDesign({ noteDim: v })} />
+                    <Slider id="d-note-scale" label={t('Text size')} value={design.noteScale} min={0.5} max={2} step={0.05}
+                      format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setDesign({ noteScale: v })} />
+                  </>
+                )}
+              </Section>
+
+              <Section icon="🚋" title={t('Rolling stock')}>
+                <p className="text-[10px] leading-snug text-[var(--text-2)]">{t('Photo cards shown on a vehicle\'s own date: the model name, its own colour and the badges of the lines it works on. The cards themselves are added in the editor (Working rolling stock).')}</p>
+                <SelectRow label={t('Position')} value={vehicleStyle.anchor}
+                  options={[
+                    { value: 'bottom-left', label: t('Bottom left') }, { value: 'bottom-right', label: t('Bottom right') },
+                    { value: 'top-left', label: t('Top left') }, { value: 'top-right', label: t('Top right') },
+                  ]}
+                  onChange={(v) => setVehicleStyle({ anchor: v as Corner })} />
+                <Slider id="d-veh-w" label={t('Card width')} value={vehicleStyle.width} min={0.1} max={0.5} step={0.01}
+                  format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setVehicleStyle({ width: v })} />
+                <Slider id="d-veh-aspect" label={t('Card height')} value={vehicleStyle.aspect} min={0.35} max={1.2} step={0.02}
+                  format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setVehicleStyle({ aspect: v })} />
+                <Slider id="d-veh-radius" label={t('Corner radius')} value={vehicleStyle.radius} min={0} max={48} step={1}
+                  format={(v) => `${Math.round(v)} px`} onChange={(v) => setVehicleStyle({ radius: v })} />
+                <Slider id="d-veh-gap" label={t('Space between cards')} value={vehicleStyle.gap} min={0} max={48} step={1}
+                  format={(v) => `${Math.round(v)} px`} onChange={(v) => setVehicleStyle({ gap: v })} />
+                <Slider id="d-veh-cards" label={t('Cards at once')} value={vehicleStyle.maxCards} min={1} max={6} step={1}
+                  format={(v) => String(Math.round(v))} onChange={(v) => setVehicleStyle({ maxCards: Math.round(v) })} />
+                <Slider id="d-veh-entrance" label={t('Entrance')} value={vehicleStyle.entrance} min={0} max={0.3} step={0.01}
+                  format={(v) => (v <= 0.005 ? t('fade only') : `${Math.round(v * 100)}%`)} onChange={(v) => setVehicleStyle({ entrance: v })} />
+                <div className="mt-2 border-t border-[var(--border)] pt-2 text-[10px] font-bold uppercase tracking-widest text-[var(--text-2)]">{t('Model name')}</div>
+                <label className="flex items-center justify-between gap-3 py-1.5 text-xs font-semibold text-[var(--text)]">{t('Name colour')}<input type="color" aria-label={t('Name colour')} value={vehicleStyle.nameColor}
+                  onChange={(e) => setVehicleStyle({ nameColor: e.target.value })}
+                  className="h-7 w-12 cursor-pointer rounded border border-[var(--border)]" /></label>
+                <Slider id="d-veh-name" label={t('Name size')} value={vehicleStyle.nameScale} min={0.5} max={2} step={0.05}
+                  format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setVehicleStyle({ nameScale: v })} />
+                <Toggle label={t('Upper case name')} checked={vehicleStyle.nameUppercase} onChange={(v) => setVehicleStyle({ nameUppercase: v })} />
+                <div className="mt-2 border-t border-[var(--border)] pt-2 text-[10px] font-bold uppercase tracking-widest text-[var(--text-2)]">{t('Second line')}</div>
+                <Toggle label={t('Show the second line')} hint={t('Years in service, depot, notes')} checked={vehicleStyle.showDetail} onChange={(v) => setVehicleStyle({ showDetail: v })} />
+                {vehicleStyle.showDetail && (
+                  <>
+                    <label className="flex items-center justify-between gap-3 py-1.5 text-xs font-semibold text-[var(--text)]">{t('Colour')}<input type="color" aria-label={t('Second line colour')} value={vehicleStyle.detailColor}
+                      onChange={(e) => setVehicleStyle({ detailColor: e.target.value })}
+                      className="h-7 w-12 cursor-pointer rounded border border-[var(--border)]" /></label>
+                    <Slider id="d-veh-detail" label={t('Size')} value={vehicleStyle.detailScale} min={0.5} max={2} step={0.05}
+                      format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setVehicleStyle({ detailScale: v })} />
+                  </>
+                )}
+                <div className="mt-2 border-t border-[var(--border)] pt-2 text-[10px] font-bold uppercase tracking-widest text-[var(--text-2)]">{t('Line badges')}</div>
+                <SelectRow label={t('Badges')} value={vehicleStyle.badges}
+                  options={[{ value: 'filled', label: t('Filled') }, { value: 'outline', label: t('Outline') }, { value: 'none', label: t('Hidden') }]}
+                  onChange={(v) => setVehicleStyle({ badges: v as VehicleStyle['badges'] })} />
+                {vehicleStyle.badges !== 'none' && (
+                  <Slider id="d-veh-badge" label={t('Badge size')} value={vehicleStyle.badgeScale} min={0.5} max={2} step={0.05}
+                    format={(v) => `${v.toFixed(2)}×`} onChange={(v) => setVehicleStyle({ badgeScale: v })} />
+                )}
+                <div className="mt-2 border-t border-[var(--border)] pt-2">
+                  <Slider id="d-veh-scrim" label={t('Darkening under the text')} value={vehicleStyle.scrim} min={0} max={1} step={0.02}
+                    format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setVehicleStyle({ scrim: v })} />
+                  <Slider id="d-veh-shadow" label={t('Shadow')} value={vehicleStyle.shadow} min={0} max={1} step={0.05}
+                    format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => setVehicleStyle({ shadow: v })} />
+                </div>
               </Section>
 
               <Section icon="🖼" title={t('Video frame')}>
@@ -1064,6 +1135,10 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
   const snapshotPng = async () => {
     // PNG is rendered at the video resolution too, so a still frame can be used as a thumbnail.
     const exp = ensureExportCanvas(exportSize.w, exportSize.h);
+    // A card whose photo has not been decoded yet would print without its picture.
+    if (Object.keys(state.vehicles ?? {}).length) {
+      try { await preloadVehicleImages(state); } catch { /* draw the plate instead */ }
+    }
     if (settings.showMapBg && basemapOf(settings.design.basemap).url) {
       // Give the tiles of this exact frame a moment to decode, so the still is sharp.
       setPrepLabel('🗺 Map tiles…');
@@ -1138,6 +1213,15 @@ export default function Playback({ state, dark, settings, onSettingsChange, onUp
       } catch { /* a slow tile service must never block a recording */ }
       window.clearTimeout(stopAt);
       if (preloadAbortRef.current === ac) preloadAbortRef.current = null;
+      setPrepLabel(null);
+      setPreparing(false);
+    }
+
+    // Photos of the rolling stock: decoded before the recorder rolls, so no card misses its picture.
+    if (Object.keys(state.vehicles ?? {}).length) {
+      setPreparing(true);
+      setPrepLabel(`🚋 ${t('Rolling stock photos')}`);
+      try { await preloadVehicleImages(state); } catch { /* a broken photo must not block a recording */ }
       setPrepLabel(null);
       setPreparing(false);
     }

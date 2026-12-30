@@ -5,7 +5,7 @@ import {
 } from './types';
 import type {
   AppState, ClosureContinuation, ClosureSegment, LatLng, Line, LineNode, LineRename, MapEvent,
-  NetworkClosure, RetiredBranch, Station, StationMove, StationStop, TimelineNote, Transfer, WPEvent,
+  NetworkClosure, RetiredBranch, Station, StationMove, StationStop, TimelineNote, Transfer, Vehicle, WPEvent,
 } from './types';
 import {
   allLineNodes, findPermanentClosedEndsAt, isOpenEndId, permanentClosuresForStation, retireClosedBranch,
@@ -29,7 +29,8 @@ import {
   AUTOSAVE_ID, autosaveScene, listScenes, putScene, readScene,
   autosavedScene, deleteScene, clearScenes, type SceneSummary,
 } from './scenes';
-import { normalizeEventDurations, normalizeTrackGrowthSpeed } from './playerSettings';
+import { cleanVehicleStyle, normalizeEventDurations, normalizeTrackGrowthSpeed } from './playerSettings';
+import { metromapFileName, packMetromap, parseProjectFile } from './projectFile';
 import { BASEMAP_ORDER, BASEMAPS, onBasemapUnavailable, resetBasemapAvailability, resolveBasemapId } from './mapTiles';
 
 const today = () => new Date().toISOString().slice(0, 10);
@@ -123,6 +124,10 @@ export function cleanDesign(raw: unknown): DesignSettings {
     frameColor: color(r.frameColor, d.frameColor),
     framePadding: num(r.framePadding, 0, 14, d.framePadding),
     frameRadius: num(r.frameRadius, 0, 48, d.frameRadius),
+    noteStyle: oneOf(r.noteStyle, ['card', 'caption'] as const, d.noteStyle),
+    noteDim: num(r.noteDim, 0, 0.9, d.noteDim),
+    noteScale: num(r.noteScale, 0.4, 2, d.noteScale),
+    vehicle: cleanVehicleStyle(r.vehicle),
   };
 }
 
@@ -270,7 +275,15 @@ function buildDemoState(): AppState {
   const notes: Record<string, TimelineNote> = {
     note_demo_1955: { id: 'note_demo_1955', date: '1955-01-01', text: 'Mid-century network overview' },
   };
-  return { stations, lines, transfers, closures, notes };
+  // Working rolling stock: the train that opened Line 1, and a later one that runs on two lines.
+  const vehicles: Record<string, Vehicle> = {
+    vh_demo_a: {
+      id: 'vh_demo_a', name: 'А (A)', date: '1935-05-15', lineIds: ['L1'],
+      detail: '1935–1951 · depot 1', style: { nameColor: '#ffd54f' },
+    },
+    vh_demo_g: { id: 'vh_demo_g', name: 'Г (G)', date: '1950-01-01', lineIds: ['L1', 'L5'], detail: '1947–1965 · ring line' },
+  };
+  return { stations, lines, transfers, closures, notes, vehicles };
 }
 
 export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' } = {}) {
@@ -284,7 +297,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
   });
   // Subscribed to the language: a switch re-renders the whole editor.
   useT();
-  const [state, setState] = useState<AppState>({ stations: {}, lines: {}, transfers: {}, closures: {}, notes: {}, captions: {} });
+  const [state, setState] = useState<AppState>({ stations: {}, lines: {}, transfers: {}, closures: {}, notes: {}, vehicles: {}, captions: {} });
   const [activeLineId, setActiveLineId] = useState<string | null>(null);
   const [selectedStationId, setSelectedStationId] = useState<string | null>(null);
   const [selectedWaypointId, setSelectedWaypointId] = useState<string | null>(null);
@@ -548,7 +561,13 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
         const segments = cl.segments.filter((s) => s.lineId !== id && stations[s.fromStationId] && stations[s.toStationId]);
         if (stationIds.length || segments.length) closures[cl.id] = { ...cl, stationIds, segments };
       });
-      return { stations, lines, transfers, closures, notes: p.notes ?? {}, captions: p.captions ?? {} };
+      // A rolling-stock card only lists lines that still exist.
+      const vehicles: Record<string, Vehicle> = {};
+      Object.values(p.vehicles ?? {}).forEach((v) => {
+        const lineIds = v.lineIds.filter((lid) => Boolean(lines[lid]));
+        vehicles[v.id] = lineIds.length === v.lineIds.length ? v : { ...v, lineIds };
+      });
+      return { stations, lines, transfers, closures, notes: p.notes ?? {}, vehicles, captions: p.captions ?? {} };
     });
     if (activeLineId === id) setActiveLineId(null);
     setSelectedWaypointId(null);
@@ -847,7 +866,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
         const segments = cl.segments.filter((s) => s.fromStationId !== id && s.toStationId !== id);
         if (stationIds.length || segments.length) closures[cl.id] = { ...cl, stationIds, segments };
       });
-      return { stations, lines, transfers, closures, notes: p.notes ?? {}, captions: p.captions ?? {} };
+      return { stations, lines, transfers, closures, notes: p.notes ?? {}, vehicles: p.vehicles ?? {}, captions: p.captions ?? {} };
     });
     if (selectedStationId === id) setSelectedStationId(null);
     showToast(t('Station deleted'));
@@ -1205,6 +1224,34 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     });
     showToast(t('Note removed'));
   };
+  /** A new card of the working rolling stock, dated on the editor's timeline. */
+  const addVehicle = () => {
+    const id = genId();
+    const date = editorDate || today();
+    const lineIds = activeLineId && state.lines[activeLineId] ? [activeLineId] : [];
+    setState((p) => ({ ...p, vehicles: { ...(p.vehicles ?? {}), [id]: { id, name: '', date, lineIds } } }));
+    showToast(t('Rolling stock added — pick a photo and a model name'));
+  };
+  const updateVehicle = (id: string, patch: Partial<Vehicle>) => {
+    setState((p) => {
+      const vehicle = p.vehicles?.[id];
+      if (!vehicle) return p;
+      const next: Vehicle = { ...vehicle, ...patch };
+      // An empty photo/detail/style is a removal, not an empty string in the file.
+      if (!next.photo) delete next.photo;
+      if (!next.detail?.trim()) delete next.detail;
+      if (next.style && !Object.keys(next.style).length) delete next.style;
+      return { ...p, vehicles: { ...(p.vehicles ?? {}), [id]: next } };
+    });
+  };
+  const deleteVehicle = (id: string) => {
+    setState((p) => {
+      const vehicles = { ...(p.vehicles ?? {}) };
+      delete vehicles[id];
+      return { ...p, vehicles };
+    });
+    showToast(t('Rolling stock removed'));
+  };
   const updateEventCaption = (date: string, text: string) => {
     if (!date) return;
     setState((p) => {
@@ -1268,19 +1315,22 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
 
   /** Everything a project file holds: the map, the animation settings and the view state. */
   const projectPayload = () => ({
-    version: 33,
+    version: 34,
     savedAt: new Date().toISOString(),
-    stations: state.stations, lines: state.lines, transfers: state.transfers ?? {}, closures: state.closures ?? {}, notes: state.notes ?? {}, captions: state.captions ?? {},
+    stations: state.stations, lines: state.lines, transfers: state.transfers ?? {}, closures: state.closures ?? {},
+    notes: state.notes ?? {}, vehicles: state.vehicles ?? {}, captions: state.captions ?? {},
     playerSettings: settings,
     settings: { dark, tilesKey: settings.design.basemap, editorDate, recordMoves },
   });
 
+  /** Save the project as a `.metromap` file: photos and music travel as raw bytes, not base64. */
   const saveToFile = () => {
-    const blob = new Blob([JSON.stringify(projectPayload(), null, 2)], { type: 'application/json' });
+    const bytes = packMetromap(projectPayload());
+    const blob = new Blob([bytes as unknown as BlobPart], { type: 'application/x-metromap' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'metro-timeline-' + Date.now() + '.json';
+    a.download = metromapFileName();
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 2000);
     showToast(t('Saved'));
@@ -1537,6 +1587,22 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
           notes[id] = { id, date: n.date, text: n.text };
         });
 
+        // 6. Working rolling stock (photo cards)
+        const vehicles: Record<string, Vehicle> = {};
+        const rawVehicles: Record<string, unknown>[] = Array.isArray(data.vehicles)
+          ? data.vehicles
+          : Object.values((data.vehicles ?? {}) as Record<string, Record<string, unknown>>);
+        rawVehicles.forEach((v) => {
+          if (!v || typeof v.date !== 'string' || parseDate(v.date) === null) return;
+          const name = typeof v.name === 'string' ? v.name.trim() : '';
+          const id = typeof v.id === 'string' && v.id ? v.id : genId();
+          const lineIds = (Array.isArray(v.lineIds) ? v.lineIds : []).filter((lid): lid is string => typeof lid === 'string' && Boolean(lines[lid]));
+          const photo = typeof v.photo === 'string' && v.photo.startsWith('data:image/') ? v.photo : undefined;
+          const detail = typeof v.detail === 'string' && v.detail.trim() ? v.detail.trim() : undefined;
+          const style = v.style && typeof v.style === 'object' ? cleanVehicleStyle(v.style) : undefined;
+          vehicles[id] = { id, name, date: v.date, lineIds, ...(photo ? { photo } : {}), ...(detail ? { detail } : {}), ...(style ? { style } : {}) };
+        });
+
         const captions: Record<string, string> = {};
         if (data.captions && typeof data.captions === 'object' && !Array.isArray(data.captions)) {
           Object.entries(data.captions as Record<string, unknown>).forEach(([date, text]) => {
@@ -1544,7 +1610,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
           });
         }
 
-        setState({ stations, lines, transfers, closures, notes, captions });
+        setState({ stations, lines, transfers, closures, notes, vehicles, captions });
         setActiveLineId(null);
         setSelectedStationId(null);
         setSelectedWaypointId(null);
@@ -1579,13 +1645,20 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     if (!file) return;
     const reader = new FileReader();
     reader.onerror = () => showToast(t('Could not read file'));
-    reader.onload = (ev) => { applyProjectData(String(ev.target?.result), file.name); };
-    reader.readAsText(file);
+    reader.onload = (ev) => {
+      try {
+        const buffer = ev.target?.result as ArrayBuffer;
+        applyProjectData(parseProjectFile(new Uint8Array(buffer)), file.name);
+      } catch (err) {
+        showToast(t('Load failed') + ': ' + (err instanceof Error ? err.message : 'unknown error'));
+      }
+    };
+    reader.readAsArrayBuffer(file);
     e.target.value = '';
   };
 
   const resetScene = () => {
-    setState({ stations: {}, lines: {}, transfers: {}, closures: {}, notes: {}, captions: {} });
+    setState({ stations: {}, lines: {}, transfers: {}, closures: {}, notes: {}, vehicles: {}, captions: {} });
     setActiveLineId(null);
     setSelectedStationId(null);
     setSelectedWaypointId(null);
@@ -1613,49 +1686,44 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     const asked = window.prompt(t('Scene name'), suggested);
     if (asked === null) return;
     const name = asked.trim() || suggested;
-    const data = JSON.stringify(projectPayload());
+    const data = packMetromap(projectPayload());
     // Saving under an existing name replaces that scene instead of piling up copies.
     const same = scenes.find((sc) => sc.name === name);
     const id = same?.id ?? `s${Date.now()}`;
-    const summary = putScene(id, data, name);
-    if (summary) lastSaveRef.current = { id, name };
-    setScenes(listScenes());
-    showToast(summary ? t('Scene “{name}” saved', { name }) : t('Could not save the scene — browser storage is full'));
+    void putScene(id, data, name).then((summary) => {
+      if (summary) lastSaveRef.current = { id, name };
+      setScenes(listScenes());
+      showToast(summary ? t('Scene “{name}” saved', { name }) : t('Could not save the scene — browser storage is full'));
+    });
   };
 
   /** `J`: save straight away — into the last scene used, or into the autosave slot. */
   const quickSave = () => {
-    const data = JSON.stringify(projectPayload());
+    const data = packMetromap(projectPayload());
     const last = lastSaveRef.current;
+    const report = (ok: boolean) => showToast(ok ? t('Saved') : t('Could not save the scene — browser storage is full'));
     if (last) {
-      const summary = putScene(last.id, data, last.name);
-      setScenes(listScenes());
-      showToast(summary ? t('Saved') : t('Could not save the scene — browser storage is full'));
+      void putScene(last.id, data, last.name).then((summary) => { setScenes(listScenes()); report(Boolean(summary)); });
       return;
     }
-    try {
-      autosaveScene(data);
-      showToast(t('Saved'));
-    } catch {
-      showToast(t('Could not save the scene — browser storage is full'));
-    }
+    void autosaveScene(data).then((summary) => report(Boolean(summary)));
   };
 
   const openScene = (id: string) => {
-    const data = readScene(id);
     setScenePicker(false);
-    if (!data) { showToast(t('That scene is gone')); return; }
-    applyProjectData(data, id === AUTOSAVE_ID ? 'autosave' : 'scene');
+    void readScene(id).then((data) => {
+      if (!data) { showToast(t('That scene is gone')); return; }
+      applyProjectData(parseProjectFile(data), id === AUTOSAVE_ID ? 'autosave' : 'scene');
+    });
   };
 
   const removeScene = (id: string) => {
-    deleteScene(id);
-    setScenes(listScenes());
+    void deleteScene(id).then(() => setScenes(listScenes()));
   };
 
   const exitApp = () => {
     if (appSettings.autosave) {
-      try { autosaveScene(JSON.stringify(projectPayload())); } catch { /* ignore */ }
+      void autosaveScene(packMetromap(projectPayload()));
     }
     // Inside the Electron shell the window really closes the application.
     const bridge = desktopBridge();
@@ -1679,7 +1747,9 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     // A song inside the project makes the payload megabytes wide, so the write is debounced
     // a little longer — the editor must not stutter every second while a track is loaded.
     const timer = window.setTimeout(() => {
-      try { autosaveScene(JSON.stringify(projectPayload())); } catch { /* quota */ }
+      // The project is packed into the `.metromap` container first: photos keep their bytes, so a
+      // map with the rolling stock still fits the browser store.
+      try { void autosaveScene(packMetromap(projectPayload())); } catch { /* quota */ }
     }, 2200);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1691,8 +1761,9 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
     if (restoredRef.current) return;
     restoredRef.current = true;
     if (!appSettings.restoreLast) return;
-    const data = readScene(AUTOSAVE_ID);
-    if (data) applyProjectData(data, 'autosave');
+    void readScene(AUTOSAVE_ID).then((data) => {
+      if (data) applyProjectData(parseProjectFile(data), 'autosave');
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1857,6 +1928,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
         onUpdateEventCaption={updateEventCaption}
         onUpdateWaypointEventDate={updateWaypointEventDate} onDeleteWaypointEvent={deleteWaypointEvent} onDeleteWaypoint={deleteWaypoint}
         onLoadDemo={loadDemo} onHelp={() => openTutorial(0)}
+        onAddVehicle={addVehicle} onUpdateVehicle={updateVehicle} onDeleteVehicle={deleteVehicle}
         onSave={saveToFile} onLoad={loadFromFile} onAnimate={() => setShowPlayback(true)} onClearAll={clearAll}
       />
       </div>
@@ -1900,7 +1972,7 @@ export default function App({ variant = 'web' }: { variant?: 'web' | 'desktop' }
 
       <Tutorial open={tutorialOpen} initialStep={tutorialStep} onClose={() => setTutorialOpen(false)} />
 
-      <input ref={fileRef} type="file" accept=".json" className="hidden" onChange={handleFileLoad} />
+      <input ref={fileRef} type="file" accept=".metromap,.json" className="hidden" onChange={handleFileLoad} />
     </div>
   );
 }

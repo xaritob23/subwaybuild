@@ -1,5 +1,6 @@
 import type { AppState, Corner, DesignFont, DesignSettings, LatLng, Line, LineDrawStyle } from '../types';
-import { DEFAULT_DESIGN_SETTINGS } from '../types';
+import { DEFAULT_DESIGN_SETTINGS, DEFAULT_VEHICLE_STYLE, type Vehicle, type VehicleStyle } from '../types';
+import { resolveVehicleStyle } from '../playerSettings';
 import {
   allPoints, boundsCenter, boundsOfPoints, catmullRom, closureActiveAt, fitZoom, interchangeStartedAt,
   lineClosureState, lineIdentityAt, lineLinksAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
@@ -447,6 +448,54 @@ function scratchCanvas(w: number, h: number): HTMLCanvasElement {
     frameCanvas.height = h;
   }
   return frameCanvas;
+}
+
+/**
+ * Photos of the rolling stock, decoded once and kept for every following frame. A card whose photo
+ * is still loading simply draws its plate — the next frame picks the picture up.
+ */
+interface LoadedImage { image: HTMLImageElement; ready: boolean }
+const imageCache = new Map<string, LoadedImage>();
+const MAX_IMAGE_CACHE = 24;
+
+function cachedImage(src: string): HTMLImageElement | null {
+  if (!src) return null;
+  const hit = imageCache.get(src);
+  if (hit) return hit.ready ? hit.image : null;
+  const ImageCtor = (globalThis as { Image?: typeof Image }).Image;
+  if (!ImageCtor) return null;
+  const image = new ImageCtor();
+  const entry: LoadedImage = { image, ready: false };
+  image.onload = () => { entry.ready = true; };
+  image.onerror = () => { entry.ready = false; };
+  image.src = src;
+  if (imageCache.size >= MAX_IMAGE_CACHE) {
+    const oldest = imageCache.keys().next().value;
+    if (oldest !== undefined) imageCache.delete(oldest);
+  }
+  imageCache.set(src, entry);
+  // Most browsers have the data URL decoded by the time `src` returns; a network image has not.
+  return entry.ready ? entry.image : null;
+}
+
+/** Decode every photo of the project before a recording starts, so no frame misses its card. */
+export async function preloadVehicleImages(state: AppState): Promise<void> {
+  const ImageCtor = (globalThis as { Image?: typeof Image }).Image;
+  if (!ImageCtor) return;
+  const sources = Object.values(state.vehicles ?? {})
+    .map((v) => v.photo)
+    .filter((p): p is string => Boolean(p));
+  await Promise.all(sources.map((src) => new Promise<void>((resolve) => {
+    const hit = imageCache.get(src);
+    if (hit?.ready) { resolve(); return; }
+    const image = hit?.image ?? new ImageCtor();
+    const entry: LoadedImage = hit ?? { image, ready: false };
+    const done = () => { entry.ready = true; resolve(); };
+    image.onload = done;
+    image.onerror = () => resolve();
+    if (!imageCache.has(src)) imageCache.set(src, entry);
+    image.src = src;
+  })));
 }
 
 /** Text with a soft contrasting halo — the way station names sit on the map in the reference videos. */
@@ -1530,6 +1579,19 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     ctx.globalAlpha = 1;
   }
 
+  // ---- 7b. A note dims the map itself, not the interface on top of it: the year, the legend and
+  // the counters stay crisp, the map behind them recedes.
+  const noteAlpha = Math.max(0, Math.min(1, o.focusAlpha));
+  const noteOnStage = Boolean(fb && design.noteStyle === 'card' && noteAlpha > 0.01
+    && fb.events.some((e) => e.kind === 'note' && e.id !== 'ev_today_overview'));
+  if (noteOnStage) {
+    ctx.save();
+    ctx.globalAlpha = noteAlpha * Math.max(0, Math.min(0.9, design.noteDim ?? 0.55));
+    ctx.fillStyle = dark ? '#05070a' : '#0b0d11';
+    ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+  }
+
   // ---- 8. Overlay layout: every element is anchored to a corner and stacked ----
   const u = h / 1080; // line-width unit for hairline details
   const padOuter = Math.round(HU * 0.018);
@@ -1616,7 +1678,7 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
 
   // ---- 8b. Caption (bottom-left by default, big bold text with a soft halo) ----
   const customCaption = fb ? (state.captions?.[fb.date]?.trim() ?? '') : '';
-  const noteFallback = fb
+  const noteFallback = fb && design.noteStyle !== 'card'
     ? fb.events.filter((e) => e.kind === 'note' && e.id !== 'ev_today_overview').map((e) => e.title.trim()).filter(Boolean).join(' · ')
     : '';
   const captionText = customCaption || noteFallback;
@@ -2036,6 +2098,162 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
         font: fontOf(design, 700, labelPx), fill: text, halo: haloCol, haloWidth: haloW, align: 'center',
       });
     }
+    ctx.restore();
+  }
+
+  // ---- 8g. Working rolling stock: a photo card per model, its name and the lines it runs on ----
+  const vehicleEvents = fb ? fb.events.filter((e) => e.kind === 'vehicle' && e.vehicleId) : [];
+  if (vehicleEvents.length && state.vehicles) {
+    const base: VehicleStyle = design.vehicle ?? DEFAULT_VEHICLE_STYLE;
+    const px1080 = (v: number) => (v * h) / 1080;
+    const cards = vehicleEvents
+      .map((e) => (e.vehicleId ? state.vehicles?.[e.vehicleId] : undefined))
+      .filter((v): v is Vehicle => Boolean(v))
+      .slice(0, Math.max(1, Math.min(6, Math.round(base.maxCards))));
+    if (cards.length) {
+      const cardW = clampNum(w * base.width, w * 0.08, w * 0.6);
+      const photoH = cardW * base.aspect;
+      const gapPx = px1080(base.gap);
+      const step = photoH + gapPx;
+      const left = base.anchor.endsWith('left');
+      const up = base.anchor.startsWith('bottom');
+      const enter = easeOutCubic(Math.max(0, Math.min(1, o.actionProgress)));
+      const fadeIn = Math.min(1, Math.max(0, (o.actionProgress ?? 1) * 2.6));
+      const alpha = fadeIn * Math.max(0, Math.min(1, o.focusAlpha));
+      cards.forEach((vehicle, index) => {
+        const style = resolveVehicleStyle(base, vehicle.style);
+        const x = left ? padOuter : Math.round(w - padOuter - cardW);
+        const y = up ? Math.round(h - padOuter - photoH - index * step) : Math.round(padOuter + index * step);
+        const slide = (1 - enter) * step * style.entrance * 2.5;
+        const drawX = x + (left ? -slide : slide);
+        const drawY = y + (up ? slide : -slide);
+        const radius = px1080(style.radius);
+        const lineOf = (id: string) => state.lines[id];
+        const accent = vehicle.lineIds.map(lineOf).find(Boolean)?.bg ?? (dark ? '#3b4654' : '#54606e');
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+
+        // The plate: the photo sits on it, and it stays as the card's own backdrop while the
+        // picture is still being decoded.
+        ctx.beginPath();
+        roundRect(ctx, drawX, drawY, cardW, photoH, radius);
+        const plate = ctx.createLinearGradient(drawX, drawY, drawX, drawY + photoH);
+        plate.addColorStop(0, accent);
+        plate.addColorStop(1, dark ? '#12161b' : '#2b323a');
+        if (style.shadow > 0.01) {
+          ctx.shadowColor = `rgba(0,0,0,${0.5 * style.shadow})`;
+          ctx.shadowBlur = px1080(10 + 22 * style.shadow);
+          ctx.shadowOffsetY = px1080(3 * style.shadow);
+        }
+        ctx.fillStyle = plate;
+        ctx.fill();
+        ctx.shadowColor = 'transparent';
+
+        // The photo is clipped to the card, cropped to fill it (never stretched).
+        ctx.save();
+        ctx.beginPath();
+        roundRect(ctx, drawX, drawY, cardW, photoH, radius);
+        ctx.clip();
+        const photo = cachedImage(vehicle.photo ?? '');
+        if (photo && photo.width > 0 && photo.height > 0) {
+          const scale = Math.max(cardW / photo.width, photoH / photo.height);
+          const dw = photo.width * scale;
+          const dh = photo.height * scale;
+          ctx.drawImage(photo, drawX + (cardW - dw) / 2, drawY + (photoH - dh) / 2, dw, dh);
+        }
+
+        // Scrim under the text, so the name reads on any photo.
+        if (style.scrim > 0.01) {
+          const scrim = ctx.createLinearGradient(drawX, drawY + photoH * 0.35, drawX, drawY + photoH);
+          scrim.addColorStop(0, 'rgba(6,8,11,0)');
+          scrim.addColorStop(1, `rgba(6,8,11,${Math.min(1, style.scrim)})`);
+          ctx.fillStyle = scrim;
+          ctx.fillRect(drawX, drawY, cardW, photoH);
+        }
+
+        // The model name, bottom-left, one or two lines.
+        const namePx = Math.max(9, cardW * 0.155 * style.nameScale);
+        const nameFont = fontOf(design, 800, namePx);
+        ctx.font = nameFont;
+        const rawName = style.nameUppercase ? vehicle.name.toUpperCase() : vehicle.name;
+        const nameLines = wrapTextLines(ctx, rawName || '—', cardW * 0.86, 2);
+        const detailShown = style.showDetail && Boolean(vehicle.detail?.trim());
+        const detailPx = Math.max(7, namePx * 0.42 * style.detailScale);
+        const lineH = namePx * 1.06;
+        const nameY = drawY + photoH - Math.round(cardW * 0.07) - (detailShown ? detailPx * 1.5 : 0);
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        nameLines.forEach((line, i) => {
+          ctx.fillStyle = style.nameColor;
+          ctx.fillText(line, drawX + cardW * 0.07, nameY - (nameLines.length - 1 - i) * lineH);
+        });
+        if (detailShown) {
+          ctx.font = fontOf(design, 600, detailPx);
+          ctx.fillStyle = style.detailColor;
+          ctx.fillText(String(vehicle.detail).trim(), drawX + cardW * 0.07, nameY + detailPx * 1.35);
+        }
+
+        // The badges of the lines the vehicle works on, in the top-right corner.
+        if (style.badges !== 'none' && vehicle.lineIds.length) {
+          const badgePx = Math.max(8, cardW * 0.085 * style.badgeScale);
+          const padX = badgePx * 0.34;
+          const padY = badgePx * 0.22;
+          const bh = badgePx + padY * 2;
+          let bx = drawX + cardW - Math.round(cardW * 0.06);
+          const by = drawY + Math.round(cardW * 0.06);
+          ctx.textBaseline = 'middle';
+          ctx.textAlign = 'center';
+          for (const lineId of [...vehicle.lineIds].reverse()) {
+            const line = state.lines[lineId];
+            if (!line) continue;
+            const label = lineIdentityAt(line, o.actionTs ?? simT).label;
+            ctx.font = fontOf(design, 800, badgePx);
+            const bw = Math.max(bh, ctx.measureText(label).width + padX * 2);
+            bx -= bw;
+            ctx.beginPath();
+            roundRect(ctx, bx, by, bw, bh, bh / 2);
+            if (style.badges === 'filled') {
+              ctx.fillStyle = line.bg;
+              ctx.fill();
+              ctx.fillStyle = line.fg;
+              ctx.fillText(label, bx + bw / 2, by + bh / 2 + badgePx * 0.04);
+            } else {
+              ctx.strokeStyle = line.bg;
+              ctx.lineWidth = Math.max(1.2, badgePx * 0.12);
+              ctx.stroke();
+              ctx.fillStyle = line.bg;
+              ctx.fillText(label, bx + bw / 2, by + bh / 2 + badgePx * 0.04);
+            }
+            bx -= padX * 0.6;
+          }
+        }
+        ctx.restore();
+        ctx.restore();
+      });
+    }
+  }
+
+  // ---- 8h. A note takes the stage on its own: the map dims and the note is read ----
+  const noteTexts = fb
+    ? fb.events.filter((e) => e.kind === 'note' && e.id !== 'ev_today_overview').map((e) => e.title.trim()).filter(Boolean)
+    : [];
+  if (design.noteStyle === 'card' && noteTexts.length && focusAlpha > 0.01) {
+    const scale = clampNum(design.noteScale ?? 1, 0.4, 2);
+    const textPx = Math.max(12, HU * 0.062 * scale);
+    const font = fontOf(design, 800, textPx);
+    ctx.save();
+    ctx.font = font;
+    const lines = wrapTextLines(ctx, noteTexts.join(' · '), w * 0.74, 6);
+    const lineH = textPx * 1.24;
+    const baseY = h / 2 - ((lines.length - 1) * lineH) / 2;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.globalAlpha = focusAlpha;
+    lines.forEach((line, i) => {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(line, w / 2, baseY + i * lineH);
+    });
     ctx.restore();
   }
 

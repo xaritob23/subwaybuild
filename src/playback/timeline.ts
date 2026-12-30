@@ -176,8 +176,13 @@ export interface TimelineSample {
 }
 
 const Z_REF = PATH_REF_ZOOM;
-const INTRO_HOLD_MS = 550;
-const INTRO_FLY_MS = 1250;
+// The clip opens on a short beat of the whole network and then goes straight to the first date:
+// there is no dead second before the animation starts.
+const INTRO_HOLD_MS = 300;
+const INTRO_FLY_MS = 1000;
+/** When the first date is a note (which surveys the whole network anyway), the opening flight is
+ *  just a breath — the note itself covers the frame instead. */
+const INTRO_NOTE_FLY_MS = 340;
 const ACTION_MS = 750;
 const HOLD_MS = 2350;
 const OUTRO_FLY_MS = 1400;
@@ -421,7 +426,11 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
     else groups.push([ev]);
   }
   const beats: TimelineBeat[] = [];
-  let cursor = INTRO_HOLD_MS + INTRO_FLY_MS;
+  // A note (or "today") on the very first date keeps the camera where the intro already is, so the
+  // flight is short: the card is what the viewer should be looking at, not a slow zoom.
+  const firstDateSurveys = groups[0].some((e) => e.kind === 'note') || groups[0][0].ts === todayTs;
+  const introFlyMs = firstDateSurveys ? INTRO_NOTE_FLY_MS : INTRO_FLY_MS;
+  let cursor = INTRO_HOLD_MS + introFlyMs;
   groups.forEach((evs, index) => {
     const ts = evs[0].ts;
     const { highlightPts } = collectBeatFramingPoints(evs, ts, state);
@@ -465,7 +474,7 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
       highlightPts: [], color: '#0b5fd1',
     };
     const flyIn = prev ? flyDurationMs(camOut(prev), overview) : 0;
-    const holdStartMs = (prev ? prev.holdEndMs : INTRO_HOLD_MS + INTRO_FLY_MS) + flyIn;
+    const holdStartMs = (prev ? prev.holdEndMs : INTRO_HOLD_MS + introFlyMs) + flyIn;
     const holdEndMs = holdStartMs + HOLD_MS;
     const todayBeat: TimelineBeat = {
       id: `beat_today_${todayTs}`, index: at, date: todayIso, ts: todayTs, events: [todayEvent],
@@ -491,7 +500,7 @@ export function buildTimeline(state: AppState, w: number, h: number, opts: Timel
   const maxVanish = maxClosureVanishDate(state);
   const endSimT = maxVanish !== null && maxVanish > lastTs ? maxVanish + DAY : lastTs;
   const outroFlyMs = endSimT > lastTs ? Math.max(OUTRO_FLY_MS, 1800) : OUTRO_FLY_MS;
-  return { beats, overview, endSimT, totalDurationMs: cursor + outroFlyMs + OUTRO_HOLD_MS, introHoldMs: INTRO_HOLD_MS, introFlyMs: INTRO_FLY_MS, outroFlyMs, outroHoldMs: OUTRO_HOLD_MS };
+  return { beats, overview, endSimT, totalDurationMs: cursor + outroFlyMs + OUTRO_HOLD_MS, introHoldMs: INTRO_HOLD_MS, introFlyMs, outroFlyMs, outroHoldMs: OUTRO_HOLD_MS };
 }
 
 /**

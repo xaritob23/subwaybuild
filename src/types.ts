@@ -250,6 +250,84 @@ export type ScaleUnits = 'metric' | 'imperial';
 export type MapDetail = 'camera' | 'sharp' | 'max';
 
 /**
+ * Look of the "rolling stock" cards (see `Vehicle`). Global by default, and a single card may
+ * override any of it, so one model can be printed in its own colour while the rest follow the
+ * general design.
+ */
+export interface VehicleStyle {
+  /** Corner the stack of cards is anchored to. */
+  anchor: Corner;
+  /** Card width as a fraction of the frame width (0.08..0.6). */
+  width: number;
+  /** Photo height as a fraction of the card width (0.3..1.4). */
+  aspect: number;
+  /** Card corner radius, px at 1080p (0..64). */
+  radius: number;
+  /** Space between two cards, px at 1080p (0..64). */
+  gap: number;
+  /** Dark gradient over the photo under the text, 0..1. */
+  scrim: number;
+  /** Colour of the model name. */
+  nameColor: string;
+  /** Model name size multiplier (0.4..2.5). */
+  nameScale: number;
+  nameUppercase: boolean;
+  /** Small line under the name (years, depot…). */
+  showDetail: boolean;
+  detailColor: string;
+  detailScale: number;
+  /** Line badges on the card: filled pills, outlined pills or none. */
+  badges: 'filled' | 'outline' | 'none';
+  badgeScale: number;
+  /** Drop shadow strength, 0..1. */
+  shadow: number;
+  /** How many cards are on screen at once (1..6); the rest of a date's cards fade to the next. */
+  maxCards: number;
+  /** Entrance travel, as a fraction of the card size (0 = plain fade-in). */
+  entrance: number;
+}
+
+export const DEFAULT_VEHICLE_STYLE: VehicleStyle = {
+  anchor: 'bottom-left',
+  width: 0.24,
+  aspect: 0.62,
+  radius: 16,
+  gap: 12,
+  scrim: 0.72,
+  nameColor: '#ffffff',
+  nameScale: 1,
+  nameUppercase: false,
+  showDetail: true,
+  detailColor: '#e9edf2',
+  detailScale: 1,
+  badges: 'filled',
+  badgeScale: 1,
+  shadow: 0.5,
+  maxCards: 3,
+  entrance: 0.06,
+};
+
+/**
+ * A vehicle of the working rolling stock: a photo card with the model name and the badges of the
+ * lines it runs on. It takes the stage on its own date, the way a note does.
+ */
+export interface Vehicle {
+  id: string;
+  /** Model name printed on the card ("МБ Brush"). */
+  name: string;
+  /** 'YYYY-MM-DD' — the date the card takes the stage. */
+  date: string;
+  /** Lines it works on: their badges are printed on the card, and the camera frames them. */
+  lineIds: string[];
+  /** Photo as a data URL, stored in the project file. */
+  photo?: string;
+  /** Optional small line under the name ("1930–1953 · депо 1"). */
+  detail?: string;
+  /** Per-card overrides of the global look. */
+  style?: Partial<VehicleStyle>;
+}
+
+/**
  * The "animation design": one block of settings per element drawn on top of the map.
  * Everything here is shared by the live preview, the PNG snapshot and the video export,
  * so the recorded file always matches what you see.
@@ -338,6 +416,14 @@ export interface DesignSettings {
   framePadding: number;
   /** Corner radius of the map area inside the frame, px at 1080p (0..48). */
   frameRadius: number;
+  /* ---- notes ---- */
+  /** A note covers the frame as a card (dimming the map) or stays a plain caption. */
+  noteStyle: 'card' | 'caption';
+  /** How much a note card dims the map behind it (0..0.9). */
+  noteDim: number;
+  noteScale: number;
+  /* ---- rolling stock ---- */
+  vehicle: VehicleStyle;
 }
 
 export const DEFAULT_DESIGN_SETTINGS: DesignSettings = {
@@ -394,6 +480,10 @@ export const DEFAULT_DESIGN_SETTINGS: DesignSettings = {
   frameColor: '#17191d',
   framePadding: 0,
   frameRadius: 0,
+  noteStyle: 'card',
+  noteDim: 0.55,
+  noteScale: 1,
+  vehicle: DEFAULT_VEHICLE_STYLE,
 };
 
 /** Output resolutions offered in the Video tab. */
@@ -492,6 +582,8 @@ export interface AppState {
   transfers?: Record<string, Transfer>;
   closures?: Record<string, NetworkClosure>;
   notes?: Record<string, TimelineNote>;
+  /** Working rolling stock: photo cards shown on their own dates. */
+  vehicles?: Record<string, Vehicle>;
   /** Optional custom captions shown at the bottom of the animation, keyed by ISO date ('YYYY-MM-DD'). */
   captions?: Record<string, string>;
 }
@@ -505,7 +597,8 @@ export type EventKind =
   | 'wpmove'
   | 'close'
   | 'reopen'
-  | 'note';
+  | 'note'
+  | 'vehicle';
 
 export interface MapEvent {
   id: string;
@@ -519,6 +612,8 @@ export interface MapEvent {
   highlightPts?: LatLng[];
   lineId?: string;
   stationId?: string;
+  /** Set on `vehicle` events: which card of the rolling stock takes this stage. */
+  vehicleId?: string;
   waypointId?: string;
   wpEventIndex?: number;
   color: string;
