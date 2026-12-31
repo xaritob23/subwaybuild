@@ -113,6 +113,19 @@ export function vehicleRetireFade(vehicle: Pick<Vehicle, 'to'>, ts: number, flig
  * True while a card belongs on the frame at all: from its own date, and only while the model has
  * not faded away yet.
  */
+/**
+ * How visible the badge of a line is on a card.
+ *
+ * A line that has not opened yet is not on the map and not in the legend, so it must not be in the
+ * card's badge row either. `live` is that presence on this frame; `travel` is the same 0..1 travel
+ * the line's stripe and its legend row go through on the beat it opens, so the badge arrives with
+ * them — never in one frame — and leaves the same way if the line is closed as a whole later.
+ */
+export function lineBadgeAlpha(liveNow: boolean, liveBefore: boolean, travel: number): number {
+  const t = Math.max(0, Math.min(1, travel));
+  if (liveNow) return liveBefore ? 1 : t;
+  return liveBefore ? 1 - t : 0;
+}
 export function vehicleOnStage(vehicle: Pick<Vehicle, 'date' | 'to'>, ts: number): boolean {
   return vehicleArrived(vehicle, ts) && vehicleRetireFade(vehicle, ts, null) > 0;
 }

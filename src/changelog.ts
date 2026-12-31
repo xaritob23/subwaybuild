@@ -70,8 +70,8 @@ export const CHANGELOG: Release[] = [
       },
       {
         kind: 'fix',
-        ru: 'Значок линии, которая откроется позже поезда, теперь есть на карточке сразу — с номером и цветом, которые будут у неё в день открытия, вместо пустого кружка до этого дня.',
-        en: 'The badge of a line that opens after the vehicle appears is on the card right away — with the number and colour it will have on its opening day, instead of an empty chip until then.',
+        ru: 'Значок линии на карточке появляется вместе с самой линией: пока линия не открыта, её нет ни на карте, ни в легенде — и значка тоже нет. Значок приезжает вместе с ростом своей полосы и строки легенды, а не включается одним кадром, и так же уходит, если линию закрыли целиком.',
+        en: 'A badge appears only once its line does: while the line has not opened it is neither on the map nor in the legend, and there is no badge either. The badge arrives together with the growth of its stripe and its legend row — never in one frame — and leaves the same way if the line is closed as a whole.',
       },
       {
         kind: 'new',
