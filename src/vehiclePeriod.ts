@@ -68,19 +68,53 @@ export function followedCardDate(
 }
 
 /**
- * True while a card belongs on the frame.
+ * A camera flight between two dates: the film is moving from `fromTs` to `toTs`, and `simT` sweeps
+ * that span on the way. Used to fade a card out over the very flight that carries the film past the
+ * day its model was withdrawn — a card that simply vanished between two frames looked broken.
+ */
+export interface FilmFlight {
+  fromTs: number;
+  toTs: number;
+  /** Wall-clock progress of the flight, 0..1. Without it the progress in dates is used. */
+  p?: number;
+}
+
+/** The day a card has gone up: strictly from its own date, never a frame early in the flight in. */
+export function vehicleArrived(vehicle: Pick<Vehicle, 'date'>, ts: number): boolean {
+  const from = parseDate(vehicle.date);
+  return from !== null && ts >= from;
+}
+
+/**
+ * Opacity of a card that is being withdrawn.
  *
- * A card goes up on its own date and stays there — it does not vanish when the film moves on to
- * the next date. It leaves when the model was withdrawn (`to`), and a model without an end date
- * stays on the frame for the rest of the film.
+ * 1 while the model is in service (the whole withdrawal day still counts), then a fade that lasts
+ * exactly as long as the flight carrying the film past that day, and 0 after it. A card with no end
+ * date never fades — it stays for the rest of the film.
+ */
+export function vehicleRetireFade(vehicle: Pick<Vehicle, 'to'>, ts: number, flight: FilmFlight | null): number {
+  const to = parseDate(vehicle.to);
+  if (to === null) return 1;
+  const end = to + DAY_MS - 1;
+  if (ts <= end) return 1;
+  // The flight has to have started while the model was still in service, otherwise the card is long
+  // gone and must not come back for the ride.
+  if (!flight || flight.fromTs > end) return 0;
+  // Where in the flight the withdrawal falls, and how much of the flight is left after it: the fade
+  // lasts exactly that long, so it reads as a dissolve while the camera flies, never as a cut.
+  const span = Math.max(1, flight.toTs - flight.fromTs);
+  const cross = Math.max(0, Math.min(1, (end - flight.fromTs) / span));
+  const p = Math.max(0, Math.min(1, flight.p ?? (ts - flight.fromTs) / span));
+  if (p <= cross) return 1;
+  return Math.max(0, Math.min(1, 1 - (p - cross) / Math.max(1e-6, 1 - cross)));
+}
+
+/**
+ * True while a card belongs on the frame at all: from its own date, and only while the model has
+ * not faded away yet.
  */
 export function vehicleOnStage(vehicle: Pick<Vehicle, 'date' | 'to'>, ts: number): boolean {
-  const from = parseDate(vehicle.date);
-  // Strictly from its own date: the flight that arrives there must not flash the card a frame early.
-  if (from === null || ts < from) return false;
-  const to = parseDate(vehicle.to);
-  // The whole withdrawal day still counts: the card leaves the day after.
-  return to === null || ts <= to + DAY_MS - 1;
+  return vehicleArrived(vehicle, ts) && vehicleRetireFade(vehicle, ts, null) > 0;
 }
 
 /** The rolling stock on the frame at `ts`, in no particular order. */

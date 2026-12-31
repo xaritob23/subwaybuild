@@ -353,3 +353,22 @@ test('the statistics counter grows while the stations of a beat open', () => {
   assert.ok(before.totalKm <= full.totalKm, 'the length column never runs ahead of the map');
   assert.ok(after.totalKm >= before.totalKm);
 });
+
+test('the flight between two dates is described, so a card can fade out on the way', () => {
+  const tl = buildTimeline(state, W, H, { follow: true });
+  const a = tl.beats[0];
+  const b = tl.beats[1];
+  assert.ok(b, 'two dates to fly between');
+  const holding = evaluateTimeline(tl, a.holdStartMs + 200, W, H);
+  assert.equal(holding.flight, null, 'a date that holds has no flight');
+  const flying = evaluateTimeline(tl, (a.holdEndMs + b.holdStartMs) / 2, W, H);
+  assert.ok(flying.flight, 'the way from one date to the next is a flight');
+  assert.equal(flying.flight!.fromTs, a.ts, 'from the date that ends');
+  assert.equal(flying.flight!.toTs, b.ts, 'to the date that begins');
+  assert.ok(flying.flight!.p > 0 && flying.flight!.p < 1, 'and it knows how far it has gone');
+  // The very end of the film flies out to the overview and is a flight too.
+  const last = tl.beats[tl.beats.length - 1];
+  const outro = evaluateTimeline(tl, last.holdEndMs + tl.outroFlyMs / 2, W, H);
+  assert.ok(outro.flight, 'the outro is a flight');
+  assert.equal(outro.flight!.fromTs, tl.beats[tl.beats.length - 1].ts);
+});

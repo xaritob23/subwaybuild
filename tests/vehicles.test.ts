@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { AppState, Line, LineNode, Station, Vehicle } from '../src/types';
 import { DEFAULT_DESIGN_SETTINGS, DEFAULT_VEHICLE_STYLE } from '../src/types';
-import { deriveEvents, parseDate } from '../src/geo';
+import { deriveEvents, lineBadgeAt, parseDate } from '../src/geo';
 import { buildTimeline, evaluateTimeline } from '../src/playback/timeline';
 import { cleanVehicleStyle, resolveVehicleStyle } from '../src/playerSettings';
 import { cardAlpha, cardWidthFor, placeCardStack, type Rect } from '../src/playback/render';
-import { followedCardDate, servicePeriod, servicePeriodText, vehicleOnStage, vehiclesOnStage } from '../src/vehiclePeriod';
+import {
+  followedCardDate, servicePeriod, servicePeriodText, vehicleArrived, vehicleOnStage, vehicleRetireFade, vehiclesOnStage,
+} from '../src/vehiclePeriod';
 import { setLang } from '../src/i18n';
 
 const W = 960;
@@ -274,4 +276,61 @@ test('a full-screen note takes the cards away with it, in place', () => {
   assert.equal(cardAlpha(false, 1, 0.4), 0.4, 'the note sets the opacity');
   assert.equal(cardAlpha(true, 1, 0), 0, 'a note at full strength hides the cards completely');
   assert.equal(cardAlpha(false, 1, 0), 0);
+});
+
+// ---------------------------------------------------------------- the exit is a fade, not a blink
+
+test('a card fades out over the flight that carries the film past its withdrawal day', () => {
+  const card = { date: '1960-01-01', to: '1968-06-01' };
+  const end = parseDate('1968-06-01')! + 86_400_000 - 1;
+  assert.equal(vehicleRetireFade(card, end, null), 1, 'the whole withdrawal day still counts');
+  assert.equal(vehicleRetireFade(card, end + 1, null), 0, 'and past it, without a flight, the card is gone');
+  // The flight from 1960 to 1980 carries the film over the withdrawal: the card fades on the way.
+  const flight = { fromTs: parseDate('1960-01-01')!, toTs: parseDate('1980-01-01')! };
+  const mid = end + (flight.toTs - end) / 2;
+  assert.ok(Math.abs(vehicleRetireFade(card, mid, flight) - 0.5) < 0.01, 'halfway through the tail it is half gone');
+  assert.ok(vehicleRetireFade(card, end + 10, flight) > 0.9, 'it starts at full strength');
+  assert.ok(vehicleRetireFade(card, flight.toTs, flight) < 0.01, 'and is gone when the flight lands');
+  // A flight that starts after the withdrawal: the card is long gone and must not come back.
+  const late = { fromTs: parseDate('1975-01-01')!, toTs: parseDate('1990-01-01')! };
+  assert.equal(vehicleRetireFade(card, parseDate('1980-01-01')!, late), 0, 'no coming back for the ride');
+  // Sanity: the fade is monotonic on the way out.
+  let previous = 1;
+  for (let i = 1; i <= 20; i++) {
+    const ts = end + ((flight.toTs - end) * i) / 20;
+    const fade = vehicleRetireFade(card, ts, flight);
+    assert.ok(fade <= previous + 1e-9, 'the card only ever fades further');
+    previous = fade;
+  }
+});
+
+test('a card comes up on its own date and never grows back after the fade', () => {
+  const card = { date: '1960-01-01', to: '1968-06-01' };
+  assert.equal(vehicleArrived(card, parseDate('1959-12-31')!), false);
+  assert.equal(vehicleArrived(card, parseDate('1960-01-01')!), true);
+  const late = { fromTs: parseDate('1975-01-01')!, toTs: parseDate('1990-01-01')! };
+  assert.equal(vehicleOnStage(card, parseDate('1980-01-01')!), false, 'gone is gone');
+  assert.equal(vehicleRetireFade(card, parseDate('1980-01-01')!, late), 0);
+});
+
+test('the badge of a line that opens later already shows the number it will open with', () => {
+  // The line is created as a plain "1" and renamed to "D" on the day it opens, in 1975.
+  const late: Line = {
+    ...line('LD', ['C'], '#8e24aa', '1975-01-01'),
+    label: '1', title: 'Line 1', bg: '#8e24aa',
+    renames: [{ id: 'r1', date: '1975-01-01', title: 'D line', label: 'D', bg: '#00897b', fg: '#ffffff' }],
+  } as Line;
+  // Its only station opens in 1975 too, so nothing of the line exists on the map in 1960.
+  const far = station('F', 55.800, 37.900, '1975-01-01');
+  const alone = { ...late, nodes: [stop('F')] } as Line;
+  const state = baseState({}, { stations: { F: far }, lines: { LD: alone } as AppState['lines'] });
+  const before = lineBadgeAt(alone, state, parseDate('1960-01-01')!);
+  assert.equal(before.label, 'D', 'the badge already says D');
+  assert.equal(before.bg, '#00897b', 'and wears the colour it will have');
+  const after = lineBadgeAt(alone, state, parseDate('1980-01-01')!);
+  assert.equal(after.label, 'D');
+  // Once the line is open, later renames are followed as usual.
+  const renamedLater = { ...alone, renames: [...(alone.renames ?? []), { id: 'r2', date: '1990-01-01', title: 'E line', label: 'E' }] } as Line;
+  assert.equal(lineBadgeAt(renamedLater, state, parseDate('1985-01-01')!).label, 'D', 'the opening name holds until it changes');
+  assert.equal(lineBadgeAt(renamedLater, state, parseDate('1995-01-01')!).label, 'E');
 });

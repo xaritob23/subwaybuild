@@ -156,6 +156,39 @@ export function lineStyleAt(line: Line, time?: number): { bg: string; fg: string
   return { bg, fg };
 }
 
+/**
+ * The moment a line first has open track, or Infinity when nothing on it opens at all.
+ *
+ * The earliest station on the line is the honest answer: a line opens when its first station does,
+ * and the legend follows exactly the same rule (`legendLineIds`).
+ */
+export function lineOpenTs(line: Line, state: AppState): number {
+  let best = Infinity;
+  for (const node of allLineNodes(line)) {
+    if (node.type !== 'station') continue;
+    const ts = parseDate(state.stations[node.id]?.openDate);
+    if (ts !== null && ts < best) best = ts;
+  }
+  if (Number.isFinite(best)) return best;
+  const own = parseDate(line.openDate);
+  return own === null ? Infinity : own;
+}
+
+/**
+ * What a line's badge prints at `ts`.
+ *
+ * A vehicle may be assigned to a line that opens later than the card does. The badge then shows
+ * the line as it will be on its opening day — its number and colour after the renames that happen
+ * up to then — instead of an old name or an empty chip that only fills in once the line opens.
+ */
+export function lineBadgeAt(line: Line, state: AppState, ts: number): { label: string; displayName: string; bg: string; fg: string } {
+  const open = lineOpenTs(line, state);
+  const when = Number.isFinite(open) && ts < open ? open : ts;
+  const ident = lineIdentityAt(line, when);
+  const wear = lineStyleAt(line, when);
+  return { label: ident.label, displayName: ident.displayName, bg: wear.bg, fg: wear.fg };
+}
+
 /** A copy of the line carrying its colours at `time` (lets drawing code keep using `line.bg`). */
 export function styledLineAt(line: Line, time: number): Line {
   if (!line.renames?.length) return line;
