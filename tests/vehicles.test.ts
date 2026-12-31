@@ -7,7 +7,8 @@ import { buildTimeline, evaluateTimeline } from '../src/playback/timeline';
 import { cleanVehicleStyle, resolveVehicleStyle } from '../src/playerSettings';
 import { cardAlpha, cardWidthFor, placeCardStack, type Rect } from '../src/playback/render';
 import {
-  followedCardDate, servicePeriod, servicePeriodText, vehicleArrived, vehicleOnStage, vehicleRetireFade, vehiclesOnStage,
+  followedCardDate, lineBadgeAlpha, servicePeriod, servicePeriodText, vehicleArrived, vehicleOnStage,
+  vehicleRetireFade, vehiclesOnStage,
 } from '../src/vehiclePeriod';
 import { setLang } from '../src/i18n';
 
@@ -333,4 +334,34 @@ test('the badge of a line that opens later already shows the number it will open
   const renamedLater = { ...alone, renames: [...(alone.renames ?? []), { id: 'r2', date: '1990-01-01', title: 'E line', label: 'E' }] } as Line;
   assert.equal(lineBadgeAt(renamedLater, state, parseDate('1985-01-01')!).label, 'D', 'the opening name holds until it changes');
   assert.equal(lineBadgeAt(renamedLater, state, parseDate('1995-01-01')!).label, 'E');
+});
+
+// ---------------------------------------------------------------- a badge waits for its line
+
+test('a badge only appears once its line is on the map, and it arrives with the line', () => {
+  // Not on the map, and it was not there before this beat: no badge at all.
+  assert.equal(lineBadgeAlpha(false, false, 0.5), 0);
+  // The line opens on this beat: the badge rides the same travel its stripe and legend row do.
+  assert.equal(lineBadgeAlpha(true, false, 0), 0);
+  assert.equal(lineBadgeAlpha(true, false, 0.5), 0.5);
+  assert.equal(lineBadgeAlpha(true, false, 1), 1);
+  // Already on the map when the beat started: nothing to animate.
+  assert.equal(lineBadgeAlpha(true, true, 0), 1);
+  assert.equal(lineBadgeAlpha(true, true, 1), 1);
+  // Closed as a whole on this beat: it leaves the same way it came.
+  assert.equal(lineBadgeAlpha(false, true, 0), 1);
+  assert.equal(lineBadgeAlpha(false, true, 1), 0);
+  // Monotonic on the way in and on the way out.
+  let previous = 0;
+  for (let i = 0; i <= 20; i++) {
+    const alpha = lineBadgeAlpha(true, false, i / 20);
+    assert.ok(alpha >= previous - 1e-9, 'the badge only ever fades in');
+    previous = alpha;
+  }
+  previous = 1;
+  for (let i = 0; i <= 20; i++) {
+    const alpha = lineBadgeAlpha(false, true, i / 20);
+    assert.ok(alpha <= previous + 1e-9, 'and only ever fades out');
+    previous = alpha;
+  }
 });

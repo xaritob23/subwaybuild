@@ -6,7 +6,7 @@
  * the top one and keeps the older ones below it.
  */
 
-export const APP_VERSION = '2.6.2';
+export const APP_VERSION = '2.6.3';
 
 /** `new` — something that was not there, `better` — made to work differently, `fix` — made to work. */
 export type ChangeKind = 'new' | 'better' | 'fix';
@@ -27,6 +27,24 @@ export interface Release {
 }
 
 export const CHANGELOG: Release[] = [
+  {
+    version: '2.6.3',
+    date: '2026-12-24',
+    ru: 'Карточки подвижного состава гаснут вместо выключения, а значки линий ждут открытия линии',
+    en: 'Rolling-stock cards fade out instead of switching off, and line badges wait for their line to open',
+    changes: [
+      {
+        kind: 'better',
+        ru: '🚋 Снятая с эксплуатации модель больше не выключается одним кадром: когда фильм пролетает дату снятия, карточка гаснет за время этого перелёта и слегка отходит в сторону, а остальные карточки съезжают на освободившееся место.',
+        en: '🚋 A withdrawn model no longer switches off in a single frame: when the film flies past the withdrawal day the card fades out over that flight and drifts aside, while the other cards glide into the freed slot.',
+      },
+      {
+        kind: 'fix',
+        ru: 'Значок линии на карточке появляется вместе с самой линией: пока линии нет ни на карте, ни в легенде, значка тоже нет, и включается он не одним кадром — приезжает вместе с ростом своей полосы и строки легенды, а при закрытии линии так же уезжает.',
+        en: 'A line badge appears only once its line does: while the line is neither on the map nor in the legend there is no badge, and it never switches on in one frame — it arrives together with the growth of its stripe and its legend row, and leaves the same way when the line is closed as a whole.',
+      },
+    ],
+  },
   {
     version: '2.6.2',
     date: '2026-12-24',
@@ -70,8 +88,8 @@ export const CHANGELOG: Release[] = [
       },
       {
         kind: 'fix',
-        ru: 'Значок линии, которая откроется позже поезда, теперь есть на карточке сразу — с номером и цветом, которые будут у неё в день открытия, вместо пустого кружка до этого дня.',
-        en: 'The badge of a line that opens after the vehicle appears is on the card right away — with the number and colour it will have on its opening day, instead of an empty chip until then.',
+        ru: 'Значок линии на карточке появляется вместе с самой линией: пока линия не открыта, её нет ни на карте, ни в легенде — и значка тоже нет. Значок приезжает вместе с ростом своей полосы и строки легенды, а не включается одним кадром, и так же уходит, если линию закрыли целиком.',
+        en: 'A badge appears only once its line does: while the line has not opened it is neither on the map nor in the legend, and there is no badge either. The badge arrives together with the growth of its stripe and its legend row — never in one frame — and leaves the same way if the line is closed as a whole.',
       },
       {
         kind: 'new',

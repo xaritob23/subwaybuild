@@ -33,7 +33,7 @@ test('every release is complete and written in both languages', () => {
 
 test('the changes of this version cover the features it ships', () => {
   const text = LATEST_RELEASE.changes.map((c) => c.ru + ' ' + c.en).join(' ');
-  for (const topic of ['эксплуатации', 'metromap', 'заметк', 'карточк']) {
+  for (const topic of ['карточк', 'значок', 'легенд', 'flight']) {
     assert.ok(text.toLowerCase().includes(topic), `the list mentions “${topic}”`);
   }
 });

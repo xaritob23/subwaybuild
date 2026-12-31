@@ -4,7 +4,7 @@ import {
   DEFAULT_DESIGN_SETTINGS, DEFAULT_VEHICLE_STYLE, type Vehicle, type VehicleStyle,
 } from '../types';
 import { resolveVehicleStyle } from '../playerSettings';
-import { servicePeriodText, vehicleArrived, vehicleRetireFade } from '../vehiclePeriod';
+import { lineBadgeAlpha, servicePeriodText, vehicleArrived, vehicleRetireFade } from '../vehiclePeriod';
 import {
   allPoints, boundsCenter, boundsOfPoints, catmullRom, closureActiveAt, fitZoom, interchangeStartedAt,
   lineBadgeAt, lineClosureState, lineIdentityAt, lineLinksAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
@@ -1865,6 +1865,26 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     });
   }
 
+  /**
+   * Travel of one line's own stripe on this beat, 0..1 (1 = not being built right now). The legend
+   * row of a line that opens on this beat slides in with this travel, and so does the badge that
+   * names the line on a rolling-stock card — a badge never lands before its line is on the map.
+   */
+  const stageTravelled = growth ? (o.growthDistance ?? actionProgress * growth.length) : 0;
+  const legendTravelOf = (lineId: string): number => {
+    if (actionTs === null) return 1;
+    const win = growth?.windows.get(lineId);
+    const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+    if (win) return clamp01(windowsTravel(win, stageTravelled));
+    if (growth && growth.length > 0) return clamp01(stageTravelled / growth.length);
+    return clamp01(o.eventProgress ?? o.actionProgress);
+  };
+  /** Lines the legend lists right now, and the lines it listed before this beat. */
+  const legendLiveIds = legendRows.filter((row) => !row.lineClosed).map((row) => row.line.id);
+  const legendBeforeIds = actionTs !== null
+    ? Object.values(state.lines).map((line) => line.id).filter((id) => legendLineIds(state, actionTs - 1).has(id))
+    : legendLiveIds.slice();
+
   // ---- 8c. Line legend (plain / card / discs) ----
   // A line that is closed as a whole leaves the legend on its closing beat (its grey trace stays
   // on the map) and comes back when it reopens; both moves are animated below.
@@ -1894,33 +1914,21 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     // line that closes backs it up under that neighbour again; rows further down move with it.
     const nowIds = liveRows.map((row) => row.line.id);
     const nowSet = new Set(nowIds);
-    const beforeIds = actionTs !== null
-      ? Object.values(state.lines).map((line) => line.id).filter((id) => legendLineIds(state, actionTs - 1).has(id))
-      : nowIds.slice();
+    const beforeIds = legendBeforeIds;
     const beforeSet = new Set(beforeIds);
     const appearIds = actionTs !== null ? nowIds.filter((id) => !beforeSet.has(id)) : [];
     const vanishIds = actionTs !== null ? beforeIds.filter((id) => !nowSet.has(id)) : [];
-    const stageTravelled = growth ? (o.growthDistance ?? actionProgress * growth.length) : 0;
-    /** Travel of one line's own stripe on this beat, 0..1 (1 = not being built right now). */
-    const travelOf = (lineId: string): number => {
-      if (actionTs === null) return 1;
-      const win = growth?.windows.get(lineId);
-      const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
-      if (win) return clamp01(windowsTravel(win, stageTravelled));
-      if (growth && growth.length > 0) return clamp01(stageTravelled / growth.length);
-      return clamp01(o.eventProgress ?? o.actionProgress);
-    };
     type LegendEntry = (typeof entries)[number];
     const drawRows: { entry: LegendEntry; slot: number; motion: LegendRowMotion }[] = [];
     const motionOf = (lineId: string, slot: number, vanishing: boolean): LegendRowMotion => {
-      const travel = easeOutCubic(travelOf(lineId));
+      const travel = easeOutCubic(legendTravelOf(lineId));
       if (vanishing) return { offsetRows: -travel, covered: true };
       if (appearIds.includes(lineId)) return { offsetRows: -(1 - travel), covered: true };
       let rows = 0;
-      appearIds.forEach((id) => { if (nowIds.indexOf(id) < slot) rows -= 1 - easeOutCubic(travelOf(id)); });
+      appearIds.forEach((id) => { if (nowIds.indexOf(id) < slot) rows -= 1 - easeOutCubic(legendTravelOf(id)); });
       // A row that leaves gives its slot to the next line, so everything from that slot down
       // starts one row lower and rises into place.
-      vanishIds.forEach((id) => { if (beforeIds.indexOf(id) <= slot) rows += 1 - easeOutCubic(travelOf(id)); });
+      vanishIds.forEach((id) => { if (beforeIds.indexOf(id) <= slot) rows += 1 - easeOutCubic(legendTravelOf(id)); });
       return { offsetRows: rows, covered: false };
     };
     entries.forEach((entry, i) => {
@@ -1978,7 +1986,7 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     // whole row at the moment the list changes.
     const rowsBefore = beforeIds.length ? Math.ceil(beforeIds.length / cols) : perCol;
     const transitionTravel = !appearIds.length && !vanishIds.length ? 1
-      : Math.max(1e-6, ...[...appearIds, ...vanishIds].map((id) => easeOutCubic(travelOf(id))));
+      : Math.max(1e-6, ...[...appearIds, ...vanishIds].map((id) => easeOutCubic(legendTravelOf(id))));
     const height = titleH + (rowsBefore + (perCol - rowsBefore) * transitionTravel) * rowH + cardPad * 2;
     const rect = reserve(design.legendAnchor, width, height);
     const drawCard = style === 'card';
@@ -2283,6 +2291,9 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     handed.set(v.id, fade);
     return fade > 0.002;
   });
+  // A line that is not in the legend right now has no badge on any card (see `lineBadgeAlpha`).
+  const legendLiveSet = new Set(legendLiveIds);
+  const legendBeforeSet = new Set(legendBeforeIds);
   const cards = [
     // The date that is playing comes first, the rest of the running stock follows, newest first.
     ...focusedIds.map((id) => state.vehicles?.[id]).filter((v): v is Vehicle => Boolean(v)),
@@ -2444,16 +2455,24 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
         const by = drawY + Math.round(cardW * 0.06);
         ctx.textBaseline = 'middle';
         ctx.textAlign = 'center';
+        // A line that has not opened yet is not on the map and not in the legend, so its badge waits
+        // for it and arrives with the growth of its own stripe (`legendTravelOf`).
+        const liveIds = legendLiveSet;
         for (const lineId of [...vehicle.lineIds].reverse()) {
           const line = state.lines[lineId];
           if (!line) continue;
-          // A line that opens after the card is printed still shows its badge — with the number
-          // and the colour it will have on its opening day.
-          const wear = lineBadgeAt(line, state, o.actionTs ?? simT);
+          const badgeAlpha = lineBadgeAlpha(
+            liveIds.has(lineId), legendBeforeSet.has(lineId), easeOutCubic(legendTravelOf(lineId)),
+          );
+          if (badgeAlpha <= 0.01) continue;
+          // The badge is already the one the line opens with, even on the day it opens.
+          const wear = lineBadgeAt(line, state, simT);
           const label = wear.label;
           ctx.font = fontOf(design, 800, badgePx);
           const bw = Math.max(bh, ctx.measureText(label).width + padX * 2);
           bx -= bw;
+          ctx.save();
+          ctx.globalAlpha *= badgeAlpha;
           ctx.beginPath();
           roundRect(ctx, bx, by, bw, bh, bh / 2);
           if (style.badges === 'filled') {
@@ -2468,6 +2487,7 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
             ctx.fillStyle = wear.bg;
             ctx.fillText(label, bx + bw / 2, by + bh / 2 + badgePx * 0.04);
           }
+          ctx.restore();
           bx -= padX * 0.6;
         }
       }
