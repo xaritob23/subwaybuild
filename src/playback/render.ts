@@ -4,10 +4,10 @@ import {
   DEFAULT_DESIGN_SETTINGS, DEFAULT_VEHICLE_STYLE, type Vehicle, type VehicleStyle,
 } from '../types';
 import { resolveVehicleStyle } from '../playerSettings';
-import { servicePeriodText, vehiclesOnStage } from '../vehiclePeriod';
+import { servicePeriodText, vehicleArrived, vehicleRetireFade } from '../vehiclePeriod';
 import {
   allPoints, boundsCenter, boundsOfPoints, catmullRom, closureActiveAt, fitZoom, interchangeStartedAt,
-  lineClosureState, lineIdentityAt, lineLinksAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
+  lineBadgeAt, lineClosureState, lineIdentityAt, lineLinksAt, linesOfStation, parseDate, projectLL, stationClosedAt, styledLineAt,
   stationClosureOpacity, stationEffectiveDate, stationNameAt, stationPositionAt,
   stationRelocatedAt, stationRenamedAt, stationTrackAngle, stationVanishedAt, stationVisibleAt,
   stopStartedAt, lineStyleAt, retiredTracesAt, transferClosedAt, transferEffectiveDate,
@@ -57,6 +57,11 @@ export interface DrawOpts {
   design?: DesignSettings;
   /** Shared distance travelled by each opening tip, in projected pixels at PATH_REF_ZOOM. */
   growthDistance: number | null;
+  /**
+   * The flight between two dates when the film is moving (null while a date holds) — the rolling
+   * stock fades out over the flight that carries the film past its withdrawal day.
+   */
+  flight?: { fromTs: number; toTs: number; p: number } | null;
   /** Duration of the current beat's action in ms (keeps station pop-ins brisk on long runs). */
   actionMs?: number;
   /**
@@ -2266,18 +2271,29 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
   const base: VehicleStyle = design.vehicle ?? DEFAULT_VEHICLE_STYLE;
   /**
    * The cards stay on the frame: a model that took the stage on an earlier date is still printed
-   * until its withdrawal date, and a model without one stays for the rest of the film.
+   * until its withdrawal date, and a model without one stays for the rest of the film. When the
+   * film flies past that date the card fades out over the flight instead of just disappearing.
    */
-  const inService = state.vehicles ? vehiclesOnStage(Object.values(state.vehicles), simT) : [];
+  const flight = o.flight ?? null;
+  const handed = new Map<string, number>();
+  const stock = state.vehicles ? Object.values(state.vehicles) : [];
+  const onFrame = stock.filter((v) => {
+    if (!vehicleArrived(v, simT)) return false;
+    const fade = vehicleRetireFade(v, simT, flight);
+    handed.set(v.id, fade);
+    return fade > 0.002;
+  });
   const cards = [
     // The date that is playing comes first, the rest of the running stock follows, newest first.
     ...focusedIds.map((id) => state.vehicles?.[id]).filter((v): v is Vehicle => Boolean(v)),
-    ...inService
+    ...onFrame
       .filter((v) => !focusedIds.includes(v.id))
       .sort((a, b) => (parseDate(b.date) ?? 0) - (parseDate(a.date) ?? 0)),
   ]
     .filter((v, i, all) => all.findIndex((x) => x.id === v.id) === i)
     .slice(0, Math.max(1, Math.min(6, Math.round(base.maxCards))));
+  /** How far a card has gone: 0 = steady, 1 = gone. Only the withdrawal fades a card. */
+  const goneOf = (v: Vehicle) => 1 - (handed.get(v.id) ?? 1);
   // A full-screen note takes the frame over: the cards fade out with it instead of blinking away.
   // (Only a note counts — the beat's own focus fade must never dim cards that are already up.)
   const cardNoteFade = noteOnStage ? 1 - clampNum(noteAlpha, 0, 1) : 1;
@@ -2296,6 +2312,26 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     const cardW = spot.cardW;
     const photoH = spot.cardH;
     const step = photoH + gapPx;
+    // The stack the cards will sit in once the withdrawn ones are gone: the rest glide there
+    // while the departing card fades, so nothing jumps when it finally goes.
+    const staying = cards.filter((v) => goneOf(v) <= 0.002);
+    const departing = cards.length - staying.length;
+    const spotAfter = departing
+      ? placeCardStack({
+        frameW: w, frameH: h, pad: padOuter,
+        width: cardWidthFor(w, size),
+        aspect: CARD_ASPECT, gap: gapPx, count: staying.length,
+        anchor: base.anchor, blocked: occupied,
+      })
+      : spot;
+    const glide = departing ? Math.max(...cards.map((v) => goneOf(v))) : 0;
+    /** Where card `i` of a stack sits, in frame pixels. */
+    const slot = (layout: typeof spot, i: number) => ({
+      x: layout.anchor.endsWith('left') ? layout.x : Math.round(layout.x + layout.w - cardW),
+      y: layout.anchor.startsWith('bottom')
+        ? Math.round(layout.y + layout.h - photoH - i * step)
+        : Math.round(layout.y + i * step),
+    });
     const left = spot.anchor.endsWith('left');
     const up = spot.anchor.startsWith('bottom');
     // Only the date that owns a card plays its entrance; on every other frame the card simply is
@@ -2307,16 +2343,24 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
     cards.forEach((vehicle, index) => {
       const style = resolveVehicleStyle(base, vehicle.style);
       const appears = own && focusedIds.includes(vehicle.id);
+      const gone = goneOf(vehicle);
       // Fade in only the cards of this date; the ones already up keep their edge.
-      const alpha = cardAlpha(appears, progress, cardNoteFade);
-      const x = left ? spot.x : Math.round(spot.x + spot.w - cardW);
-      const y = up ? Math.round(spot.y + spot.h - photoH - index * step) : Math.round(spot.y + index * step);
+      const alpha = cardAlpha(appears, progress, cardNoteFade) * (1 - gone);
+      const from = slot(spot, index);
+      const to = departing && gone <= 0.002 ? slot(spotAfter, staying.indexOf(vehicle)) : from;
+      let x = Math.round(from.x + (to.x - from.x) * glide);
+      let y = Math.round(from.y + (to.y - from.y) * glide);
       const slide = appears ? (1 - enter) * step * style.entrance * 2.5 : 0;
       // The stack makes room: the cards that were already up glide from their old slots into the
       // new ones while the arrivals slide in, so nothing jumps when a date brings another model.
       const makeRoom = !appears && own ? (1 - enter) * step * arriving : 0;
-      const drawX = x + (left ? -slide : slide);
-      const drawY = y + (up ? slide : -slide) + (up ? makeRoom : -makeRoom);
+      x += left ? -slide : slide;
+      y += up ? slide : -slide;
+      y += up ? makeRoom : -makeRoom;
+      // The card being withdrawn drifts away from its corner while it fades out.
+      const leave = gone * step * 0.55;
+      const drawX = x + (left ? -leave : leave);
+      const drawY = y + (up ? -leave : leave);
       const radius = px1080(CARD_RADIUS * size);
       const lineOf = (id: string) => state.lines[id];
       const accent = vehicle.lineIds.map(lineOf).find(Boolean)?.bg ?? (dark ? '#3b4654' : '#54606e');
@@ -2403,22 +2447,25 @@ function drawSceneBody(ctx: CanvasRenderingContext2D, o: DrawOpts, state: AppSta
         for (const lineId of [...vehicle.lineIds].reverse()) {
           const line = state.lines[lineId];
           if (!line) continue;
-          const label = lineIdentityAt(line, o.actionTs ?? simT).label;
+          // A line that opens after the card is printed still shows its badge — with the number
+          // and the colour it will have on its opening day.
+          const wear = lineBadgeAt(line, state, o.actionTs ?? simT);
+          const label = wear.label;
           ctx.font = fontOf(design, 800, badgePx);
           const bw = Math.max(bh, ctx.measureText(label).width + padX * 2);
           bx -= bw;
           ctx.beginPath();
           roundRect(ctx, bx, by, bw, bh, bh / 2);
           if (style.badges === 'filled') {
-            ctx.fillStyle = line.bg;
+            ctx.fillStyle = wear.bg;
             ctx.fill();
-            ctx.fillStyle = line.fg;
+            ctx.fillStyle = wear.fg;
             ctx.fillText(label, bx + bw / 2, by + bh / 2 + badgePx * 0.04);
           } else {
-            ctx.strokeStyle = line.bg;
+            ctx.strokeStyle = wear.bg;
             ctx.lineWidth = Math.max(1.2, badgePx * 0.12);
             ctx.stroke();
-            ctx.fillStyle = line.bg;
+            ctx.fillStyle = wear.bg;
             ctx.fillText(label, bx + bw / 2, by + bh / 2 + badgePx * 0.04);
           }
           bx -= padX * 0.6;

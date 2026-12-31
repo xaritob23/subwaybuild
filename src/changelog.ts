@@ -65,6 +65,16 @@ export const CHANGELOG: Release[] = [
       },
       {
         kind: 'new',
+        ru: 'Карточка подвижного состава не пропадает в один кадр: когда фильм пролетает дату снятия с эксплуатации, карточка плавно гаснет за время перелёта и слегка отходит в сторону, а остальные карточки съезжают на освободившееся место.',
+        en: 'A rolling-stock card no longer disappears in a single frame: when the film flies past the day the model was withdrawn, the card fades out over that flight and drifts aside, while the other cards glide into the freed slot.',
+      },
+      {
+        kind: 'fix',
+        ru: 'Значок линии, которая откроется позже поезда, теперь есть на карточке сразу — с номером и цветом, которые будут у неё в день открытия, вместо пустого кружка до этого дня.',
+        en: 'The badge of a line that opens after the vehicle appears is on the card right away — with the number and colour it will have on its opening day, instead of an empty chip until then.',
+      },
+      {
+        kind: 'new',
         ru: 'Карточка больше не исчезает со сменой даты: модель выходит на кадр в свою дату и висит до даты снятия с эксплуатации, а если конца нет — до конца фильма. Карточки идущей даты стоят первыми в стопке, остальной работающий парк — за ними, новые выше старых.',
         en: 'A card no longer vanishes when the film moves on: a model goes up on its own date and stays until the day it was withdrawn, or to the end of the film when there is no end date. The cards of the running date come first in the stack, the rest of the working stock follows, newest above oldest.',
       },
